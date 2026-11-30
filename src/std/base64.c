@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 
 // Standard Base64 encoding table
 static const char base64_encode_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -32,99 +33,37 @@ static const uint8_t base64_decode_table[256] = {255, 255, 255, 255, 255, 255, 2
                                                  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
                                                  255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
 
-// btoa implementation - encodes a string to Base64
+// btoa implementation - encodes a string (or Buffer/TypedArray) to Base64
 static JSValue JSRT_btoa(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "btoa requires 1 argument");
   }
 
-  // Convert argument to string
-  JSValue str_val = JS_ToString(ctx, argv[0]);
-  if (JS_IsException(str_val)) {
+  // Use the unified helper to extract bytes from String/TypedArray/DataView/
+  // ArrayBuffer/fallback. This is consistent with Node.js
+  // Buffer.from(data).toString("base64") and replaces the previous
+  // charCodeAt-based Latin1 extraction, which was slow and rejected
+  // non-Latin1 strings with a TypeError.
+  jsrt_bytes_t bytes;
+  if (jsrt_to_bytes(ctx, &bytes, argv[0]) != 0 || bytes.start == NULL) {
     return JS_EXCEPTION;
   }
 
-  // Use QuickJS to iterate through Unicode code points
-  // We'll build an array of Latin-1 bytes first
-  unsigned char* latin1_bytes = NULL;
-  size_t byte_len = 0;
-  size_t byte_capacity = 0;
+  size_t byte_len = bytes.length;
 
-  // Get string length (in Unicode code units)
-  JSValue length_val = JS_GetPropertyStr(ctx, str_val, "length");
-  if (JS_IsException(length_val)) {
-    JS_FreeValue(ctx, str_val);
-    return JS_EXCEPTION;
-  }
-
-  int32_t str_length;
-  if (JS_ToInt32(ctx, &str_length, length_val) < 0) {
-    JS_FreeValue(ctx, length_val);
-    JS_FreeValue(ctx, str_val);
-    return JS_EXCEPTION;
-  }
-  JS_FreeValue(ctx, length_val);
-
-  // Iterate through each character
-  for (int32_t i = 0; i < str_length; i++) {
-    // Get character code at position i
-    JSValue index_val = JS_NewInt32(ctx, i);
-    JSAtom charCodeAt_atom = JS_NewAtom(ctx, "charCodeAt");
-    JSValue char_code = JS_Invoke(ctx, str_val, charCodeAt_atom, 1, &index_val);
-    JS_FreeAtom(ctx, charCodeAt_atom);
-
-    if (JS_IsException(char_code)) {
-      JS_FreeValue(ctx, str_val);
-      free(latin1_bytes);
-      return JS_EXCEPTION;
-    }
-
-    int32_t code;
-    if (JS_ToInt32(ctx, &code, char_code) < 0) {
-      JS_FreeValue(ctx, char_code);
-      JS_FreeValue(ctx, str_val);
-      free(latin1_bytes);
-      return JS_EXCEPTION;
-    }
-    JS_FreeValue(ctx, char_code);
-
-    // Check if code point is outside Latin-1 range
-    if (code > 255) {
-      JS_FreeValue(ctx, str_val);
-      free(latin1_bytes);
-      return JS_ThrowTypeError(ctx, "The string to be encoded contains characters outside of the Latin1 range.");
-    }
-
-    // Expand buffer if needed
-    if (byte_len >= byte_capacity) {
-      byte_capacity = byte_capacity ? byte_capacity * 2 : 16;
-      unsigned char* new_bytes = realloc(latin1_bytes, byte_capacity);
-      if (!new_bytes) {
-        JS_FreeValue(ctx, str_val);
-        free(latin1_bytes);
-        return JS_ThrowOutOfMemory(ctx);
-      }
-      latin1_bytes = new_bytes;
-    }
-
-    latin1_bytes[byte_len++] = (unsigned char)code;
-  }
-
-  JS_FreeValue(ctx, str_val);
-
-  // Now encode the Latin-1 bytes to Base64
+  // Now encode the bytes to Base64
   size_t output_len = 4 * ((byte_len + 2) / 3);
   char* output = malloc(output_len + 1);
   if (!output) {
-    free(latin1_bytes);
+    jsrt_bytes_free(ctx, &bytes);
     return JS_ThrowOutOfMemory(ctx);
   }
 
   size_t j = 0;
   for (size_t i = 0; i < byte_len; i += 3) {
-    uint32_t octet_a = i < byte_len ? latin1_bytes[i] : 0;
-    uint32_t octet_b = i + 1 < byte_len ? latin1_bytes[i + 1] : 0;
-    uint32_t octet_c = i + 2 < byte_len ? latin1_bytes[i + 2] : 0;
+    uint32_t octet_a = i < byte_len ? bytes.start[i] : 0;
+    uint32_t octet_b = i + 1 < byte_len ? bytes.start[i + 1] : 0;
+    uint32_t octet_c = i + 2 < byte_len ? bytes.start[i + 2] : 0;
 
     uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
 
@@ -135,7 +74,7 @@ static JSValue JSRT_btoa(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   }
 
   output[output_len] = '\0';
-  free(latin1_bytes);
+  jsrt_bytes_free(ctx, &bytes);
 
   JSValue result = JS_NewString(ctx, output);
   free(output);
@@ -148,14 +87,18 @@ static JSValue JSRT_atob(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     return JS_ThrowTypeError(ctx, "atob requires 1 argument");
   }
 
-  const char* input_str = JS_ToCString(ctx, argv[0]);
+  // atob spec only accepts strings, but we use JS_ToCStringLen (rather than
+  // JS_ToCString + strlen) so that embedded NUL bytes are preserved instead
+  // of being truncated by strlen.
+  size_t input_total_len = 0;
+  const char* input_str = JS_ToCStringLen(ctx, &input_total_len, argv[0]);
   if (!input_str) {
     return JS_EXCEPTION;
   }
 
   // Trim whitespace from input (HTML5 spec requirement)
   const char* start = input_str;
-  const char* end = input_str + strlen(input_str);
+  const char* end = input_str + input_total_len;
 
   // Skip leading whitespace
   while (start < end && (*start == ' ' || *start == '\t' || *start == '\n' || *start == '\r' || *start == '\f')) {
@@ -327,31 +270,39 @@ static JSValue JSRT_atob(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   JS_FreeCString(ctx, input_str);
   free(trimmed_input);
 
-  // Convert binary output to JavaScript string where each byte becomes a Unicode code point
-  // Use String.fromCharCode.apply(null, array_of_codes) for efficiency
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue string_constructor = JS_GetPropertyStr(ctx, global, "String");
-  JSValue from_char_code = JS_GetPropertyStr(ctx, string_constructor, "fromCharCode");
-
-  // Create array of character codes
-  JSValue char_codes = JS_NewArray(ctx);
-  for (size_t i = 0; i < output_len; i++) {
-    JSValue code = JS_NewInt32(ctx, output[i]);
-    JS_SetPropertyUint32(ctx, char_codes, i, code);
+  // Convert binary output to JavaScript string where each byte (0-255) becomes
+  // a Unicode code point (matching browser atob behavior).
+  // JS_NewStringLen treats input as UTF-8, so bytes 0x80-0xFF would be
+  // misinterpreted as multi-byte UTF-8 sequences and corrupted. To fix this,
+  // we encode each byte as valid UTF-8:
+  //   0x00-0x7F → 1 byte (identity)
+  //   0x80-0xFF → 2 bytes (0xC2/0xC3 prefix + 0x80-0xBF continuation)
+  // After JS_NewStringLen parses this UTF-8, charCodeAt() returns the original
+  // byte values 0-255, which is exactly what atob() should produce.
+  // This replaces the previous String.fromCharCode.apply(null, array) approach
+  // which had a 65534 argument limit in QuickJS (broke large base64 decoding,
+  // e.g. Emscripten WASM binaries).
+  size_t utf8_max_len = output_len * 2;  // worst case: every byte is 0x80-0xFF
+  unsigned char* utf8_buf = malloc(utf8_max_len + 1);
+  if (!utf8_buf) {
+    free(output);
+    return JS_ThrowOutOfMemory(ctx);
   }
-
-  // Call String.fromCharCode.apply(null, char_codes)
-  JSValue apply_args[2] = {JS_NULL, char_codes};
-  JSValue apply_func = JS_GetPropertyStr(ctx, from_char_code, "apply");
-  JSValue result = JS_Call(ctx, apply_func, from_char_code, 2, apply_args);
-
-  // Cleanup
-  JS_FreeValue(ctx, apply_func);
-  JS_FreeValue(ctx, char_codes);
-  JS_FreeValue(ctx, from_char_code);
-  JS_FreeValue(ctx, string_constructor);
-  JS_FreeValue(ctx, global);
+  size_t utf8_len = 0;
+  for (size_t i = 0; i < output_len; i++) {
+    unsigned char b = output[i];
+    if (b < 0x80) {
+      utf8_buf[utf8_len++] = b;
+    } else {
+      utf8_buf[utf8_len++] = 0xC0 | (b >> 6);    // 0xC2 or 0xC3
+      utf8_buf[utf8_len++] = 0x80 | (b & 0x3F);  // 0x80-0xBF
+    }
+  }
+  utf8_buf[utf8_len] = '\0';
   free(output);
+
+  JSValue result = JS_NewStringLen(ctx, (const char*)utf8_buf, utf8_len);
+  free(utf8_buf);
 
   return result;
 }

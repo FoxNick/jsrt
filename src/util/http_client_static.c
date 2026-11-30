@@ -3,7 +3,6 @@
 #include "http_client.h"
 
 // Only compile when static OpenSSL is available
-#ifdef JSRT_STATIC_OPENSSL
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,6 +231,8 @@ JSRT_HttpResponse JSRT_HttpGetWithOptions(const char* url, const char* user_agen
   char buffer[4096];
   size_t total_received = 0;
   char* response_data = NULL;
+  // Exponential growth capacity to avoid O(n^2) reallocs on large responses.
+  size_t response_capacity = 0;
 
   while (1) {
     int bytes_received;
@@ -244,21 +245,36 @@ JSRT_HttpResponse JSRT_HttpGetWithOptions(const char* url, const char* user_agen
     if (bytes_received <= 0)
       break;
 
-    response_data = realloc(response_data, total_received + bytes_received + 1);
-    if (!response_data) {
-      if (ssl) {
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
+    size_t new_size = total_received + bytes_received + 1;
+    if (new_size > response_capacity) {
+      size_t new_capacity = (response_capacity == 0) ? 8192 : response_capacity * 2;
+      while (new_capacity < new_size) new_capacity *= 2;
+      char* new_data = realloc(response_data, new_capacity);
+      if (!new_data) {
+        // realloc failure does not free the old buffer; free it explicitly
+        // to avoid leaking the partially received response.
+        free(response_data);
+        response_data = NULL;
+        if (ssl) {
+          SSL_free(ssl);
+          SSL_CTX_free(ctx);
+        }
+        close(sockfd);
+        response.error = JSRT_HTTP_ERROR_OUT_OF_MEMORY;
+        response.status_text = strdup("Out of memory");
+        free_parsed_url(&parsed);
+        return response;
       }
-      close(sockfd);
-      response.error = JSRT_HTTP_ERROR_OUT_OF_MEMORY;
-      response.status_text = strdup("Out of memory");
-      free_parsed_url(&parsed);
-      return response;
+      response_data = new_data;
+      response_capacity = new_capacity;
     }
 
     memcpy(response_data + total_received, buffer, bytes_received);
     total_received += bytes_received;
+  }
+
+  // Null-terminate once after the loop instead of on every iteration.
+  if (response_data) {
     response_data[total_received] = '\0';
   }
 
@@ -323,33 +339,3 @@ void JSRT_HttpResponseFree(JSRT_HttpResponse* response) {
     memset(response, 0, sizeof(JSRT_HttpResponse));
   }
 }
-
-#else
-// Stub implementations when static OpenSSL is not available
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-JSRT_HttpResponse JSRT_HttpGet(const char* url) {
-  JSRT_HttpResponse response = {0};
-  response.error = JSRT_HTTP_ERROR_SSL_ERROR;
-  response.status_text = strdup("OpenSSL not available");
-  return response;
-}
-
-JSRT_HttpResponse JSRT_HttpGetWithOptions(const char* url, const char* user_agent, int timeout_ms) {
-  return JSRT_HttpGet(url);
-}
-
-void JSRT_HttpResponseFree(JSRT_HttpResponse* response) {
-  if (response) {
-    free(response->status_text);
-    free(response->body);
-    free(response->content_type);
-    free(response->etag);
-    free(response->last_modified);
-    memset(response, 0, sizeof(JSRT_HttpResponse));
-  }
-}
-
-#endif  // JSRT_STATIC_OPENSSL

@@ -1,26 +1,12 @@
 #include "crypto_symmetric.h"
 
-// Platform-specific includes for dynamic loading
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 #include <stdlib.h>
 #include <string.h>
 
 #include "../util/debug.h"
 #include "crypto.h"
 
-// Cross-platform dynamic loading abstractions
-#ifdef _WIN32
-extern HMODULE openssl_handle;
-#define JSRT_DLSYM(handle, name) ((void*)GetProcAddress(handle, name))
-#else
-extern void* openssl_handle;
-#define JSRT_DLSYM(handle, name) dlsym(handle, name)
-#endif
+// openssl_handle and JSRT_DLSYM are provided by crypto.h
 
 static openssl_symmetric_funcs_t openssl_symmetric_funcs = {0};
 static bool symmetric_funcs_loaded = false;
@@ -35,11 +21,6 @@ static bool symmetric_funcs_loaded = false;
 static bool load_symmetric_functions(void) {
   if (symmetric_funcs_loaded) {
     return openssl_symmetric_funcs.EVP_aes_256_cbc != NULL;
-  }
-
-  if (!openssl_handle) {
-    JSRT_Debug("JSRT_Crypto_Symmetric: OpenSSL handle not available");
-    return false;
   }
 
   // Load cipher functions

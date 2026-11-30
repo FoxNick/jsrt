@@ -518,8 +518,12 @@ static void JSRT_AbortSignal_FireEvent(JSContext* ctx, JSValue signal_val) {
   // About to fire abort event
 
   // Create abort event with proper target
-  JSValue event_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Event");
-  JSValue abort_event = JS_CallConstructor(ctx, event_ctor, 1, (JSValueConst[]){JS_NewString(ctx, "abort")});
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue event_ctor = JS_GetPropertyStr(ctx, global, "Event");
+  JS_FreeValue(ctx, global);
+  JSValue event_type = JS_NewString(ctx, "abort");
+  JSValue abort_event = JS_CallConstructor(ctx, event_ctor, 1, &event_type);
+  JS_FreeValue(ctx, event_type);
   JS_FreeValue(ctx, event_ctor);
 
   // Set the event's internal target field to this signal

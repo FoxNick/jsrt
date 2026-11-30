@@ -9,6 +9,11 @@
 
 // Forward declarations
 static JSValue js_diagnostics_unsubscribe_helper(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue js_diagnostics_channel_hasSubscribers(JSContext* ctx, JSValueConst this_val, int argc,
+                                                    JSValueConst* argv);
+static JSValue js_diagnostics_channel_publish(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue js_diagnostics_channel_subscribe(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue js_diagnostics_channel_unsubscribe(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // Channel structure
 typedef struct {
@@ -101,6 +106,60 @@ static DiagnosticChannel* create_channel(JSContext* ctx, const char* name) {
   return channel;
 }
 
+// Channel instance method: hasSubscribers()
+// Delegates to the module-level hasSubscribers() using this.name as the channel name.
+static JSValue js_channel_instance_hasSubscribers(JSContext* ctx, JSValueConst this_val, int argc,
+                                                 JSValueConst* argv) {
+  JSValue name_val = JS_GetPropertyStr(ctx, this_val, "name");
+  if (JS_IsException(name_val)) {
+    return JS_EXCEPTION;
+  }
+  JSValueConst new_argv[1] = {name_val};
+  JSValue ret = js_diagnostics_channel_hasSubscribers(ctx, JS_UNDEFINED, 1, new_argv);
+  JS_FreeValue(ctx, name_val);
+  return ret;
+}
+
+// Channel instance method: subscribe(onMessage)
+// Delegates to the module-level subscribe() using this.name as the channel name.
+static JSValue js_channel_instance_subscribe(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue name_val = JS_GetPropertyStr(ctx, this_val, "name");
+  if (JS_IsException(name_val)) {
+    return JS_EXCEPTION;
+  }
+  JSValueConst new_argv[2] = {name_val, (argc > 0) ? argv[0] : (JSValueConst)JS_UNDEFINED};
+  JSValue ret = js_diagnostics_channel_subscribe(ctx, JS_UNDEFINED, 2, new_argv);
+  JS_FreeValue(ctx, name_val);
+  return ret;
+}
+
+// Channel instance method: unsubscribe(onMessage)
+// Delegates to the module-level unsubscribe() using this.name as the channel name.
+static JSValue js_channel_instance_unsubscribe(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  JSValue name_val = JS_GetPropertyStr(ctx, this_val, "name");
+  if (JS_IsException(name_val)) {
+    return JS_EXCEPTION;
+  }
+  JSValueConst new_argv[2] = {name_val, (argc > 0) ? argv[0] : (JSValueConst)JS_UNDEFINED};
+  JSValue ret = js_diagnostics_channel_unsubscribe(ctx, JS_UNDEFINED, 2, new_argv);
+  JS_FreeValue(ctx, name_val);
+  return ret;
+}
+
+// Channel instance method: publish(data)
+// Delegates to the module-level publish() using this.name as the channel name.
+static JSValue js_channel_instance_publish(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue name_val = JS_GetPropertyStr(ctx, this_val, "name");
+  if (JS_IsException(name_val)) {
+    return JS_EXCEPTION;
+  }
+  JSValueConst new_argv[2] = {name_val, (argc > 0) ? argv[0] : (JSValueConst)JS_UNDEFINED};
+  JSValue ret = js_diagnostics_channel_publish(ctx, JS_UNDEFINED, 2, new_argv);
+  JS_FreeValue(ctx, name_val);
+  return ret;
+}
+
 // Channel constructor
 static JSValue js_diagnostics_channel_channel(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   const char* name;
@@ -129,7 +188,15 @@ static JSValue js_diagnostics_channel_channel(JSContext* ctx, JSValueConst this_
   // Create channel object
   JSValue obj = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, channel->name));
-  JS_SetPropertyStr(ctx, obj, "hasSubscribers", JS_NewBool(ctx, channel->has_subscribers));
+  // hasSubscribers is exposed as a method (matches the Node.js Channel API).
+  JS_SetPropertyStr(ctx, obj, "hasSubscribers",
+                    JS_NewCFunction(ctx, js_channel_instance_hasSubscribers, "hasSubscribers", 0));
+  JS_SetPropertyStr(ctx, obj, "subscribe",
+                    JS_NewCFunction(ctx, js_channel_instance_subscribe, "subscribe", 1));
+  JS_SetPropertyStr(ctx, obj, "unsubscribe",
+                    JS_NewCFunction(ctx, js_channel_instance_unsubscribe, "unsubscribe", 1));
+  JS_SetPropertyStr(ctx, obj, "publish",
+                    JS_NewCFunction(ctx, js_channel_instance_publish, "publish", 1));
   JS_SetOpaque(obj, channel);
 
   return obj;
@@ -290,12 +357,14 @@ int js_node_diagnostics_channel_init(JSContext* ctx, JSModuleDef* m) {
   JSValue diagnostics_obj = JSRT_InitNodeDiagnosticsChannel(ctx);
 
   // Add exports
-  JS_SetModuleExport(ctx, m, "channel", JS_GetPropertyStr(ctx, diagnostics_obj, "channel"));
-  JS_SetModuleExport(ctx, m, "hasSubscribers", JS_GetPropertyStr(ctx, diagnostics_obj, "hasSubscribers"));
-  JS_SetModuleExport(ctx, m, "publish", JS_GetPropertyStr(ctx, diagnostics_obj, "publish"));
-  JS_SetModuleExport(ctx, m, "subscribe", JS_GetPropertyStr(ctx, diagnostics_obj, "subscribe"));
-  JS_SetModuleExport(ctx, m, "unsubscribe", JS_GetPropertyStr(ctx, diagnostics_obj, "unsubscribe"));
-  JS_SetModuleExport(ctx, m, "bindSymbol", JS_GetPropertyStr(ctx, diagnostics_obj, "bindSymbol"));
+  JS_SetModuleExport(ctx, m, "channel", JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "channel")));
+  JS_SetModuleExport(ctx, m, "hasSubscribers",
+                     JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "hasSubscribers")));
+  JS_SetModuleExport(ctx, m, "publish", JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "publish")));
+  JS_SetModuleExport(ctx, m, "subscribe", JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "subscribe")));
+  JS_SetModuleExport(ctx, m, "unsubscribe",
+                     JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "unsubscribe")));
+  JS_SetModuleExport(ctx, m, "bindSymbol", JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "bindSymbol")));
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, diagnostics_obj));
 
   JS_FreeValue(ctx, diagnostics_obj);

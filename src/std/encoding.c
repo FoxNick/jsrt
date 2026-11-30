@@ -966,11 +966,18 @@ typedef struct {
   const char* encoding;
   bool fatal;
   bool ignore_bom;
+  // Stream-mode state: incomplete trailing bytes retained from the previous
+  // decode() call (only used when the `stream` option is true).
+  uint8_t* incomplete;
+  size_t incomplete_len;
+  // Whether the BOM has already been sniffed during a streaming decode.
+  bool bom_checked;
 } JSRT_TextDecoder;
 
 static void JSRT_TextDecoderFinalize(JSRuntime* rt, JSValue val) {
   JSRT_TextDecoder* decoder = JS_GetOpaque(val, JSRT_TextDecoderClassID);
   if (decoder) {
+    free(decoder->incomplete);
     free(decoder);
   }
 }
@@ -1004,6 +1011,9 @@ static JSValue JSRT_TextDecoderConstructor(JSContext* ctx, JSValueConst new_targ
   decoder->encoding = canonical;
   decoder->fatal = false;
   decoder->ignore_bom = false;
+  decoder->incomplete = NULL;
+  decoder->incomplete_len = 0;
+  decoder->bom_checked = false;
 
   if (argc > 0 && !JS_IsUndefined(argv[0])) {
     JS_FreeCString(ctx, encoding_label);
@@ -1049,6 +1059,145 @@ static JSValue JSRT_TextDecoderConstructor(JSContext* ctx, JSValueConst new_targ
   return obj;
 }
 
+// Decode a chunk of UTF-8 bytes into a JS string with full handling of the
+// `fatal`, `ignoreBOM` and `stream` options.
+//
+// - fatal: invalid UTF-8 sequences throw a TypeError instead of being replaced
+//   by U+FFFD.
+// - ignoreBOM: when false (the default) a leading UTF-8 BOM (EF BB BF) is
+//   skipped. In stream mode the BOM is only consumed once, on the first call.
+// - stream: when true, an incomplete trailing multi-byte sequence is retained
+//   on the decoder and prepended to the next call's input. When false, any
+//   previously retained bytes are flushed and the decoder state is reset.
+//
+// `input`/`input_len` is the current chunk (must remain valid for the duration
+// of the call). The caller is responsible for freeing any backing store after
+// this returns (including on the exception path).
+static JSValue JSRT_DecodeUTF8Chunk(JSContext* ctx, JSRT_TextDecoder* decoder,
+                                    const uint8_t* input, size_t input_len, bool stream) {
+  // Combine any retained incomplete bytes with the new input.
+  const uint8_t* combined;
+  size_t combined_len;
+  uint8_t* combined_buf = NULL;  // non-NULL when we allocated a merge buffer
+  if (decoder->incomplete && decoder->incomplete_len > 0) {
+    combined_len = decoder->incomplete_len + input_len;
+    combined_buf = malloc(combined_len ? combined_len : 1);
+    if (!combined_buf) {
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    memcpy(combined_buf, decoder->incomplete, decoder->incomplete_len);
+    if (input_len) {
+      memcpy(combined_buf + decoder->incomplete_len, input, input_len);
+    }
+    combined = combined_buf;
+    // Drop the previously retained bytes; they are now part of `combined`.
+    free(decoder->incomplete);
+    decoder->incomplete = NULL;
+    decoder->incomplete_len = 0;
+  } else {
+    combined = input;
+    combined_len = input_len;
+  }
+
+  // BOM sniffing. In non-stream mode every call is a fresh decode so the BOM is
+  // always considered. In stream mode it is only consumed on the first call.
+  size_t start = 0;
+  if (!decoder->ignore_bom && !(stream && decoder->bom_checked)) {
+    decoder->bom_checked = true;
+    if (combined_len >= 3 && combined[0] == 0xEF && combined[1] == 0xBB && combined[2] == 0xBF) {
+      start = 3;
+    }
+  }
+
+  DynBuf output;
+  dbuf_init2(&output, JS_GetRuntime(ctx), (DynBufReallocFunc*)js_realloc_rt);
+
+  const uint8_t* p = combined + start;
+  const uint8_t* end = combined + combined_len;
+
+  while (p < end) {
+    const uint8_t* next;
+    int c = validate_utf8_sequence(p, end - p, &next);
+    if (c >= 0) {
+      // Valid sequence: copy the raw UTF-8 bytes through unchanged.
+      if (dbuf_put(&output, p, next - p)) {
+        dbuf_free(&output);
+        free(combined_buf);
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      p = next;
+      continue;
+    }
+
+    // Before treating this as an error, check whether the remaining bytes could
+    // be the start of an incomplete multi-byte sequence whose continuation
+    // bytes have not arrived yet (only relevant in stream mode).
+    if (stream) {
+      uint8_t lead = p[0];
+      size_t remaining = end - p;
+      size_t expected = 0;
+      if ((lead & 0xE0) == 0xC0) {
+        expected = 2;
+      } else if ((lead & 0xF0) == 0xE0) {
+        expected = 3;
+      } else if ((lead & 0xF8) == 0xF0) {
+        expected = 4;
+      }
+      if (expected > 0 && remaining < expected) {
+        bool valid_prefix = true;
+        for (size_t i = 1; i < remaining; i++) {
+          if ((p[i] & 0xC0) != 0x80) {
+            valid_prefix = false;
+            break;
+          }
+        }
+        if (valid_prefix) {
+          // Retain the incomplete prefix for the next decode() call.
+          decoder->incomplete = malloc(remaining);
+          if (!decoder->incomplete) {
+            dbuf_free(&output);
+            free(combined_buf);
+            return JS_ThrowOutOfMemory(ctx);
+          }
+          memcpy(decoder->incomplete, p, remaining);
+          decoder->incomplete_len = remaining;
+          p = end;  // consumed the rest as retained
+          break;
+        }
+      }
+    }
+
+    // Genuinely invalid byte.
+    if (decoder->fatal) {
+      dbuf_free(&output);
+      free(combined_buf);
+      return JS_ThrowTypeError(ctx, "The encoded data was not valid for encoding utf-8");
+    }
+    // Non-fatal: replace the bad byte with U+FFFD and advance by one byte.
+    static const uint8_t kReplacement[3] = {0xEF, 0xBF, 0xBD};
+    if (dbuf_put(&output, kReplacement, 3)) {
+      dbuf_free(&output);
+      free(combined_buf);
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    p = p + 1;
+  }
+
+  JSValue result = JS_NewStringLen(ctx, (const char*)output.buf, output.size);
+  dbuf_free(&output);
+  free(combined_buf);
+
+  // In non-stream mode, drop any retained state so the next call starts fresh.
+  if (!stream) {
+    free(decoder->incomplete);
+    decoder->incomplete = NULL;
+    decoder->incomplete_len = 0;
+    decoder->bom_checked = false;
+  }
+
+  return result;
+}
+
 static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSRT_TextDecoder* decoder = JS_GetOpaque2(ctx, this_val, JSRT_TextDecoderClassID);
   if (!decoder) {
@@ -1059,6 +1208,17 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     return JS_NewString(ctx, "");
   }
 
+  // Read the `stream` option (default false). When true, incomplete trailing
+  // multi-byte sequences are retained on the decoder for the next call.
+  bool stream = false;
+  if (argc > 1 && JS_IsObject(argv[1])) {
+    JSValue stream_val = JS_GetPropertyStr(ctx, argv[1], "stream");
+    if (!JS_IsUndefined(stream_val)) {
+      stream = JS_ToBool(ctx, stream_val);
+    }
+    JS_FreeValue(ctx, stream_val);
+  }
+
   uint8_t* input_data = NULL;
   size_t input_len = 0;
 
@@ -1067,7 +1227,7 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
 
   if (input_data) {
     // ArrayBuffer path
-    if (input_len == 0) {
+    if (input_len == 0 && (decoder->incomplete == NULL || decoder->incomplete_len == 0)) {
       return JS_NewString(ctx, "");
     }
 
@@ -1078,21 +1238,11 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
       start_pos = 3;
     }
 
-    // Validate input if fatal mode is enabled
+    // Validate input if fatal mode is enabled. UTF-8 validation is performed
+    // by JSRT_DecodeUTF8Chunk so that streaming / incomplete sequences are
+    // handled correctly.
     if (decoder->fatal) {
-      if (strcmp(decoder->encoding, "utf-8") == 0) {
-        // Validate UTF-8 sequence
-        const uint8_t* p = input_data + start_pos;
-        const uint8_t* end = input_data + input_len;
-        while (p < end) {
-          const uint8_t* p_next;
-          int c = validate_utf8_sequence(p, end - p, &p_next);
-          if (c < 0) {
-            return JS_ThrowTypeError(ctx, "Invalid UTF-8 sequence");
-          }
-          p = p_next;
-        }
-      } else if (strcmp(decoder->encoding, "utf-16le") == 0) {
+      if (strcmp(decoder->encoding, "utf-16le") == 0) {
         // Validate UTF-16LE: must have even number of bytes for complete code units
         size_t remaining_len = input_len - start_pos;
         if (remaining_len % 2 != 0) {
@@ -1229,8 +1379,9 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
       free(utf8_output);
       return result;
     } else {
-      // UTF-8 and other encodings
-      return JS_NewStringLen(ctx, (const char*)(input_data + start_pos), input_len - start_pos);
+      // UTF-8 (and other encodings handled as UTF-8). Defer to the streaming
+      // decoder which honours fatal / ignoreBOM / stream.
+      return JSRT_DecodeUTF8Chunk(ctx, decoder, input_data, input_len, stream);
     }
   }
 
@@ -1285,7 +1436,7 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     JS_FreeValue(ctx, global);
   }
 
-  if (input_len == 0) {
+  if (input_len == 0 && (decoder->incomplete == NULL || decoder->incomplete_len == 0)) {
     JS_FreeValue(ctx, array_buffer);
     return JS_NewString(ctx, "");
   }
@@ -1306,22 +1457,10 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     start_pos = 3;
   }
 
-  // Validate input if fatal mode is enabled
+  // Validate input if fatal mode is enabled. UTF-8 validation is performed by
+  // JSRT_DecodeUTF8Chunk so that streaming / incomplete sequences are handled.
   if (decoder->fatal) {
-    if (strcmp(decoder->encoding, "utf-8") == 0) {
-      // Validate UTF-8 sequence
-      const uint8_t* p = input_data + start_pos;
-      const uint8_t* end = input_data + input_len;
-      while (p < end) {
-        const uint8_t* p_next;
-        int c = validate_utf8_sequence(p, end - p, &p_next);
-        if (c < 0) {
-          JS_FreeValue(ctx, array_buffer);
-          return JS_ThrowTypeError(ctx, "Invalid UTF-8 sequence");
-        }
-        p = p_next;
-      }
-    } else if (strcmp(decoder->encoding, "utf-16le") == 0) {
+    if (strcmp(decoder->encoding, "utf-16le") == 0) {
       // Validate UTF-16LE: must have even number of bytes for complete code units
       size_t remaining_len = input_len - start_pos;
       if (remaining_len % 2 != 0) {
@@ -1480,8 +1619,9 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     result = JS_NewStringLen(ctx, utf8_output, utf8_len);
     free(utf8_output);
   } else {
-    // UTF-8 and other encodings - create string from the buffer
-    result = JS_NewStringLen(ctx, (const char*)(input_data + start_pos), input_len - start_pos);
+    // UTF-8 (and other encodings handled as UTF-8). Defer to the streaming
+    // decoder which honours fatal / ignoreBOM / stream.
+    result = JSRT_DecodeUTF8Chunk(ctx, decoder, input_data, input_len, stream);
   }
 
   JS_FreeValue(ctx, array_buffer);

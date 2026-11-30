@@ -71,6 +71,23 @@ JSValue JSRT_InitNodeCrypto(JSContext* ctx) {
                     JS_NewCFunction(ctx, js_crypto_generate_key_sync, "generateKeySync", 2));
 
   // Add Utility functions
+  // RSA public/private encrypt/decrypt (RSA-PKCS1-v1_5)
+  JS_SetPropertyStr(ctx, crypto_obj, "publicEncrypt",
+                    JS_NewCFunction(ctx, js_node_crypto_publicEncrypt, "publicEncrypt", 2));
+  JS_SetPropertyStr(ctx, crypto_obj, "privateDecrypt",
+                    JS_NewCFunction(ctx, js_node_crypto_privateDecrypt, "privateDecrypt", 2));
+  JS_SetPropertyStr(ctx, crypto_obj, "privateEncrypt",
+                    JS_NewCFunction(ctx, js_node_crypto_privateEncrypt, "privateEncrypt", 2));
+  JS_SetPropertyStr(ctx, crypto_obj, "publicDecrypt",
+                    JS_NewCFunction(ctx, js_node_crypto_publicDecrypt, "publicDecrypt", 2));
+
+  // Top-level sign/verify/hash/randomFillSync (Node 18+/22)
+  JS_SetPropertyStr(ctx, crypto_obj, "sign", JS_NewCFunction(ctx, js_node_crypto_sign, "sign", 3));
+  JS_SetPropertyStr(ctx, crypto_obj, "verify", JS_NewCFunction(ctx, js_node_crypto_verify, "verify", 4));
+  JS_SetPropertyStr(ctx, crypto_obj, "hash", JS_NewCFunction(ctx, js_node_crypto_hash, "hash", 2));
+  JS_SetPropertyStr(ctx, crypto_obj, "randomFillSync",
+                    JS_NewCFunction(ctx, js_node_crypto_randomFillSync, "randomFillSync", 1));
+
   JS_SetPropertyStr(ctx, crypto_obj, "timingSafeEqual",
                     JS_NewCFunction(ctx, js_crypto_timing_safe_equal, "timingSafeEqual", 2));
   JS_SetPropertyStr(ctx, crypto_obj, "randomInt", JS_NewCFunction(ctx, js_crypto_random_int, "randomInt", 3));
@@ -88,6 +105,10 @@ JSValue JSRT_InitNodeCrypto(JSContext* ctx) {
   // Add constants
   JS_SetPropertyStr(ctx, crypto_obj, "constants", create_crypto_constants(ctx));
 
+  // KeyObject class (Node: not directly constructible; exposed as function for type checks)
+  JS_SetPropertyStr(ctx, crypto_obj, "KeyObject",
+                    JS_NewCFunction(ctx, js_node_keyobject_from_cryptokey_wrapper, "KeyObject", 1));
+
   // Add webcrypto and subtle aliases (reference globalThis.crypto)
   JSValue global_obj = JS_GetGlobalObject(ctx);
   JSValue global_crypto = JS_GetPropertyStr(ctx, global_obj, "crypto");
@@ -96,6 +117,13 @@ JSValue JSRT_InitNodeCrypto(JSContext* ctx) {
     JSValue subtle = JS_GetPropertyStr(ctx, global_crypto, "subtle");
     if (!JS_IsUndefined(subtle)) {
       JS_SetPropertyStr(ctx, crypto_obj, "subtle", subtle);
+    }
+    // Node v22 exposes crypto.getRandomValues() on the node:crypto module too.
+    JSValue grv = JS_GetPropertyStr(ctx, global_crypto, "getRandomValues");
+    if (JS_IsFunction(ctx, grv)) {
+      JS_SetPropertyStr(ctx, crypto_obj, "getRandomValues", grv);
+    } else {
+      JS_FreeValue(ctx, grv);
     }
   }
   JS_FreeValue(ctx, global_crypto);

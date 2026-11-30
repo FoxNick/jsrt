@@ -100,9 +100,42 @@ JSRT_ModuleSpecifier* jsrt_parse_specifier(const char* specifier) {
     return NULL;
   }
 
-// Validate specifier length to prevent DoS attacks
+  // Length limits to prevent DoS attacks.
+  // Regular specifiers (file paths, bare package names) are bounded.
+  // data: URIs legitimately encode full module source code and can be large,
+  // so they get a much more generous limit (per Node.js standard behavior).
 #define MAX_SPECIFIER_LENGTH 4096
+#define MAX_DATA_URI_LENGTH (50 * 1024 * 1024)  // 50 MB for data: URIs
+
   size_t len = strlen(specifier);
+
+  // data: URIs are detected BEFORE the regular length check so that large
+  // module sources encoded as data: URIs are not incorrectly rejected.
+  // (RFC 2397 data: URIs use "data:" prefix without "://" separator.)
+  if (starts_with(specifier, "data:")) {
+    if (len > MAX_DATA_URI_LENGTH) {
+      MODULE_DEBUG_RESOLVER("data: URI too long: %zu bytes (max: %d)", len, MAX_DATA_URI_LENGTH);
+      return NULL;
+    }
+    MODULE_DEBUG_RESOLVER("Parsing data: URI specifier (%zu bytes)", len);
+
+    JSRT_ModuleSpecifier* spec = (JSRT_ModuleSpecifier*)calloc(1, sizeof(JSRT_ModuleSpecifier));
+    if (!spec)
+      return NULL;
+
+    spec->value = strdup(specifier);
+    if (!spec->value) {
+      free(spec);
+      return NULL;
+    }
+
+    spec->type = JSRT_SPECIFIER_URL;
+    spec->protocol = strdup("data");
+    MODULE_DEBUG_RESOLVER("Detected data: URI specifier");
+    return spec;
+  }
+
+  // Regular specifiers: enforce the standard length limit
   if (len > MAX_SPECIFIER_LENGTH) {
     MODULE_DEBUG_RESOLVER("Specifier too long: %zu bytes (max: %d)", len, MAX_SPECIFIER_LENGTH);
     return NULL;
@@ -143,7 +176,7 @@ JSRT_ModuleSpecifier* jsrt_parse_specifier(const char* specifier) {
     return spec;
   }
 
-  // Check for URL specifiers (http://, https://, file://)
+  // Check for URL specifiers (http://, https://, file://, assets://)
   spec->protocol = extract_protocol(specifier);
   if (spec->protocol) {
     spec->type = JSRT_SPECIFIER_URL;

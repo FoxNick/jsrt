@@ -1,26 +1,20 @@
 #include "crypto_kdf.h"
 
-// Platform-specific includes for dynamic loading
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 #include <stdlib.h>
 #include <string.h>
 
 #include "../util/debug.h"
 #include "crypto.h"
 
-// Cross-platform dynamic loading abstractions
-#ifdef _WIN32
-extern HMODULE openssl_handle;
-#define JSRT_DLSYM(handle, name) ((void*)GetProcAddress(handle, name))
-#else
-extern void* openssl_handle;
-#define JSRT_DLSYM(handle, name) dlsym(handle, name)
+#ifdef OPENSSL_IS_BORINGSSL
+#include <openssl/hkdf.h>
 #endif
+
+// openssl_handle and JSRT_DLSYM are provided by crypto.h
+
+// Avoid macro redefinition warnings in static builds
+#undef EVP_PKEY_HKDF
+#undef EVP_PKEY_OP_DERIVE
 
 // OpenSSL function pointers for KDF
 typedef struct {
@@ -61,38 +55,30 @@ static bool load_kdf_functions(void) {
     return openssl_kdf_funcs.PKCS5_PBKDF2_HMAC != NULL;
   }
 
-  if (!openssl_handle) {
-    JSRT_Debug("JSRT_Crypto_KDF: OpenSSL handle not available");
-    return false;
+  // Static OpenSSL: use functions directly (already declared in OpenSSL headers)
+  {
+    void* handle = NULL;
+    // In static mode, openssl_handle is not used; just assign function pointers directly
+    openssl_kdf_funcs.PKCS5_PBKDF2_HMAC = (void*)PKCS5_PBKDF2_HMAC;
+    openssl_kdf_funcs.EVP_sha1 = (void*)EVP_sha1;
+    openssl_kdf_funcs.EVP_sha256 = (void*)EVP_sha256;
+    openssl_kdf_funcs.EVP_sha384 = (void*)EVP_sha384;
+    openssl_kdf_funcs.EVP_sha512 = (void*)EVP_sha512;
+    openssl_kdf_funcs.EVP_PKEY_CTX_new_id = (void*)EVP_PKEY_CTX_new_id;
+    openssl_kdf_funcs.EVP_PKEY_CTX_free = (void*)EVP_PKEY_CTX_free;
+    openssl_kdf_funcs.EVP_PKEY_derive_init = (void*)EVP_PKEY_derive_init;
+    openssl_kdf_funcs.EVP_PKEY_derive = (void*)EVP_PKEY_derive;
+#ifdef OPENSSL_IS_BORINGSSL
+    openssl_kdf_funcs.EVP_PKEY_CTX_ctrl = (void*)jsrt_EVP_PKEY_CTX_ctrl;
+    openssl_kdf_funcs.EVP_PKEY_CTX_ctrl_str = (void*)jsrt_EVP_PKEY_CTX_ctrl_str;
+#else
+    openssl_kdf_funcs.EVP_PKEY_CTX_ctrl = (void*)EVP_PKEY_CTX_ctrl;
+    openssl_kdf_funcs.EVP_PKEY_CTX_ctrl_str = (void*)EVP_PKEY_CTX_ctrl_str;
+#endif
   }
-
-  // Load PBKDF2 functions
-  openssl_kdf_funcs.PKCS5_PBKDF2_HMAC = JSRT_DLSYM(openssl_handle, "PKCS5_PBKDF2_HMAC");
-
-  // Load hash functions
-  openssl_kdf_funcs.EVP_sha1 = JSRT_DLSYM(openssl_handle, "EVP_sha1");
-  openssl_kdf_funcs.EVP_sha256 = JSRT_DLSYM(openssl_handle, "EVP_sha256");
-  openssl_kdf_funcs.EVP_sha384 = JSRT_DLSYM(openssl_handle, "EVP_sha384");
-  openssl_kdf_funcs.EVP_sha512 = JSRT_DLSYM(openssl_handle, "EVP_sha512");
-
-  // Load HKDF functions (optional, may not be available in older OpenSSL)
-  openssl_kdf_funcs.EVP_PKEY_CTX_new_id = JSRT_DLSYM(openssl_handle, "EVP_PKEY_CTX_new_id");
-  openssl_kdf_funcs.EVP_PKEY_CTX_free = JSRT_DLSYM(openssl_handle, "EVP_PKEY_CTX_free");
-  openssl_kdf_funcs.EVP_PKEY_derive_init = JSRT_DLSYM(openssl_handle, "EVP_PKEY_derive_init");
-  openssl_kdf_funcs.EVP_PKEY_derive = JSRT_DLSYM(openssl_handle, "EVP_PKEY_derive");
-  openssl_kdf_funcs.EVP_PKEY_CTX_ctrl = JSRT_DLSYM(openssl_handle, "EVP_PKEY_CTX_ctrl");
-  openssl_kdf_funcs.EVP_PKEY_CTX_ctrl_str = JSRT_DLSYM(openssl_handle, "EVP_PKEY_CTX_ctrl_str");
-
   kdf_funcs_loaded = true;
-
-  bool hkdf_available = openssl_kdf_funcs.EVP_PKEY_CTX_new_id && openssl_kdf_funcs.EVP_PKEY_derive_init &&
-                        openssl_kdf_funcs.EVP_PKEY_derive && openssl_kdf_funcs.EVP_PKEY_CTX_ctrl;
-
-  JSRT_Debug("JSRT_Crypto_KDF: OpenSSL KDF functions loaded - PBKDF2: %s, HKDF: %s",
-             openssl_kdf_funcs.PKCS5_PBKDF2_HMAC ? "available" : "unavailable",
-             hkdf_available ? "available" : "unavailable");
-
-  return openssl_kdf_funcs.PKCS5_PBKDF2_HMAC != NULL;
+  JSRT_Debug("JSRT_Crypto_KDF: Loaded OpenSSL KDF functions (static)");
+  return true;
 }
 
 // Get OpenSSL hash function for algorithm
@@ -178,6 +164,31 @@ int jsrt_crypto_hkdf_derive_key(jsrt_hkdf_params_t* params, const uint8_t* input
     JSRT_Debug("JSRT_Crypto_KDF: Unsupported hash algorithm for HKDF: %d", params->hash_algorithm);
     return -1;
   }
+
+#ifdef OPENSSL_IS_BORINGSSL
+  /* BoringSSL: use the one-shot HKDF() function directly.
+   * BoringSSL does not support the EVP_PKEY_HKDF interface. */
+  *derived_key = malloc(key_length);
+  if (!*derived_key) {
+    JSRT_Debug("JSRT_Crypto_KDF: Failed to allocate derived key buffer");
+    return -1;
+  }
+
+  int result = HKDF(*derived_key, key_length, (const EVP_MD*)hash_func,
+                    input_key_material, input_key_material_length,
+                    params->salt, params->salt_length,
+                    params->info, params->info_length);
+
+  if (result != 1) {
+    free(*derived_key);
+    *derived_key = NULL;
+    JSRT_Debug("JSRT_Crypto_KDF: BoringSSL HKDF derivation failed");
+    return -1;
+  }
+
+  JSRT_Debug("JSRT_Crypto_KDF: Successfully derived %zu bytes using BoringSSL HKDF", key_length);
+  return 0;
+#else
 
   // Create HKDF context
   void* ctx = openssl_kdf_funcs.EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
@@ -289,6 +300,7 @@ int jsrt_crypto_hkdf_derive_key(jsrt_hkdf_params_t* params, const uint8_t* input
 
   JSRT_Debug("JSRT_Crypto_KDF: Successfully derived %zu bytes using HKDF", key_length);
   return 0;
+#endif /* OPENSSL_IS_BORINGSSL */
 }
 
 // Helper functions

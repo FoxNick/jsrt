@@ -15,14 +15,17 @@
 #include "module/core/module_loader.h"
 #include "module/module.h"
 #include "module/protocols/file_handler.h"
+#include "module/protocols/data_handler.h"
 #include "module/protocols/protocol_registry.h"
 #include "node/module/compile_cache.h"
 #include "node/module/error_stack.h"
 #include "node/module/hooks.h"
 #include "node/module/sourcemap.h"
 #include "node/net/net_internal.h"
+#include "node/node_modules.h"
 #include "node/process/process.h"
 #include "node/process/process_node.h"
+#include "runtime/node_compat_js.h"
 
 // Forward declaration to avoid including node_buffer.h which conflicts with system headers
 JSValue JSRT_InitNodeBuffer(JSContext* ctx);
@@ -123,8 +126,10 @@ static void jsrt_setup_error_stack_fix(JSRT_Runtime* rt) {
   // CommonJS wrapper adds 2 lines (function header + registration), so subtract 2 from line numbers
   const char* error_stack_fix =
       "globalThis.__jsrt_cjs_modules=globalThis.__jsrt_cjs_modules||new Set();"
-      // Store cwd for path normalization
-      "const __jsrt_cwd=process.cwd()+'/';"
+      // Store cwd for path normalization - use try/catch for Android compatibility
+      // where getcwd() may fail in sandboxed environments
+      "let __jsrt_cwd='';"
+      "try{__jsrt_cwd=(typeof process!=='undefined'&&typeof process.cwd==='function')?process.cwd()+'/':'';}catch(e){}"
       // Wrap Error constructor to fix stack traces
       "const OrigError=Error;"
       "globalThis.Error=function Error(...args){"
@@ -147,7 +152,9 @@ static void jsrt_setup_error_stack_fix(JSRT_Runtime* rt) {
       "}"
       "}"
       // Convert absolute paths to relative paths for consistency with ESM
+      "if(__jsrt_cwd){"
       "s=s.replace(new RegExp(__jsrt_cwd.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&'),'g'),'');"
+      "}"
       "err.stack=s;"
       "}"
       "return err;"
@@ -167,9 +174,34 @@ static void jsrt_setup_error_stack_fix(JSRT_Runtime* rt) {
 
 JSRT_Runtime* JSRT_RuntimeNew() {
   JSRT_Runtime* rt = malloc(sizeof(JSRT_Runtime));
+  if (rt == NULL) {
+    fprintf(stderr, "Error: Failed to allocate JSRT_Runtime (out of memory)\n");
+    fflush(stderr);
+    return NULL;
+  }
+  memset(rt, 0, sizeof(JSRT_Runtime));
+
+  JSRT_Dbg("JS_NewRuntime...");
   rt->rt = JS_NewRuntime();
+  JSRT_Dbg("JS_NewRuntime=%p", (void*)rt->rt);
+  if (rt->rt == NULL) {
+    fprintf(stderr, "Error: JS_NewRuntime() failed (out of memory)\n");
+    fflush(stderr);
+    free(rt);
+    return NULL;
+  }
   JS_SetRuntimeOpaque(rt->rt, rt);
+
+  JSRT_Dbg("JS_NewContext...");
   rt->ctx = JS_NewContext(rt->rt);
+  JSRT_Dbg("JS_NewContext=%p", (void*)rt->ctx);
+  if (rt->ctx == NULL) {
+    fprintf(stderr, "Error: JS_NewContext() failed (out of memory)\n");
+    fflush(stderr);
+    JS_FreeRuntime(rt->rt);
+    free(rt);
+    return NULL;
+  }
   JS_SetContextOpaque(rt->ctx, rt);
 
   rt->global = JS_GetGlobalObject(rt->ctx);
@@ -190,6 +222,12 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   rt->exception_values = malloc(rt->exception_values_capacity * sizeof(JSValue));
 
   rt->uv_loop = malloc(sizeof(uv_loop_t));
+  // Set the libuv thread pool size before uv_loop_init. The default is 4,
+  // which is too small for concurrent HTTPS fetches (each offloaded to a
+  // worker thread via uv_queue_work). 32 allows up to 32 concurrent SSL
+  // operations, supporting aggregate search across many sources simultaneously.
+  // This must be set before any uv loop/threadpool initialization.
+  setenv("UV_THREADPOOL_SIZE", "32", 0);  // 0 = don't overwrite if already set
   uv_loop_init(rt->uv_loop);
   rt->uv_loop->data = rt;
 
@@ -198,8 +236,12 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   // Initialize protocol registry for new module system
   jsrt_init_protocol_handlers();
 
-  // Register default protocol handlers (file://, http://, https://)
+  // Register default protocol handlers (file://, data:)
+  // Per Node.js standard module system, only file:, node:, and data: URL schemes
+  // are supported. assets:// is NOT a standard Node.js protocol - it is handled
+  // in the JS layer by converting to absolute file paths.
   jsrt_file_handler_init();
+  jsrt_data_handler_init();
 
   // Create and initialize new module loader
   rt->module_loader = jsrt_module_loader_create(rt->ctx);
@@ -232,6 +274,7 @@ JSRT_Runtime* JSRT_RuntimeNew() {
     JSRT_Debug("Failed to create module hook registry");
   }
 
+  JSRT_Dbg("std modules...");
   JSRT_RuntimeSetupStdConsole(rt);
   JSRT_RuntimeSetupStdTimer(rt);
   JSRT_RuntimeSetupStdEncoding(rt);
@@ -248,21 +291,31 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   JSRT_RuntimeSetupStdBlob(rt);
   JSRT_RuntimeSetupStdFormData(rt);
   // JSRT_RuntimeSetupStdFetch(rt);  // Replaced with llhttp version
+  JSRT_Dbg("http fetch...");
   JSRT_RuntimeSetupHttpFetch(rt);
   jsrt_ensure_fetch_prototypes(rt);
+  JSRT_Dbg("crypto...");
   JSRT_RuntimeSetupStdCrypto(rt);
+  JSRT_Dbg("ffi...");
   JSRT_RuntimeSetupStdFFI(rt);
+  JSRT_Dbg("process...");
   JSRT_RuntimeSetupStdProcess(rt);
+  JSRT_Dbg("wasm...");
   JSRT_RuntimeSetupStdWebAssembly(rt);
+  JSRT_Dbg("std module init...");
   JSRT_StdModuleInit(rt);
+  JSRT_Dbg("std cjs init...");
   JSRT_StdCommonJSInit(rt);
 
   // Initialize Node.js globals for compatibility
+  JSRT_Dbg("node globals...");
   JSRT_RuntimeSetupNodeGlobals(rt);
 
   // Setup Error.stack line number fix for CommonJS modules
+  JSRT_Dbg("error stack fix...");
   jsrt_setup_error_stack_fix(rt);
 
+  JSRT_Dbg("runtime ready");
   return rt;
 }
 
@@ -340,6 +393,9 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
 
   // Clean up deferred net module structs after loop is closed
   jsrt_net_cleanup_deferred();
+
+  // Clean up deferred VM child contexts after loop is closed
+  js_vm_cleanup_deferred();
 
   JS_FreeContext(rt->ctx);
   rt->ctx = NULL;
@@ -577,28 +633,72 @@ JSRT_EvalResult JSRT_RuntimeEval(JSRT_Runtime* rt, const char* filename, const c
 
   bool is_module = JSRT_PathHasSuffix(filename, ".mjs") || JS_DetectModule((const char*)code, length);
   int eval_flags = is_module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL;
+  JSRT_Dbg("eval: is_module=%d flags=%d", is_module, eval_flags);
 
   // JSRT_Debug("eval: filename=%s module=%d code=\n%s", filename, is_module, code);
 
-  result.value = JS_Eval(rt->ctx, code, length, filename, eval_flags);
+  if (is_module) {
+    // For ES modules: compile first, set up import.meta, then evaluate
+    JSRT_Dbg("compiling module...");
+    JSValue compiled = JS_Eval(rt->ctx, code, length, filename,
+                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    JSRT_Dbg("compiled=%p exception=%d", (void*)JS_VALUE_GET_PTR(compiled), JS_IsException(compiled));
+    if (JS_IsException(compiled)) {
+      result.value = compiled;
+      result.is_error = true;
+      JSValue e = JS_GetException(rt->ctx);
+      result.error = JSRT_RuntimeGetExceptionString(rt, e);
+      result.error_length = strlen(result.error);
+      JSRT_RuntimeFreeValue(rt, e);
+      return result;
+    }
+
+    // Set up import.meta for the main module
+    JSRT_Dbg("import.meta setup...");
+    JSModuleDef* m = JS_VALUE_GET_PTR(compiled);
+    JSValue meta_obj = JS_GetImportMeta(rt->ctx, m);
+    JSRT_Dbg("meta_obj=%p", (void*)JS_VALUE_GET_PTR(meta_obj));
+    if (!JS_IsUndefined(meta_obj)) {
+      // Build file:// URL from filename
+      char* abs_path = NULL;
+      if (filename[0] == '/') {
+        abs_path = strdup(filename);
+      } else {
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd))) {
+          abs_path = malloc(strlen(cwd) + strlen(filename) + 2);
+          snprintf(abs_path, strlen(cwd) + strlen(filename) + 2, "%s/%s", cwd, filename);
+        }
+      }
+      if (abs_path) {
+        // Simple URL encoding: just prefix with file://
+        char* url = malloc(strlen(abs_path) + 8);
+        snprintf(url, strlen(abs_path) + 8, "file://%s", abs_path);
+        JS_SetPropertyStr(rt->ctx, meta_obj, "url", JS_NewString(rt->ctx, url));
+        free(url);
+        free(abs_path);
+      }
+      JS_FreeValue(rt->ctx, meta_obj);
+    }
+
+    // Evaluate the compiled module
+    JSRT_Dbg("JS_EvalFunction...");
+    result.value = JS_EvalFunction(rt->ctx, compiled);
+    JSRT_Dbg("JS_EvalFunction done");
+  } else {
+    JSRT_Dbg("JS_Eval global...");
+    result.value = JS_Eval(rt->ctx, code, length, filename, eval_flags);
+    JSRT_Dbg("JS_Eval global done");
+  }
 
   // For ES modules, we need to ensure the module code executes properly
   if (is_module && !JS_IsException(result.value)) {
-    // ES modules are evaluated asynchronously - we need to run pending jobs
-    // to ensure the module body executes
-    JSRT_Debug("ES module evaluation - running pending jobs to execute module code");
-
-    // Run pending jobs multiple times to ensure module execution
-    for (int i = 0; i < 10; i++) {
-      if (!JS_IsJobPending(rt->rt))
-        break;
-      int job_result = JS_ExecutePendingJob(rt->rt, &rt->ctx);
-      JSRT_Debug("ES module job execution cycle %d: result=%d", i, job_result);
-      if (job_result < 0) {
-        JSRT_Debug("ES module job execution failed");
-        break;
-      }
-    }
+    // ES modules may have top-level await (TLA) in themselves or in
+    // dependencies. JS_EvalFunction returns a Promise when TLA is present.
+    // We do NOT run pending jobs here - that is handled by
+    // JSRT_RuntimeAwaitEvalResult which can also run the libuv event loop
+    // for async I/O (e.g. await import() needs file I/O).
+    JSRT_Debug("ES module evaluation - deferring to JSRT_RuntimeAwaitEvalResult");
   }
 
   if (JS_IsException(result.value)) {
@@ -616,31 +716,70 @@ JSRT_EvalResult JSRT_RuntimeAwaitEvalResult(JSRT_Runtime* rt, JSRT_EvalResult* r
   JSRT_EvalResult new_result = JSRT_EvalResultDefault();
   new_result.rt = rt;
 
-  // Process ONLY immediate pending JS jobs, no event loop processing
-  // This prevents hanging when server.listen() creates libuv handles
-  // The main event loop in JSRT_RuntimeRun will handle ALL async operations
-  JSRT_Debug("await eval result: processing immediate pending JS jobs only");
+  /* Following the txiki.js pattern (TJS_EvalModuleContent + TJS_Run):
+   *
+   * For modules with TLA, JS_EvalFunction returns a Promise. We do NOT try
+   * to synchronously await it here - instead, we let JSRT_RuntimeRun's event
+   * loop drain microtasks and process I/O until the Promise settles naturally.
+   * This mirrors txiki.js where TJS_EvalModuleContent just calls
+   * JS_EvalFunction and TJS_Run handles the rest via the uv loop.
+   *
+   * We attach a then/catch handler solely to surface unhandled TLA rejections
+   * as errors (so the process doesn't silently hang on a rejected module).
+   */
 
-  // Process pending JS jobs (e.g., module initialization, synchronous promises)
-  for (int i = 0; i < 3; i++) {
-    if (!JS_IsJobPending(rt->rt)) {
-      JSRT_Debug("No more pending jobs after %d cycles", i);
-      break;
-    }
-
-    bool js_ret = JSRT_RuntimeRunTicket(rt);
-    JSRT_Debug("await eval result: cycle %d, js_ret=%d", i, js_ret);
-
-    if (!js_ret) {
-      JSRT_Debug("JavaScript execution failed");
-      break;
-    }
+  int is_promise = 0;
+  if (JS_IsObject(res->value)) {
+    JSValue then_val = JS_GetPropertyStr(rt->ctx, res->value, "then");
+    is_promise = JS_IsFunction(rt->ctx, then_val);
+    JS_FreeValue(rt->ctx, then_val);
   }
 
-  // Do NOT run uv_run here - it causes hanging when server.listen() is called
-  // console.log and other I/O will be flushed by JSRT_RuntimeRun
+  if (is_promise) {
+    /* Attach then/catch handlers to track TLA resolution and surface errors.
+     * The catch handler prints detailed error info because QuickJS may reject
+     * with plain objects (not Error instances) that console.error can't
+     * introspect by default. */
+    const char* tracker_code =
+      "(function(p) {"
+      "  var logErr = function(e) {"
+      "    var parts = ['Unhandled TLA rejection:'];"
+      "    if (e === null || e === undefined) {"
+      "      parts.push(String(e));"
+      "    } else if (typeof e === 'object') {"
+      "      parts.push('type=' + (e.constructor && e.constructor.name || 'Object'));"
+      "      if (e.message) parts.push('message=' + e.message);"
+      "      if (e.name) parts.push('name=' + e.name);"
+      "      if (e.code) parts.push('code=' + e.code);"
+      "      if (e.category) parts.push('category=' + e.category);"
+      "      if (e.stack) parts.push('stack=' + e.stack);"
+      "      /* Try to enumerate own properties for plain objects */"
+      "      try {"
+      "        var keys = Object.keys(e);"
+      "        if (keys.length > 0) parts.push('keys=[' + keys.join(',') + ']');"
+      "        var json = JSON.stringify(e);"
+      "        if (json && json !== '{}') parts.push('json=' + json);"
+      "      } catch(ex) {}"
+      "      if (parts.length === 1) parts.push('[empty object]');"
+      "    } else {"
+      "      parts.push(String(e));"
+      "    }"
+      "    console.error(parts.join(' '));"
+      "    globalThis.__tla_error = e;"
+      "  };"
+      "  p.then(function(v) {"
+      "    globalThis.__tla_resolved = true;"
+      "  }, logErr);"
+      "})";
+    JSValue tracker_fn = JS_Eval(rt->ctx, tracker_code, strlen(tracker_code),
+                                 "<tla-tracker>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(tracker_fn)) {
+      JSValue arg = res->value;
+      JS_Call(rt->ctx, tracker_fn, JS_UNDEFINED, 1, &arg);
+    }
+    JS_FreeValue(rt->ctx, tracker_fn);
+  }
 
-  // Just return the original value without checking Promise state
   new_result.value = res->value;
   res->value = JS_UNDEFINED;
   return new_result;
@@ -649,22 +788,31 @@ JSRT_EvalResult JSRT_RuntimeAwaitEvalResult(JSRT_Runtime* rt, JSRT_EvalResult* r
 bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
   uint64_t counter = 0;
   for (;; counter++) {
-    // JSRT_Debug("runtime run loop: counter=%d", counter);
+    // Drain nextTick callbacks and microtasks BEFORE processing I/O events.
+    // In Node.js, nextTick has higher priority than timers and I/O callbacks.
+    // This must happen before uv_run to maintain correct event loop semantics.
+    // Following txiki.js tjs__execute_jobs pattern: drain ALL pending jobs
+    // in a tight loop until none remain.
+    while (jsrt_process_has_next_tick() || JS_IsJobPending(rt->rt)) {
+      if (!JSRT_RuntimeRunTicket(rt)) {
+        return false;
+      }
+    }
 
-    // Check if we have pending JavaScript jobs
-    bool has_js_jobs = JS_IsJobPending(rt->rt);
-
-    // If we have JavaScript jobs, use NOWAIT to process them quickly
-    // If we only have async I/O, use DEFAULT to block and wait efficiently
-    uv_run_mode mode = has_js_jobs ? UV_RUN_NOWAIT : UV_RUN_DEFAULT;
-
-    int ret = uv_run(rt->uv_loop, mode);
+    // All JS jobs are drained, now process I/O events.
+    // Following the txiki.js pattern (TJS_Run with uv__maybe_idle):
+    // - When there are pending JS jobs, use UV_RUN_NOWAIT to avoid blocking
+    //   (the idle handle in txiki.js prevents blocking; we emulate by using NOWAIT)
+    // - When there are no pending jobs, use UV_RUN_ONCE to block for I/O
+    //   (this allows the loop to sleep when idle, e.g. waiting for HTTP requests)
+    bool has_pending = JS_IsJobPending(rt->rt) || jsrt_process_has_next_tick();
+    int ret = uv_run(rt->uv_loop, has_pending ? UV_RUN_NOWAIT : UV_RUN_ONCE);
     if (ret < 0) {
       JSRT_Debug("uv_run error: ret=%d", ret);
       return false;
     }
-    // JSRT_Debug("runtime run loop: uv_run ret=%d, mode=%s", ret, has_js_jobs ? "NOWAIT" : "DEFAULT");
 
+    // Process any JS jobs that were queued during I/O callbacks
     if (!JSRT_RuntimeRunTicket(rt)) {
       return false;
     }
@@ -674,21 +822,13 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
     }
 
     // Check if we still have work to do
-    if (JS_IsJobPending(rt->rt)) {
-      // JSRT_Debug("runtime run loop: js has pending job, counter=%d", counter);
+    if (JS_IsJobPending(rt->rt) || jsrt_process_has_next_tick()) {
       continue;
     }
 
     if (uv_loop_alive(rt->uv_loop)) {
-#ifdef DEBUG
-      if (counter % 10 == 0) {
-        JSRT_Debug("uv_loop still alive counter=%llu", (unsigned long long)counter);
-        uv_print_active_handles(rt->uv_loop, stderr);
-        fflush(stderr);
-      }
-#endif
-      // If we used DEFAULT mode and there are still active handles,
-      // it means we processed some events, continue the loop
+      // If there are still active handles (e.g., listening servers, timers),
+      // continue the loop to process more I/O events and microtasks
       continue;
     }
 
@@ -922,6 +1062,20 @@ void JSRT_RuntimeSetupNodeGlobals(JSRT_Runtime* rt) {
   // Make __dirname and __filename available globally for CommonJS modules
   JS_SetPropertyStr(rt->ctx, rt->global, "__dirname", JS_NewString(rt->ctx, "."));
   JS_SetPropertyStr(rt->ctx, rt->global, "__filename", JS_NewString(rt->ctx, "__main__.js"));
+
+  // Node v22 compatibility layer: Buffer numeric accessors + Web Stream globals.
+  // Pure-JS, GC-managed; evaluated once at runtime setup. Failure is non-fatal.
+  {
+    JSValue compat = JS_Eval(rt->ctx, JSRT_NODE_COMPAT_JS, strlen(JSRT_NODE_COMPAT_JS),
+                             "node:compat", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(compat)) {
+      JS_FreeValue(rt->ctx, compat);
+      JSRT_Debug("node compat layer eval failed (non-fatal)");
+    } else {
+      JS_FreeValue(rt->ctx, compat);
+      JSRT_Debug("Node compatibility layer installed");
+    }
+  }
 
   JSRT_Debug("Node.js global variables setup complete");
 }

@@ -12,15 +12,55 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   }
 
   int port = 0;
-  JS_ToInt32(ctx, &port, argv[0]);
-  if (port < 0 || port > 65535) {
-    return JS_ThrowRangeError(ctx, "Port must be between 0 and 65535");
+  const char* host = "0.0.0.0";
+  JSValue callback = JS_UNDEFINED;
+  bool host_allocated = false;
+
+  // Check if first argument is an options object (Node.js style: listen({ port, host, ... }))
+  if (JS_IsObject(argv[0]) && !JS_IsFunction(ctx, argv[0])) {
+    JSValue port_val = JS_GetPropertyStr(ctx, argv[0], "port");
+    if (!JS_IsUndefined(port_val) && !JS_IsNull(port_val)) {
+      JS_ToInt32(ctx, &port, port_val);
+    }
+    JS_FreeValue(ctx, port_val);
+
+    JSValue host_val = JS_GetPropertyStr(ctx, argv[0], "host");
+    if (!JS_IsUndefined(host_val) && !JS_IsNull(host_val)) {
+      host = JS_ToCString(ctx, host_val);
+      host_allocated = true;
+    }
+    JS_FreeValue(ctx, host_val);
+
+    JSValue cb_val = JS_GetPropertyStr(ctx, argv[0], "cb");
+    if (!JS_IsUndefined(cb_val) && JS_IsFunction(ctx, cb_val)) {
+      callback = JS_DupValue(ctx, cb_val);
+    }
+    JS_FreeValue(ctx, cb_val);
+
+    // Also check for path (Unix socket) - for now just ignore
+    // Also check for backlog
+  } else {
+    // Original behavior: listen(port[, host][, backlog][, callback])
+    JS_ToInt32(ctx, &port, argv[0]);
+
+    // Only treat argv[1] as host if it's NOT a function (could be callback)
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsFunction(ctx, argv[1])) {
+      host = JS_ToCString(ctx, argv[1]);
+      host_allocated = true;
+    }
+
+    // Find the callback parameter
+    if (argc > 2 && JS_IsFunction(ctx, argv[2])) {
+      callback = JS_DupValue(ctx, argv[2]);
+    } else if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
+      callback = JS_DupValue(ctx, argv[1]);
+    }
   }
 
-  const char* host = "0.0.0.0";
-  // Only treat argv[1] as host if it's NOT a function (could be callback)
-  if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsFunction(ctx, argv[1])) {
-    host = JS_ToCString(ctx, argv[1]);
+  if (port < 0 || port > 65535) {
+    if (host_allocated) JS_FreeCString(ctx, host);
+    if (!JS_IsUndefined(callback)) JS_FreeValue(ctx, callback);
+    return JS_ThrowRangeError(ctx, "Port must be between 0 and 65535");
   }
 
   // Store server info
@@ -28,7 +68,7 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   free(server->host);
   server->host = strdup(host);
 
-  if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsFunction(ctx, argv[1])) {
+  if (host_allocated) {
     JS_FreeCString(ctx, host);
   }
 
@@ -82,6 +122,9 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
   server->listening = true;
 
+  // Set listening property on JavaScript object
+  JS_SetPropertyStr(ctx, server->server_obj, "listening", JS_TRUE);
+
   // Emit 'listening' event
   JSValue emit = JS_GetPropertyStr(ctx, server->server_obj, "emit");
   if (JS_IsFunction(ctx, emit)) {
@@ -91,20 +134,11 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   }
   JS_FreeValue(ctx, emit);
 
-  // Find the callback parameter - can be at different positions
-  // listen(port, callback) - callback is argv[1]
-  // listen(port, host, callback) - callback is argv[2]
-  JSValue callback = JS_UNDEFINED;
-  if (argc > 2 && JS_IsFunction(ctx, argv[2])) {
-    callback = argv[2];
-  } else if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
-    callback = argv[1];
-  }
-
   // Schedule callback for async execution if provided
+  // (callback was already extracted above from either object options or positional args)
   if (!JS_IsUndefined(callback)) {
     // Store callback for async execution
-    server->listen_callback = JS_DupValue(ctx, callback);
+    server->listen_callback = callback;  // Takes ownership of the DupValue'd callback
 
     // Allocate and initialize timer for next tick callback execution
     server->callback_timer = (uv_timer_t*)malloc(sizeof(uv_timer_t));
@@ -123,7 +157,7 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     server->listen_callback = JS_UNDEFINED;
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 // Close callback - called after server handle is closed
@@ -281,27 +315,27 @@ JSValue js_server_get_connections(JSContext* ctx, JSValueConst this_val, int arg
 JSValue js_server_ref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetServer* server = JS_GetOpaque(this_val, js_server_class_id);
   if (!server || server->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (server->listening) {
     uv_ref((uv_handle_t*)&server->handle);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_server_unref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetServer* server = JS_GetOpaque(this_val, js_server_class_id);
   if (!server || server->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (server->listening) {
     uv_unref((uv_handle_t*)&server->handle);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_server_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {

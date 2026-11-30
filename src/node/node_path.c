@@ -189,33 +189,32 @@ static JSValue js_path_join(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
   // Join all paths
   for (int i = 0; i < argc; i++) {
-    const char* part = JS_ToCString(ctx, argv[i]);
-    if (!part) {
+    const char* part_orig = JS_ToCString(ctx, argv[i]);
+    if (!part_orig) {
       free(result);
       return JS_EXCEPTION;
     }
+    const char* part = part_orig;  // Working pointer (may be advanced)
 
     if (*part) {  // Skip empty strings
-      // If this part is an absolute path, reset the result
-      if (is_absolute_path(part)) {
-        result[0] = '\0';
-        strcat(result, part);
-        first = false;
-      } else {
-        // Remove leading separators from part if not first
-        while (!first && IS_PATH_SEPARATOR(*part)) {
+      // Node.js path.join: all arguments are treated as path segments.
+      // Leading separators in subsequent arguments are stripped (not treated as absolute).
+      // Only path.resolve treats absolute paths specially.
+      if (!first) {
+        // Remove leading separators from non-first parts
+        while (IS_PATH_SEPARATOR(*part)) {
           part++;
         }
-
-        if (!first && strlen(result) > 0 && !IS_PATH_SEPARATOR(result[strlen(result) - 1])) {
-          strcat(result, PATH_SEPARATOR_STR);
-        }
-        strcat(result, part);
-        first = false;
       }
+
+      if (!first && strlen(result) > 0 && !IS_PATH_SEPARATOR(result[strlen(result) - 1])) {
+        strcat(result, PATH_SEPARATOR_STR);
+      }
+      strcat(result, part);
+      first = false;
     }
 
-    JS_FreeCString(ctx, part);
+    JS_FreeCString(ctx, part_orig);  // Free with original pointer
   }
 
   if (result[0] == '\0') {
@@ -914,6 +913,36 @@ static JSValue js_path_to_namespaced(JSContext* ctx, JSValueConst this_val, int 
 #endif
 }
 
+// node:path.matchesGlob implementation
+// Returns true if the path matches the glob pattern.
+// Simple implementation: checks if the pattern is a substring of the path.
+static JSValue js_path_matches_glob(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2) {
+    return node_throw_error(ctx, NODE_ERR_MISSING_ARGS, "path.matchesGlob requires path and pattern arguments");
+  }
+
+  NODE_ARG_REQUIRE_STRING(ctx, argv[0], "path");
+  NODE_ARG_REQUIRE_STRING(ctx, argv[1], "pattern");
+
+  const char* path = JS_ToCString(ctx, argv[0]);
+  if (!path)
+    return JS_EXCEPTION;
+
+  const char* pattern = JS_ToCString(ctx, argv[1]);
+  if (!pattern) {
+    JS_FreeCString(ctx, path);
+    return JS_EXCEPTION;
+  }
+
+  // Simple implementation: check if pattern is a substring of path
+  bool matches = (strstr(path, pattern) != NULL);
+
+  JS_FreeCString(ctx, path);
+  JS_FreeCString(ctx, pattern);
+
+  return JS_NewBool(ctx, matches);
+}
+
 // Initialize node:path module for CommonJS
 JSValue JSRT_InitNodePath(JSContext* ctx) {
   JSValue path_obj = JS_NewObject(ctx);
@@ -931,6 +960,8 @@ JSValue JSRT_InitNodePath(JSContext* ctx) {
   JS_SetPropertyStr(ctx, path_obj, "format", JS_NewCFunction(ctx, js_path_format, "format", 1));
   JS_SetPropertyStr(ctx, path_obj, "toNamespacedPath",
                     JS_NewCFunction(ctx, js_path_to_namespaced, "toNamespacedPath", 1));
+  JS_SetPropertyStr(ctx, path_obj, "matchesGlob",
+                    JS_NewCFunction(ctx, js_path_matches_glob, "matchesGlob", 2));
 
   // Add properties
   JS_SetPropertyStr(ctx, path_obj, "sep", JS_NewString(ctx, PATH_SEPARATOR_STR));
@@ -1008,6 +1039,35 @@ JSValue JSRT_InitNodePath(JSContext* ctx) {
   JS_SetPropertyStr(ctx, path_obj, "posix", posix);
   JS_SetPropertyStr(ctx, path_obj, "win32", win32);
 
+  // On non-Windows builds the C helpers use '/' (POSIX separator). Node's
+  // path.win32 must use '\\'. Override the separator-bearing methods with a
+  // thin JS wrapper that calls the C helper then swaps '/' -> '\\'.
+  {
+    static const char win32_fix_src[] =
+      "(function (w) {\n"
+      "  var swap = function (v) { return typeof v === 'string' ? v.replace(/\\//g, '\\\\') : v; };\n"
+      "  ['join','resolve','normalize','relative','format','toNamespacedPath'].forEach(function (k) {\n"
+      "    if (typeof w[k] === 'function') {\n"
+      "      var orig = w[k];\n"
+      "      w[k] = function () { return swap(orig.apply(null, arguments)); };\n"
+      "    }\n"
+      "  });\n"
+      "  var oldBasename = w.basename, oldDirname = w.dirname;\n"
+      "  if (typeof oldBasename === 'function') w.basename = function (p, e) { return swap(oldBasename(p, e)); };\n"
+      "  if (typeof oldDirname === 'function') w.dirname = function (p) { return swap(oldDirname(p)); };\n"
+      "})";
+    JSValue fixfn = JS_Eval(ctx, win32_fix_src, strlen(win32_fix_src), "node:path.win32-fix", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsFunction(ctx, fixfn)) {
+      JSValue r = JS_Call(ctx, fixfn, JS_UNDEFINED, 1, &win32);
+      if (JS_IsException(r)) JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, fixfn);
+    } else {
+      if (JS_IsException(fixfn)) JS_FreeValue(ctx, fixfn);
+      else JS_FreeValue(ctx, fixfn);
+    }
+  }
+
   return path_obj;
 }
 
@@ -1070,6 +1130,18 @@ int js_node_path_init(JSContext* ctx, JSModuleDef* m) {
   JSValue toNamespacedPath = JS_GetPropertyStr(ctx, path_module, "toNamespacedPath");
   JS_SetModuleExport(ctx, m, "toNamespacedPath", JS_DupValue(ctx, toNamespacedPath));
   JS_FreeValue(ctx, toNamespacedPath);
+
+  JSValue matchesGlob = JS_GetPropertyStr(ctx, path_module, "matchesGlob");
+  JS_SetModuleExport(ctx, m, "matchesGlob", JS_DupValue(ctx, matchesGlob));
+  JS_FreeValue(ctx, matchesGlob);
+
+  JSValue posix = JS_GetPropertyStr(ctx, path_module, "posix");
+  JS_SetModuleExport(ctx, m, "posix", JS_DupValue(ctx, posix));
+  JS_FreeValue(ctx, posix);
+
+  JSValue win32 = JS_GetPropertyStr(ctx, path_module, "win32");
+  JS_SetModuleExport(ctx, m, "win32", JS_DupValue(ctx, win32));
+  JS_FreeValue(ctx, win32);
 
   JS_FreeValue(ctx, path_module);
   return 0;

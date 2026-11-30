@@ -14,13 +14,19 @@
 #include <unistd.h>
 #endif
 
-// Global array to store nextTick callbacks
-static JSValue* next_tick_callbacks = NULL;
+// Global array to store nextTick callbacks and their arguments
+typedef struct {
+  JSValue callback;
+  JSValue* args;
+  int argc;
+} NextTickEntry;
+
+static NextTickEntry* next_tick_entries = NULL;
 static size_t next_tick_count = 0;
 static size_t next_tick_capacity = 0;
 
-// Process nextTick function
-static JSValue js_process_next_tick(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+// Process nextTick function - non-static so nodejs.c can delegate to it
+JSValue js_process_next_tick(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
     return JS_ThrowTypeError(ctx, "nextTick requires a function argument");
   }
@@ -28,40 +34,69 @@ static JSValue js_process_next_tick(JSContext* ctx, JSValueConst this_val, int a
   // Expand callback array if needed
   if (next_tick_count >= next_tick_capacity) {
     size_t new_capacity = next_tick_capacity == 0 ? 8 : next_tick_capacity * 2;
-    JSValue* new_callbacks = realloc(next_tick_callbacks, new_capacity * sizeof(JSValue));
-    if (!new_callbacks) {
+    NextTickEntry* new_entries = realloc(next_tick_entries, new_capacity * sizeof(NextTickEntry));
+    if (!new_entries) {
       return JS_ThrowOutOfMemory(ctx);
     }
-    next_tick_callbacks = new_callbacks;
+    next_tick_entries = new_entries;
     next_tick_capacity = new_capacity;
   }
 
-  // Store the callback (duplicate the value to prevent GC)
-  next_tick_callbacks[next_tick_count] = JS_DupValue(ctx, argv[0]);
+  // Store the callback and extra arguments
+  NextTickEntry* entry = &next_tick_entries[next_tick_count];
+  entry->callback = JS_DupValue(ctx, argv[0]);
+  entry->argc = argc - 1;
+  if (entry->argc > 0) {
+    entry->args = malloc(entry->argc * sizeof(JSValue));
+    for (int i = 0; i < entry->argc; i++) {
+      entry->args[i] = JS_DupValue(ctx, argv[i + 1]);
+    }
+  } else {
+    entry->args = NULL;
+  }
   next_tick_count++;
 
   return JS_UNDEFINED;
 }
 
+// Check if there are pending nextTick callbacks
+bool jsrt_process_has_next_tick(void) {
+  return next_tick_count > 0;
+}
+
 // Execute all nextTick callbacks
 void jsrt_process_execute_next_tick(JSContext* ctx) {
+  // Execute only ONE nextTick callback per call.
+  // This matches Node.js behavior more closely: nextTick callbacks are executed
+  // one at a time, with microtasks drained between each.
+  // Running all callbacks in a loop can cause use-after-free if one callback
+  // frees an object that another callback references.
   if (next_tick_count == 0) {
     return;
   }
 
-  // Execute all callbacks
-  for (size_t i = 0; i < next_tick_count; i++) {
-    JSValue result = JS_Call(ctx, next_tick_callbacks[i], JS_UNDEFINED, 0, NULL);
-    if (JS_IsException(result)) {
-      // Log the exception but continue with other callbacks
-      js_std_dump_error(ctx);
-    }
-    JS_FreeValue(ctx, result);
-    JS_FreeValue(ctx, next_tick_callbacks[i]);
-  }
+  // Take the first entry
+  NextTickEntry entry = next_tick_entries[0];
 
-  // Reset the callback array
-  next_tick_count = 0;
+  // Shift remaining entries
+  if (next_tick_count > 1) {
+    memmove(next_tick_entries, next_tick_entries + 1, (next_tick_count - 1) * sizeof(NextTickEntry));
+  }
+  next_tick_count--;
+
+  // Execute the callback
+  JSValue result = JS_Call(ctx, entry.callback, JS_UNDEFINED, entry.argc, entry.args);
+  if (JS_IsException(result)) {
+    js_std_dump_error(ctx);
+  }
+  JS_FreeValue(ctx, result);
+  JS_FreeValue(ctx, entry.callback);
+  if (entry.args) {
+    for (int j = 0; j < entry.argc; j++) {
+      JS_FreeValue(ctx, entry.args[j]);
+    }
+    free(entry.args);
+  }
 }
 
 // Process memory usage function
@@ -135,11 +170,24 @@ void jsrt_process_node_init(JSContext* ctx, JSValue process_obj) {
   JS_SetPropertyStr(ctx, process_obj, "abort", JS_NewCFunction(ctx, js_process_abort, "abort", 0));
 }
 
-// Cleanup function for nextTick callbacks
-void jsrt_process_node_cleanup(void) {
-  if (next_tick_callbacks) {
-    free(next_tick_callbacks);
-    next_tick_callbacks = NULL;
+// Cleanup function for nextTick callbacks.
+// Uses JS_FreeValueRT(rt, ...) instead of JS_FreeValue(NULL, ...) because the
+// stored JSValues must be released against a valid JSRuntime*. The nextTick
+// entries are global (not tied to a specific JSContext), so the runtime-level
+// free function is the correct choice here.
+void jsrt_process_node_cleanup(JSRuntime* rt) {
+  if (next_tick_entries) {
+    for (size_t i = 0; i < next_tick_count; i++) {
+      JS_FreeValueRT(rt, next_tick_entries[i].callback);
+      if (next_tick_entries[i].args) {
+        for (int j = 0; j < next_tick_entries[i].argc; j++) {
+          JS_FreeValueRT(rt, next_tick_entries[i].args[j]);
+        }
+        free(next_tick_entries[i].args);
+      }
+    }
+    free(next_tick_entries);
+    next_tick_entries = NULL;
     next_tick_count = 0;
     next_tick_capacity = 0;
   }

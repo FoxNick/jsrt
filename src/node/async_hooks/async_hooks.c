@@ -177,6 +177,58 @@ static JSValue js_async_hooks_init_async_local_storage(JSContext* ctx) {
   return async_local_storage;
 }
 
+// AsyncResource constructor
+static JSValue js_async_hooks_async_resource_constructor(JSContext* ctx, JSValueConst new_target, int argc,
+                                                          JSValueConst* argv) {
+  JSValue obj;
+  if (JS_IsObject(new_target)) {
+    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    if (JS_IsObject(proto)) {
+      obj = JS_NewObjectProto(ctx, proto);
+    } else {
+      obj = JS_NewObject(ctx);
+    }
+    JS_FreeValue(ctx, proto);
+  } else {
+    obj = JS_NewObject(ctx);
+  }
+
+  // Set default properties
+  JS_SetPropertyStr(ctx, obj, "asyncId", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, obj, "triggerAsyncId", JS_NewInt32(ctx, 0));
+
+  // Store the type if provided
+  if (argc > 0 && JS_IsString(argv[0])) {
+    JS_SetPropertyStr(ctx, obj, "type", JS_DupValue(ctx, argv[0]));
+  }
+
+  return obj;
+}
+
+// AsyncResource.runInAsyncScope
+static JSValue js_async_hooks_run_in_async_scope(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return JS_ThrowTypeError(ctx, "Expected a function as first argument");
+  }
+  // Simply call the function - no real async scope tracking
+  JSValue result = JS_Call(ctx, argv[0], JS_UNDEFINED, argc > 1 ? argc - 1 : 0, argc > 1 ? &argv[1] : NULL);
+  return result;
+}
+
+// AsyncResource.bind
+static JSValue js_async_hooks_async_resource_bind(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return JS_ThrowTypeError(ctx, "Expected a function as first argument");
+  }
+  // Return the function as-is (no real binding)
+  return JS_DupValue(ctx, argv[0]);
+}
+
+// AsyncResource.asyncId method
+static JSValue js_async_hooks_async_id_method(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return JS_NewInt32(ctx, 0);
+}
+
 // Initialize async hooks module
 JSValue JSRT_InitNodeAsyncHooks(JSContext* ctx) {
   JSValue async_hooks = JS_NewObject(ctx);
@@ -202,6 +254,25 @@ JSValue JSRT_InitNodeAsyncHooks(JSContext* ctx) {
   JSValue async_local_storage = js_async_hooks_init_async_local_storage(ctx);
   JS_SetPropertyStr(ctx, async_hooks, "AsyncLocalStorage", async_local_storage);
 
+  // AsyncResource class (needed for class extends)
+  JSValue async_resource_ctor = JS_NewCFunction2(ctx, js_async_hooks_async_resource_constructor, "AsyncResource", 3,
+                                                  JS_CFUNC_constructor, 0);
+  JSValue async_resource_proto = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, async_resource_proto, "runInAsyncScope",
+                    JS_NewCFunction(ctx, js_async_hooks_run_in_async_scope, "runInAsyncScope", 2));
+  JS_SetPropertyStr(ctx, async_resource_proto, "bind",
+                    JS_NewCFunction(ctx, js_async_hooks_async_resource_bind, "bind", 2));
+  JS_SetPropertyStr(ctx, async_resource_proto, "asyncId",
+                    JS_NewCFunction(ctx, js_async_hooks_async_id_method, "asyncId", 0));
+  JS_SetPropertyStr(ctx, async_resource_proto, "triggerAsyncId",
+                    JS_NewCFunction(ctx, js_async_hooks_async_id_method, "triggerAsyncId", 0));
+  JS_SetPropertyStr(ctx, async_resource_proto, "emitDestroy",
+                    JS_NewCFunction(ctx, js_async_hooks_async_id_method, "emitDestroy", 0));
+  JS_SetPropertyStr(ctx, async_resource_ctor, "prototype", async_resource_proto);
+  JS_SetPropertyStr(ctx, async_resource_ctor, "bind",
+                    JS_NewCFunction(ctx, js_async_hooks_async_resource_bind, "bind", 2));
+  JS_SetPropertyStr(ctx, async_hooks, "AsyncResource", async_resource_ctor);
+
   // Constants for hook types
   JSValue types = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, types, "INIT", JS_NewInt32(ctx, NODE_ASYNC_HOOK_INIT));
@@ -226,6 +297,7 @@ int js_node_async_hooks_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "enable", JS_GetPropertyStr(ctx, async_hooks, "enable"));
   JS_SetModuleExport(ctx, m, "disable", JS_GetPropertyStr(ctx, async_hooks, "disable"));
   JS_SetModuleExport(ctx, m, "AsyncLocalStorage", JS_GetPropertyStr(ctx, async_hooks, "AsyncLocalStorage"));
+  JS_SetModuleExport(ctx, m, "AsyncResource", JS_GetPropertyStr(ctx, async_hooks, "AsyncResource"));
 
   // Export the whole module as default
   JS_SetModuleExport(ctx, m, "default", async_hooks);

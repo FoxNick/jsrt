@@ -7,6 +7,10 @@
 #define JSRT_Debug(fmt, ...) \
   fprintf(stderr, "\033[32m[JSRT_Debug:%s:%d] " fmt "\033[0m\n", __FILE__, __LINE__, ##__VA_ARGS__)
 
+/* Lightweight [DBG] trace logging - only compiled in Debug builds */
+#define JSRT_Dbg(fmt, ...) \
+  do { fprintf(stderr, "[DBG] " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while(0)
+
 // Truncated debug output - limits output to avoid performance issues
 // Maximum 200 characters before truncation
 #define JSRT_Debug_Truncated(fmt, ...)                          \
@@ -22,6 +26,7 @@
   } while (0)
 #else
 #define JSRT_Debug(...)
+#define JSRT_Dbg(...)
 #define JSRT_Debug_Truncated(...)
 #endif
 

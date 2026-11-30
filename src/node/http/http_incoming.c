@@ -5,6 +5,39 @@
 // IncomingMessage class implementation
 // Phase 4: Now implements Readable stream interface
 
+// Helper: toString for buffer chunks
+static JSValue buffer_chunk_to_string(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  size_t byte_offset, sz;
+  JSValue ab = JS_GetTypedArrayBuffer(ctx, this_val, &byte_offset, &sz, NULL);
+  if (JS_IsException(ab)) return JS_ThrowTypeError(ctx, "Invalid buffer");
+  uint8_t* d = JS_GetArrayBuffer(ctx, &sz, ab);
+  JS_FreeValue(ctx, ab);
+  if (!d) return JS_ThrowTypeError(ctx, "Invalid buffer");
+  return JS_NewStringLen(ctx, (const char*)(d + byte_offset), sz);
+}
+
+// Helper: create a Buffer-like Uint8Array from raw data
+// This ensures 'data' events pass objects with working toString() method
+JSValue create_buffer_chunk(JSContext* ctx, const uint8_t* data, size_t length) {
+  JSValue ab = JS_NewArrayBufferCopy(ctx, data, length);
+  if (JS_IsException(ab)) return ab;
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue uint8_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
+  JSValue uint8_array = JS_CallConstructor(ctx, uint8_ctor, 1, &ab);
+  JS_FreeValue(ctx, uint8_ctor);
+  JS_FreeValue(ctx, global);
+  JS_FreeValue(ctx, ab);
+
+  if (!JS_IsException(uint8_array)) {
+    JSValue toString_func = JS_NewCFunction(ctx, buffer_chunk_to_string, "toString", 1);
+    JS_SetPropertyStr(ctx, uint8_array, "toString", toString_func);
+    JS_SetPropertyStr(ctx, uint8_array, "_isBuffer", JS_TRUE);
+  }
+
+  return uint8_array;
+}
+
 // Forward declarations for stream methods
 JSValue js_http_incoming_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_http_incoming_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -13,6 +46,12 @@ JSValue js_http_incoming_pipe(JSContext* ctx, JSValueConst this_val, int argc, J
 JSValue js_http_incoming_unpipe(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_http_incoming_read(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_http_incoming_set_encoding(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+// Forward declaration for encoding-aware chunk conversion
+static JSValue convert_buffered_chunk(JSContext* ctx, JSHttpRequest* req, JSValueConst stored_ab);
+
+// Forward declaration for socket getter
+JSValue js_http_incoming_get_socket(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // IncomingMessage constructor
 JSValue js_http_request_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
@@ -116,6 +155,13 @@ JSValue js_http_request_constructor(JSContext* ctx, JSValueConst new_target, int
                           JS_PROP_CONFIGURABLE);
   JS_FreeAtom(ctx, destroyed_atom);
 
+  // Add socket property getter (request.socket is used by many frameworks)
+  JSAtom socket_atom = JS_NewAtom(ctx, "socket");
+  JS_DefinePropertyGetSet(ctx, obj, socket_atom,
+                          JS_NewCFunction(ctx, js_http_incoming_get_socket, "get socket", 0), JS_UNDEFINED,
+                          JS_PROP_CONFIGURABLE);
+  JS_FreeAtom(ctx, socket_atom);
+
   // Phase 4: Add Readable stream methods
   JS_SetPropertyStr(ctx, obj, "pause", JS_NewCFunction(ctx, js_http_incoming_pause, "pause", 0));
   JS_SetPropertyStr(ctx, obj, "resume", JS_NewCFunction(ctx, js_http_incoming_resume, "resume", 0));
@@ -169,6 +215,30 @@ JSValue js_http_incoming_destroyed(JSContext* ctx, JSValueConst this_val, int ar
     return JS_FALSE;
   }
   return JS_NewBool(ctx, req->stream->destroyed);
+}
+
+// Getter for request.socket property
+// Returns the underlying socket object, with encrypted=false for plain HTTP
+JSValue js_http_incoming_get_socket(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSHttpRequest* req = JS_GetOpaque(this_val, js_http_request_class_id);
+  if (!req) {
+    return JS_UNDEFINED;
+  }
+  if (!JS_IsUndefined(req->socket)) {
+    JSValue sock = JS_DupValue(ctx, req->socket);
+    // Ensure 'encrypted' property exists (false for plain HTTP, true for TLS)
+    JSValue enc = JS_GetPropertyStr(ctx, sock, "encrypted");
+    if (JS_IsUndefined(enc)) {
+      JS_SetPropertyStr(ctx, sock, "encrypted", JS_FALSE);
+    }
+    JS_FreeValue(ctx, enc);
+    return sock;
+  }
+  // Return a minimal socket-like object with encrypted=false for plain HTTP
+  JSValue sock = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, sock, "encrypted", JS_FALSE);
+  JS_SetPropertyStr(ctx, sock, "destroyed", JS_FALSE);
+  return sock;
 }
 
 JSValue js_http_incoming_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -310,13 +380,31 @@ JSValue js_http_incoming_resume(JSContext* ctx, JSValueConst this_val, int argc,
 
     // Emit buffered data in flowing mode
     while (req->stream->buffer_size > 0 && req->stream->flowing) {
-      JSValue data = req->stream->buffered_data[0];
+      JSValue stored = req->stream->buffered_data[0];
 
       // Shift buffer
       for (size_t i = 1; i < req->stream->buffer_size; i++) {
         req->stream->buffered_data[i - 1] = req->stream->buffered_data[i];
       }
       req->stream->buffer_size--;
+
+      // Convert stored ArrayBuffer to appropriate type based on current encoding
+      JSValue data = convert_buffered_chunk(ctx, req, stored);
+
+      // Write to all piped destinations
+      if (req->stream->pipe_destinations != NULL && req->stream->pipe_count > 0) {
+        for (size_t i = 0; i < req->stream->pipe_count; i++) {
+          JSValue dest = req->stream->pipe_destinations[i];
+          JSValue write_method = JS_GetPropertyStr(ctx, dest, "write");
+          if (JS_IsFunction(ctx, write_method)) {
+            JSValue result = JS_Call(ctx, write_method, dest, 1, &data);
+            if (!JS_IsException(result)) {
+              JS_FreeValue(ctx, result);
+            }
+          }
+          JS_FreeValue(ctx, write_method);
+        }
+      }
 
       // Emit 'data' event
       emit = JS_GetPropertyStr(ctx, this_val, "emit");
@@ -330,6 +418,7 @@ JSValue js_http_incoming_resume(JSContext* ctx, JSValueConst this_val, int argc,
       JS_FreeValue(ctx, emit);
 
       JS_FreeValue(ctx, data);
+      JS_FreeValue(ctx, stored);
     }
 
     // If ended and buffer is empty, emit 'end'
@@ -559,6 +648,26 @@ JSValue js_http_incoming_set_encoding(JSContext* ctx, JSValueConst this_val, int
   return JS_DupValue(ctx, this_val);  // Return this for chaining
 }
 
+// Helper: create the appropriate chunk value based on stream encoding
+// If encoding is set (e.g. 'utf8'), returns a string; otherwise returns a Buffer-like Uint8Array
+static JSValue create_stream_chunk(JSContext* ctx, JSHttpRequest* req, const uint8_t* data, size_t length) {
+  if (req && req->stream && req->stream->options.encoding) {
+    // Encoding set - return string (like Node.js setEncoding('utf8'))
+    return JS_NewStringLen(ctx, (const char*)data, length);
+  }
+  // No encoding - return Buffer-like Uint8Array
+  return create_buffer_chunk(ctx, data, length);
+}
+
+// Helper: convert a stored ArrayBuffer chunk to the appropriate type at emission time
+// Used by resume() and push_data flowing mode, where setEncoding may have been called after buffering
+static JSValue convert_buffered_chunk(JSContext* ctx, JSHttpRequest* req, JSValueConst stored_ab) {
+  size_t len;
+  uint8_t* raw = JS_GetArrayBuffer(ctx, &len, stored_ab);
+  if (!raw) return JS_NULL;
+  return create_stream_chunk(ctx, req, raw, len);
+}
+
 // Helper function to push data into the IncomingMessage stream
 // Called from parser callbacks (Task 4.1.2)
 void js_http_incoming_push_data(JSContext* ctx, JSValue incoming_msg, const char* data, size_t length) {
@@ -567,8 +676,10 @@ void js_http_incoming_push_data(JSContext* ctx, JSValue incoming_msg, const char
     return;
   }
 
-  // Create Buffer from data
-  JSValue chunk = JS_NewStringLen(ctx, data, length);
+  // Create chunk based on encoding setting (string for utf8, Buffer otherwise)
+  // Store raw ArrayBuffer in buffer for later conversion at emission time
+  // (setEncoding may be called between push_data and resume)
+  JSValue chunk = JS_NewArrayBufferCopy(ctx, (const uint8_t*)data, length);
 
   // Add to buffer with overflow protection
   if (req->stream->buffer_size >= req->stream->buffer_capacity) {
@@ -619,13 +730,16 @@ void js_http_incoming_push_data(JSContext* ctx, JSValue incoming_msg, const char
   // If in flowing mode, emit 'data' event immediately
   if (req->stream->flowing) {
     while (req->stream->buffer_size > 0 && req->stream->flowing) {
-      JSValue data = req->stream->buffered_data[0];
+      JSValue stored = req->stream->buffered_data[0];
 
       // Shift buffer
       for (size_t i = 1; i < req->stream->buffer_size; i++) {
         req->stream->buffered_data[i - 1] = req->stream->buffered_data[i];
       }
       req->stream->buffer_size--;
+
+      // Convert stored ArrayBuffer to appropriate type based on current encoding
+      JSValue data = convert_buffered_chunk(ctx, req, stored);
 
       // Write to all piped destinations
       if (req->stream->pipe_destinations != NULL && req->stream->pipe_count > 0) {
@@ -654,6 +768,7 @@ void js_http_incoming_push_data(JSContext* ctx, JSValue incoming_msg, const char
       JS_FreeValue(ctx, emit);
 
       JS_FreeValue(ctx, data);
+      JS_FreeValue(ctx, stored);
     }
   }
 }

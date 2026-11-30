@@ -6,6 +6,9 @@
 // ServerResponse class implementation
 // This file contains the HTTP ServerResponse class
 
+// Forward declaration
+static JSValue js_http_response_headers_sent(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
 // Response writeHead method
 JSValue js_http_response_write_head(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
@@ -70,20 +73,24 @@ static void http_response_write_to_socket(JSHttpResponse* res, const char* data,
         char chunk_header[32];
         snprintf(chunk_header, sizeof(chunk_header), "%zx\r\n", data_len);
 
+        // Chunk header is text - safe to use string
         JSValue chunk_start = JS_NewString(ctx, chunk_header);
         JS_Call(ctx, write_method, res->socket, 1, &chunk_start);
         JS_FreeValue(ctx, chunk_start);
 
-        JSValue body_data = JS_NewStringLen(ctx, data, data_len);
+        // Body data may be binary - use ArrayBuffer to avoid UTF-8 corruption
+        JSValue body_data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)data, data_len);
         JS_Call(ctx, write_method, res->socket, 1, &body_data);
         JS_FreeValue(ctx, body_data);
 
+        // Chunk end is text
         JSValue chunk_end = JS_NewString(ctx, "\r\n");
         JS_Call(ctx, write_method, res->socket, 1, &chunk_end);
         JS_FreeValue(ctx, chunk_end);
       }
     } else {
-      JSValue body_data = JS_NewStringLen(ctx, data, data_len);
+      // Body data may be binary - use ArrayBuffer to avoid UTF-8 corruption
+      JSValue body_data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)data, data_len);
       JS_Call(ctx, write_method, res->socket, 1, &body_data);
       JS_FreeValue(ctx, body_data);
     }
@@ -141,9 +148,9 @@ static void http_response_flush_buffer(JSHttpResponse* res) {
   JSContext* ctx = res->ctx;
   for (size_t i = 0; i < res->stream->buffer_size; i++) {
     JSValue chunk_val = res->stream->buffered_data[i];
-    const char* data = JS_ToCString(ctx, chunk_val);
+    size_t data_len;
+    const char* data = JS_ToCStringLen(ctx, &data_len, chunk_val);
     if (data) {
-      size_t data_len = strlen(data);
       http_response_write_to_socket(res, data, data_len);
       http_response_update_backpressure(res, data_len, NULL);
       JS_FreeCString(ctx, data);
@@ -288,32 +295,76 @@ JSValue js_http_response_write(JSContext* ctx, JSValueConst this_val, int argc, 
   bool can_write_more = true;  // Phase 4.2: Track back-pressure
   size_t bytes_written = 0;
 
-  if (argc > 0) {
-    const char* data = JS_ToCString(ctx, argv[0]);
+  if (argc > 0 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
+    // Node.js semantics: res.write(null) and res.write(undefined) are no-ops.
+    // Without this check, JS_ToCString would convert them to the string
+    // "null"/"undefined" and append it to the response body.
+    // Handle different data types: ArrayBuffer, TypedArray, Buffer, string
+    const char* data = NULL;
+    size_t data_len = 0;
+    bool need_free = false;
+
+    // Try ArrayBuffer first
+    size_t buf_len;
+    uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_len, argv[0]);
+    if (buf_data) {
+      data = (const char*)buf_data;
+      data_len = buf_len;
+    } else {
+      // Try TypedArray/Buffer (.buffer property)
+      JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
+      if (!JS_IsUndefined(buf_val)) {
+        buf_data = JS_GetArrayBuffer(ctx, &buf_len, buf_val);
+        if (buf_data) {
+          // Check for byteOffset and byteLength
+          JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
+          JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
+          int32_t offset = 0, length = buf_len;
+          JS_ToInt32(ctx, &offset, byte_offset);
+          JS_ToInt32(ctx, &length, byte_length);
+          data = (const char*)(buf_data + offset);
+          data_len = length;
+          JS_FreeValue(ctx, byte_offset);
+          JS_FreeValue(ctx, byte_length);
+        }
+      }
+      JS_FreeValue(ctx, buf_val);
+    }
+
+    if (!data) {
+      // Fall back to string conversion
+      data = JS_ToCString(ctx, argv[0]);
+      need_free = true;
+      if (data) {
+        data_len = strlen(data);
+      }
+    }
+
     if (data && !JS_IsUndefined(res->socket)) {
-      size_t data_len = strlen(data);
       bytes_written = data_len;
 
       // Phase 4.2: Check if corked - if so, buffer and return
       if (res->stream && res->stream->writable_corked > 0) {
-        JSValue chunk_value = JS_NewStringLen(ctx, data, data_len);
+        JSValue chunk_value = JS_NewArrayBufferCopy(ctx, (const uint8_t*)data, data_len);
         if (JS_IsException(chunk_value)) {
-          JS_FreeCString(ctx, data);
+          if (need_free) JS_FreeCString(ctx, data);
           return JS_EXCEPTION;
         }
         if (http_response_buffer_chunk(ctx, res->stream, chunk_value) < 0) {
-          JS_FreeCString(ctx, data);
+          if (need_free) JS_FreeCString(ctx, data);
           return JS_ThrowOutOfMemory(ctx);
         }
-        JS_FreeCString(ctx, data);
+        if (need_free) JS_FreeCString(ctx, data);
         return JS_NewBool(ctx, true);
       }
 
       http_response_write_to_socket(res, data, data_len);
-      JS_FreeCString(ctx, data);
+      if (need_free) JS_FreeCString(ctx, data);
 
       // Phase 4.2: Check for back-pressure
       http_response_update_backpressure(res, bytes_written, &can_write_more);
+    } else {
+      if (need_free && data) JS_FreeCString(ctx, data);
     }
   }
 
@@ -525,6 +576,45 @@ JSValue js_http_response_get_headers(JSContext* ctx, JSValueConst this_val, int 
   return JS_DupValue(ctx, res->headers);
 }
 
+// Response hasHeader method
+JSValue js_http_response_has_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  if (!res) {
+    return JS_FALSE;
+  }
+
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+
+  const char* name = JS_ToCString(ctx, argv[0]);
+  if (!name) {
+    return JS_FALSE;
+  }
+
+  // Convert to lowercase for case-insensitive lookup
+  char* lower_name = malloc(strlen(name) + 1);
+  JSValue result = JS_FALSE;
+  if (lower_name) {
+    for (size_t i = 0; name[i]; i++) {
+      lower_name[i] = tolower((unsigned char)name[i]);
+    }
+    lower_name[strlen(name)] = '\0';
+
+    JSAtom atom = JS_NewAtom(ctx, lower_name);
+    JSValue val = JS_GetProperty(ctx, res->headers, atom);
+    if (!JS_IsUndefined(val)) {
+      result = JS_TRUE;
+    }
+    JS_FreeValue(ctx, val);
+    JS_FreeAtom(ctx, atom);
+    free(lower_name);
+  }
+
+  JS_FreeCString(ctx, name);
+  return result;
+}
+
 // Response writeContinue method - sends 100 Continue
 JSValue js_http_response_write_continue(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
@@ -693,6 +783,7 @@ JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, in
   JS_SetPropertyStr(ctx, obj, "end", JS_NewCFunction(ctx, js_http_response_end, "end", 1));
   JS_SetPropertyStr(ctx, obj, "setHeader", JS_NewCFunction(ctx, js_http_response_set_header, "setHeader", 2));
   JS_SetPropertyStr(ctx, obj, "getHeader", JS_NewCFunction(ctx, js_http_response_get_header, "getHeader", 1));
+  JS_SetPropertyStr(ctx, obj, "hasHeader", JS_NewCFunction(ctx, js_http_response_has_header, "hasHeader", 1));
   JS_SetPropertyStr(ctx, obj, "removeHeader", JS_NewCFunction(ctx, js_http_response_remove_header, "removeHeader", 1));
   JS_SetPropertyStr(ctx, obj, "getHeaders", JS_NewCFunction(ctx, js_http_response_get_headers, "getHeaders", 0));
   JS_SetPropertyStr(ctx, obj, "writeContinue",
@@ -712,7 +803,13 @@ JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, in
   // Add properties
   JS_SetPropertyStr(ctx, obj, "statusCode", JS_NewInt32(ctx, 200));
   JS_SetPropertyStr(ctx, obj, "statusMessage", JS_NewString(ctx, "OK"));
-  JS_SetPropertyStr(ctx, obj, "headersSent", JS_NewBool(ctx, false));
+
+  // headersSent as dynamic getter
+  JSAtom headers_sent_atom = JS_NewAtom(ctx, "headersSent");
+  JS_DefinePropertyGetSet(ctx, obj, headers_sent_atom,
+                          JS_NewCFunction(ctx, js_http_response_headers_sent, "get headersSent", 0),
+                          JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+  JS_FreeAtom(ctx, headers_sent_atom);
 
   // Phase 4.4: Add Writable stream property getters
   JSAtom writable_atom = JS_NewAtom(ctx, "writable");
@@ -868,6 +965,15 @@ JSValue js_http_response_destroyed(JSContext* ctx, JSValueConst this_val, int ar
     return JS_FALSE;
   }
   return JS_NewBool(ctx, res->stream->destroyed);
+}
+
+// Getter for headersSent property (dynamic)
+static JSValue js_http_response_headers_sent(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  if (!res) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, res->headers_sent);
 }
 
 JSValue js_http_response_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {

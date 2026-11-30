@@ -4,14 +4,17 @@
 
 #include "esm_loader.h"
 #include <ctype.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../../node/module/compile_cache.h"
+#include "../../node/module/hooks.h"
 #include "../../runtime.h"  // For JSRT_Runtime
 #include "../core/module_cache.h"
 #include "../protocols/protocol_dispatcher.h"
 #include "../resolver/path_resolver.h"
+#include "../detector/format_detector.h"
 #include "../util/module_debug.h"
 #include "../util/module_errors.h"
 
@@ -205,11 +208,370 @@ int jsrt_setup_import_meta(JSContext* ctx, JSModuleDef* module, JSRT_ModuleLoade
   return 0;
 }
 
+/* ---- CJS named export scanner ---- */
+
+typedef struct {
+  char** items;
+  int count;
+  int capacity;
+} ExportNameList;
+
+static void export_list_init(ExportNameList* list) {
+  list->items = NULL;
+  list->count = 0;
+  list->capacity = 0;
+}
+
+static bool export_list_contains(ExportNameList* list, const char* name, size_t name_len) {
+  for (int i = 0; i < list->count; i++) {
+    if (strlen(list->items[i]) == name_len && strncmp(list->items[i], name, name_len) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void export_list_add(ExportNameList* list, const char* name, size_t name_len) {
+  if (name_len == 0 || export_list_contains(list, name, name_len))
+    return;
+  char* copy = malloc(name_len + 1);
+  if (!copy) return;
+  memcpy(copy, name, name_len);
+  copy[name_len] = '\0';
+  if (strcmp(copy, "default") == 0 || strcmp(copy, "__esModule") == 0 || strcmp(copy, "undefined") == 0) {
+    free(copy);
+    return;
+  }
+  if (list->count >= list->capacity) {
+    list->capacity = list->capacity ? list->capacity * 2 : 8;
+    list->items = realloc(list->items, list->capacity * sizeof(char*));
+  }
+  list->items[list->count++] = copy;
+}
+
+static void export_list_free(ExportNameList* list) {
+  for (int i = 0; i < list->count; i++) free(list->items[i]);
+  free(list->items);
+  list->items = NULL;
+  list->count = list->capacity = 0;
+}
+
+static bool is_ident_char(char c) {
+  return isalnum((unsigned char)c) || c == '_' || c == '$';
+}
+
+/* Get parent directory of a file path */
+static char* get_module_dir(const char* path) {
+  if (!path) return NULL;
+  const char* last_sep = strrchr(path, '/');
+  if (!last_sep) return strdup(".");
+  size_t len = last_sep - path;
+  if (len == 0) return strdup("/");
+  char* dir = malloc(len + 1);
+  if (dir) { memcpy(dir, path, len); dir[len] = '\0'; }
+  return dir;
+}
+
+/* Read file contents into a malloc'd buffer; returns NULL if file not found */
+static char* read_file_contents(const char* path, size_t* out_len) {
+  FILE* f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long fsize = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (fsize < 0) { fclose(f); return NULL; }
+  char* buf = malloc(fsize + 1);
+  if (!buf) { fclose(f); return NULL; }
+  size_t bytes = fread(buf, 1, fsize, f);
+  fclose(f);
+  buf[bytes] = '\0';
+  if (out_len) *out_len = bytes;
+  return buf;
+}
+
+/* Resolve a relative require path against module_dir; tries .js and /index.js */
+static char* resolve_relative_require(const char* module_dir, const char* req_path) {
+  if (!module_dir || !req_path) return NULL;
+  size_t dir_len = strlen(module_dir);
+  size_t req_len = strlen(req_path);
+
+  /* Build base path: module_dir + "/" + req_path */
+  char* base = malloc(dir_len + 1 + req_len + 1);
+  if (!base) return NULL;
+  snprintf(base, dir_len + 1 + req_len + 1, "%s/%s", module_dir, req_path);
+
+  /* Try as-is */
+  FILE* f = fopen(base, "rb");
+  if (f) { fclose(f); return base; }
+
+  /* Try with .js extension */
+  char* with_ext = malloc(strlen(base) + 8);
+  if (with_ext) {
+    snprintf(with_ext, strlen(base) + 8, "%s.js", base);
+    f = fopen(with_ext, "rb");
+    if (f) { fclose(f); free(base); return with_ext; }
+    free(with_ext);
+  }
+
+  /* Try /index.js */
+  char* index_path = malloc(strlen(base) + 12);
+  if (index_path) {
+    snprintf(index_path, strlen(base) + 12, "%s/index.js", base);
+    f = fopen(index_path, "rb");
+    if (f) { fclose(f); free(base); return index_path; }
+    free(index_path);
+  }
+
+  free(base);
+  return NULL;
+}
+
+/* Forward declaration for recursive scanning */
+static char* scan_cjs_named_exports(const char* source, size_t length, const char* module_dir, int depth);
+
+/* Parse comma-separated export names and add them to the list */
+static void merge_export_names(ExportNameList* list, const char* names_str) {
+  if (!names_str) return;
+  const char* p = names_str;
+  while (*p) {
+    /* Skip whitespace and commas */
+    while (*p == ',' || *p == ' ' || *p == '\t') p++;
+    if (!*p) break;
+    const char* start = p;
+    while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+    export_list_add(list, start, p - start);
+  }
+}
+
+/**
+ * Scan CJS source for named exports.
+ * Patterns: exports.NAME=, module.exports.NAME=, Object.defineProperty(exports,"NAME"),
+ *           module.exports = require("...") (recursive)
+ */
+static char* scan_cjs_named_exports(const char* source, size_t length, const char* module_dir, int depth) {
+  if (!source || length == 0) return NULL;
+
+  ExportNameList list;
+  export_list_init(&list);
+
+  size_t pos = 0;
+  while (pos < length) {
+    char c = source[pos];
+
+    /* Skip string literals */
+    if (c == '"' || c == '\'' || c == '`') {
+      char quote = c;
+      pos++;
+      while (pos < length) {
+        if (source[pos] == '\\') { pos += 2; continue; }
+        if (source[pos] == quote) { pos++; break; }
+        if (quote == '`' && source[pos] == '$' && pos + 1 < length && source[pos+1] == '{') {
+          pos += 2;
+          int depth2 = 1;
+          while (pos < length && depth2 > 0) {
+            if (source[pos] == '{') depth2++;
+            else if (source[pos] == '}') depth2--;
+            else if (source[pos] == '"' || source[pos] == '\'' || source[pos] == '`') {
+              char q2 = source[pos]; pos++;
+              while (pos < length) {
+                if (source[pos] == '\\') { pos += 2; continue; }
+                if (source[pos] == q2) { pos++; break; }
+                pos++;
+              }
+              continue;
+            }
+            pos++;
+          }
+          continue;
+        }
+        pos++;
+      }
+      continue;
+    }
+
+    /* Skip line comments */
+    if (c == '/' && pos + 1 < length && source[pos+1] == '/') {
+      while (pos < length && source[pos] != '\n') pos++;
+      continue;
+    }
+
+    /* Skip block comments */
+    if (c == '/' && pos + 1 < length && source[pos+1] == '*') {
+      pos += 2;
+      while (pos < length) {
+        if (source[pos] == '*' && pos + 1 < length && source[pos+1] == '/') { pos += 2; break; }
+        pos++;
+      }
+      continue;
+    }
+
+    /* Look for "exports." pattern */
+    if (pos + 8 <= length && strncmp(&source[pos], "exports.", 8) == 0) {
+      if (pos > 0 && is_ident_char(source[pos-1])) { pos++; continue; }
+      size_t name_start = pos + 8;
+      size_t name_end = name_start;
+      while (name_end < length && is_ident_char(source[name_end])) name_end++;
+      size_t check = name_end;
+      while (check < length && isspace((unsigned char)source[check])) check++;
+      if (check < length && source[check] == '=' && (check + 1 >= length || source[check+1] != '=')) {
+        export_list_add(&list, &source[name_start], name_end - name_start);
+      }
+      pos = name_end;
+      continue;
+    }
+
+    /* Look for "module.exports." pattern (named property assignment) */
+    if (pos + 15 <= length && strncmp(&source[pos], "module.exports.", 15) == 0) {
+      if (pos > 0 && is_ident_char(source[pos-1])) { pos++; continue; }
+      size_t name_start = pos + 15;
+      size_t name_end = name_start;
+      while (name_end < length && is_ident_char(source[name_end])) name_end++;
+      size_t check = name_end;
+      while (check < length && isspace((unsigned char)source[check])) check++;
+      if (check < length && source[check] == '=' && (check + 1 >= length || source[check+1] != '=')) {
+        export_list_add(&list, &source[name_start], name_end - name_start);
+      }
+      pos = name_end;
+      continue;
+    }
+
+    /* Look for "module.exports = require(" pattern (re-export) */
+    if (pos + 14 <= length && strncmp(&source[pos], "module.exports", 14) == 0) {
+      /* Check it's "module.exports =" not "module.exports.NAME" */
+      size_t after = pos + 14;
+      while (after < length && isspace((unsigned char)source[after])) after++;
+      if (after < length && source[after] == '=' && (after + 1 >= length || source[after+1] != '=')) {
+        /* It's "module.exports = ..." - check if followed by require("...") */
+        size_t req_pos = after + 1;
+        while (req_pos < length && isspace((unsigned char)source[req_pos])) req_pos++;
+        if (req_pos + 7 <= length && strncmp(&source[req_pos], "require(", 8) == 0 && depth < 3 && module_dir) {
+          size_t str_pos = req_pos + 8;
+          while (str_pos < length && isspace((unsigned char)source[str_pos])) str_pos++;
+          if (str_pos < length && (source[str_pos] == '"' || source[str_pos] == '\'')) {
+            char quote = source[str_pos];
+            str_pos++;
+            size_t req_start = str_pos;
+            while (str_pos < length && source[str_pos] != quote) str_pos++;
+            size_t req_len = str_pos - req_start;
+            if (req_len > 0) {
+              char* req_path = malloc(req_len + 1);
+              memcpy(req_path, &source[req_start], req_len);
+              req_path[req_len] = '\0';
+              /* Only resolve relative paths */
+              if (req_path[0] == '.') {
+                char* target = resolve_relative_require(module_dir, req_path);
+                if (target) {
+                  size_t target_len = 0;
+                  char* target_src = read_file_contents(target, &target_len);
+                  if (target_src) {
+                    char* target_dir = get_module_dir(target);
+                    char* sub_exports = scan_cjs_named_exports(target_src, target_len, target_dir, depth + 1);
+                    if (sub_exports) {
+                      merge_export_names(&list, sub_exports);
+                      free(sub_exports);
+                    }
+                    free(target_dir);
+                    free(target_src);
+                  }
+                  free(target);
+                }
+              }
+              free(req_path);
+            }
+          }
+        }
+        pos = after + 1;
+        continue;
+      }
+    }
+
+    /* Look for Object.defineProperty(exports, "NAME" */
+    if (pos + 30 <= length && strncmp(&source[pos], "Object.defineProperty(exports,", 30) == 0) {
+      size_t str_pos = pos + 30;
+      while (str_pos < length && isspace((unsigned char)source[str_pos])) str_pos++;
+      if (str_pos < length && (source[str_pos] == '"' || source[str_pos] == '\'')) {
+        char quote = source[str_pos];
+        str_pos++;
+        size_t name_start = str_pos;
+        while (str_pos < length && source[str_pos] != quote) str_pos++;
+        export_list_add(&list, &source[name_start], str_pos - name_start);
+      }
+      pos = str_pos + 1;
+      continue;
+    }
+
+    /* Look for __exportStar(require("..."), exports) - TypeScript re-export pattern */
+    if (pos + 21 <= length && strncmp(&source[pos], "__exportStar(require(", 21) == 0 && depth < 3 && module_dir) {
+      size_t str_pos = pos + 21;
+      while (str_pos < length && isspace((unsigned char)source[str_pos])) str_pos++;
+      if (str_pos < length && (source[str_pos] == '"' || source[str_pos] == '\'')) {
+        char quote = source[str_pos];
+        str_pos++;
+        size_t req_start = str_pos;
+        while (str_pos < length && source[str_pos] != quote) str_pos++;
+        size_t req_len = str_pos - req_start;
+        if (req_len > 0) {
+          char* req_path = malloc(req_len + 1);
+          memcpy(req_path, &source[req_start], req_len);
+          req_path[req_len] = '\0';
+          if (req_path[0] == '.') {
+            char* target = resolve_relative_require(module_dir, req_path);
+            if (target) {
+              size_t target_len = 0;
+              char* target_src = read_file_contents(target, &target_len);
+              if (target_src) {
+                char* target_dir = get_module_dir(target);
+                char* sub_exports = scan_cjs_named_exports(target_src, target_len, target_dir, depth + 1);
+                if (sub_exports) {
+                  merge_export_names(&list, sub_exports);
+                  free(sub_exports);
+                }
+                free(target_dir);
+                free(target_src);
+              }
+              free(target);
+            }
+          }
+          free(req_path);
+        }
+      }
+      pos = str_pos + 1;
+      continue;
+    }
+
+    pos++;
+  }
+
+  /* Build comma-separated result string */
+  if (list.count == 0) {
+    export_list_free(&list);
+    return NULL;
+  }
+
+  size_t total_len = 0;
+  for (int i = 0; i < list.count; i++)
+    total_len += strlen(list.items[i]) + 2;
+
+  char* result = malloc(total_len + 1);
+  if (!result) {
+    export_list_free(&list);
+    return NULL;
+  }
+  char* p = result;
+  for (int i = 0; i < list.count; i++) {
+    if (i > 0) { *p++ = ','; *p++ = ' '; }
+    strcpy(p, list.items[i]);
+    p += strlen(list.items[i]);
+  }
+  *p = '\0';
+  export_list_free(&list);
+  return result;
+}
+
 /**
  * Load ES module
  */
 JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, const char* resolved_path,
-                                  const char* specifier) {
+                                  const char* specifier, bool evaluate) {
   if (!ctx || !loader || !resolved_path) {
     MODULE_DEBUG_ERROR("Invalid arguments to jsrt_load_esm_module");
     return NULL;
@@ -236,30 +598,196 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
   JSRT_ReadFileResult file_result = {0};
 
   if (!bytecode_cache_hit) {
-    file_result = jsrt_load_content_by_protocol(resolved_path);
-    if (file_result.error != JSRT_READ_FILE_OK) {
-      jsrt_module_throw_error(ctx, JSRT_MODULE_LOAD_FAILED, "Failed to load module '%s': %s",
-                              specifier ? specifier : resolved_path, JSRT_ReadFileErrorToString(file_result.error));
-      return NULL;
+    // Check for load hooks first (Node.js standard ESM customization hooks)
+    // Load hooks can modify or replace module content before it's parsed
+    bool content_loaded_by_hook = false;
+    if (runtime && runtime->hook_registry && jsrt_hook_get_count(runtime->hook_registry) > 0) {
+      MODULE_DEBUG_LOADER("Checking load hooks for: %s", resolved_path);
+
+      // Build hook context
+      JSRTHookContext hook_context = {0};
+      hook_context.specifier = specifier ? specifier : resolved_path;
+      hook_context.base_path = NULL;
+      hook_context.resolved_url = resolved_path;
+      hook_context.is_main_module = false;
+      hook_context.condition_count = 0;
+      hook_context.user_data = NULL;
+
+      char* conditions[] = {"node", "default", NULL};
+
+      // Execute load hooks
+      JSRTHookLoadResult* hook_load_result =
+          jsrt_hook_execute_load_enhanced(runtime->hook_registry, resolved_path, &hook_context, NULL, conditions);
+
+      if (hook_load_result && hook_load_result->short_circuit) {
+        MODULE_DEBUG_LOADER("Load hook provided content for: %s", resolved_path);
+
+        // Use hook-provided content.
+        //
+        // Node.js load hooks return source as a string, ArrayBuffer or Uint8Array.
+        // jsrt_extract_source_data() normalizes ALL of these into a NUL-terminated
+        // C string in `source.string` (see hooks.c), so we must accept every source
+        // type here — not just JSRT_HOOK_SOURCE_STRING. Restricting to STRING made
+        // hooks that return `Buffer.from(code)` (e.g. drpy-node's esm-register.mjs,
+        // which injects initEnv/getProxy into Cat sources) silently fall back to the
+        // raw, unmodified file, losing the injected globals.
+        if (hook_load_result->source.string) {
+          // Hook-provided content arrives as a C string. NULL bytes inside the
+          // original source may be truncated; acceptable for ESM text modules,
+          // and CJS modules with NULL bytes are reloaded via the protocol
+          // dispatcher below using binary length.
+          file_result.data = strdup(hook_load_result->source.string);
+          file_result.size = strlen(file_result.data);
+          file_result.error = JSRT_READ_FILE_OK;
+          content_loaded_by_hook = true;
+        }
+
+        jsrt_hook_load_result_free(hook_load_result);
+      } else if (hook_load_result) {
+        jsrt_hook_load_result_free(hook_load_result);
+      }
+    }
+
+    // If no hook provided content, use protocol dispatcher
+    if (!content_loaded_by_hook) {
+      file_result = jsrt_load_content_by_protocol(resolved_path);
+      if (file_result.error != JSRT_READ_FILE_OK) {
+        jsrt_module_throw_error(ctx, JSRT_MODULE_LOAD_FAILED, "Failed to load module '%s': %s",
+                                specifier ? specifier : resolved_path, JSRT_ReadFileErrorToString(file_result.error));
+        return NULL;
+      }
     }
 
     MODULE_DEBUG_LOADER("Loaded content for %s (%zu bytes)", resolved_path, file_result.size);
 
-    // Compile as ES module
-    compiled_bytecode = JS_Eval(ctx, file_result.data, file_result.size, resolved_path,
-                                JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-
-    JSRT_ReadFileResultFree(&file_result);
-
-    if (JS_IsException(compiled_bytecode)) {
-      MODULE_DEBUG_ERROR("Failed to compile ES module: %s", resolved_path);
-      return NULL;
+    // Normalize path (remove ./ components that confuse package.json lookup)
+    char* normalized_path = resolved_path;
+    if (strstr(resolved_path, "/./")) {
+      char* clean = malloc(strlen(resolved_path) + 1);
+      if (clean) {
+        const char* src = resolved_path;
+        char* dst = clean;
+        while (*src) {
+          if (src[0] == '/' && src[1] == '.' && src[2] == '/') {
+            src += 2; // skip "/."
+          } else {
+            *dst++ = *src++;
+          }
+        }
+        *dst = '\0';
+        normalized_path = clean;
+      }
     }
 
-    // Store compiled bytecode in cache
-    if (compile_cache_enabled) {
-      if (!jsrt_compile_cache_store(ctx, compile_cache, resolved_path, compiled_bytecode)) {
-        MODULE_DEBUG_LOADER("Compile cache store failed for %s", resolved_path);
+    // Detect module format - check if this is a CommonJS module
+    JSRT_ModuleFormat format = jsrt_detect_module_format(ctx, normalized_path, file_result.data, file_result.size);
+
+    if (format == JSRT_MODULE_FORMAT_COMMONJS) {
+      MODULE_DEBUG_LOADER("Detected CommonJS module, wrapping as ESM: %s", normalized_path);
+
+      // For CJS modules, reload content directly from protocol dispatcher if it
+      // was loaded via load hook. Load hook content may be truncated because
+      // hook-provided strings are C strings (NULL-terminated), which lose data
+      // at NULL bytes (e.g., pinyin dictionary files contain NULL bytes).
+      // Direct protocol dispatcher loading uses binary length (file_result.size)
+      // and correctly handles NULL bytes.
+      if (content_loaded_by_hook) {
+        JSRT_ReadFileResultFree(&file_result);
+        file_result = jsrt_load_content_by_protocol(normalized_path);
+        if (file_result.error != JSRT_READ_FILE_OK) {
+          if (normalized_path != resolved_path) free(normalized_path);
+          jsrt_module_throw_error(ctx, JSRT_MODULE_LOAD_FAILED, "Failed to reload CJS module '%s': %s",
+                                  normalized_path, JSRT_ReadFileErrorToString(file_result.error));
+          return NULL;
+        }
+        MODULE_DEBUG_LOADER("Reloaded CJS content directly (%zu bytes)", file_result.size);
+      }
+
+      // Build a CJS-to-ESM wrapper
+      // Escape the path for use in a JS string
+      size_t escaped_len = strlen(normalized_path) * 2 + 1;
+      char* escaped_path = malloc(escaped_len);
+      if (!escaped_path) {
+        JSRT_ReadFileResultFree(&file_result);
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+      }
+      char* dst = escaped_path;
+      for (const char* src = normalized_path; *src; src++) {
+        if (*src == '\\') { *dst++ = '\\'; *dst++ = '\\'; }
+        else if (*src == '"') { *dst++ = '\\'; *dst++ = '"'; }
+        else if (*src == '\n') { *dst++ = '\\'; *dst++ = 'n'; }
+        else { *dst++ = *src; }
+      }
+      *dst = '\0';
+
+      // Scan CJS source for named exports
+      char* module_dir = get_module_dir(normalized_path);
+      char* named_exports = scan_cjs_named_exports(file_result.data, file_result.size, module_dir, 0);
+      free(module_dir);
+
+      // Generate wrapper with default export and optional named exports
+      size_t wrapper_size = 512 + strlen(escaped_path) * 2;
+      if (named_exports) {
+        wrapper_size += strlen(named_exports) + 64;
+      }
+      char* wrapper_code = malloc(wrapper_size);
+      if (!wrapper_code) {
+        free(escaped_path);
+        free(named_exports);
+        if (normalized_path != resolved_path) free(normalized_path);
+        JSRT_ReadFileResultFree(&file_result);
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+      }
+
+      if (named_exports) {
+        snprintf(wrapper_code, wrapper_size,
+          "// Auto-generated ESM wrapper for CommonJS module: %s\n"
+          "const __cjs = require(\"%s\");\n"
+          "export default __cjs;\n"
+          "export const { %s } = __cjs;\n",
+          normalized_path, escaped_path, named_exports);
+      } else {
+        snprintf(wrapper_code, wrapper_size,
+          "// Auto-generated ESM wrapper for CommonJS module: %s\n"
+          "const __cjs = require(\"%s\");\n"
+          "export default __cjs;\n",
+          normalized_path, escaped_path);
+      }
+
+      free(escaped_path);
+      free(named_exports);
+      if (normalized_path != resolved_path) free(normalized_path);
+      JSRT_ReadFileResultFree(&file_result);
+
+      size_t wrapper_len = strlen(wrapper_code);
+      compiled_bytecode = JS_Eval(ctx, wrapper_code, wrapper_len, resolved_path,
+                                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+      free(wrapper_code);
+
+      if (JS_IsException(compiled_bytecode)) {
+        MODULE_DEBUG_ERROR("Failed to compile CJS wrapper: %s", resolved_path);
+        return NULL;
+      }
+    } else {
+      if (normalized_path != resolved_path) free(normalized_path);
+      // Compile as ES module
+      compiled_bytecode = JS_Eval(ctx, file_result.data, file_result.size, resolved_path,
+                                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+
+      JSRT_ReadFileResultFree(&file_result);
+
+      if (JS_IsException(compiled_bytecode)) {
+        MODULE_DEBUG_ERROR("Failed to compile ES module: %s", resolved_path);
+        return NULL;
+      }
+
+      // Store compiled bytecode in cache
+      if (compile_cache_enabled) {
+        if (!jsrt_compile_cache_store(ctx, compile_cache, resolved_path, compiled_bytecode)) {
+          MODULE_DEBUG_LOADER("Compile cache store failed for %s", resolved_path);
+        }
       }
     }
   }
@@ -281,14 +809,12 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     return NULL;
   }
 
-  // Free the compiled bytecode after extracting the module pointer
-  // The module is now owned by QuickJS's module system
-  JS_FreeValue(ctx, compiled_bytecode);
-  compiled_bytecode = JS_UNDEFINED;
-
-  // Set up import.meta
+  // Set up import.meta BEFORE evaluation. The module body may access
+  // import.meta (e.g. import.meta.url) during execution, so it must be
+  // available before JS_EvalFunction runs the module body.
   if (jsrt_setup_import_meta(ctx, module, loader, resolved_path) != 0) {
     MODULE_DEBUG_ERROR("Failed to setup import.meta for: %s", resolved_path);
+    JS_FreeValue(ctx, compiled_bytecode);
     // Ensure an exception is set
     JSValue exception = JS_GetException(ctx);
     if (JS_IsUninitialized(exception) || JS_IsNull(exception)) {
@@ -300,7 +826,60 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     return NULL;
   }
 
-  MODULE_DEBUG_LOADER("Successfully loaded ES module: %s", resolved_path);
+  if (evaluate) {
+    // Instantiate and evaluate the module body.
+    //
+    // This is required when the caller intends to read the module's
+    // exports (e.g. require()-ing an ESM module, or loading an ESM module
+    // through jsrt_load_module to obtain its namespace as a value).
+    //
+    // Without evaluation the module's var_refs are not allocated
+    // (js_resolve_module runs during JS_EvalFunction), so a subsequent
+    // JS_GetModuleNamespace call would dereference a NULL var_refs pointer
+    // inside js_build_module_ns and crash with SIGSEGV.
+    //
+    // JS_EvalFunction consumes the bytecode value (it decrements its
+    // refcount), so we must clear our local reference afterwards to avoid
+    // a double-free.
+    JSValue eval_result = JS_EvalFunction(ctx, compiled_bytecode);
+    compiled_bytecode = JS_UNDEFINED;
+    if (JS_IsException(eval_result)) {
+      MODULE_DEBUG_ERROR("Failed to evaluate ES module: %s", resolved_path);
+      // The exception is already set on the context by JS_EvalFunction.
+      JS_FreeValue(ctx, eval_result);
+      return NULL;
+    }
+    JS_FreeValue(ctx, eval_result);
+
+    // Run pending jobs so that any async work queued during module
+    // evaluation (including top-level await) completes before we read
+    // the module namespace.
+    JSRuntime* rt = JS_GetRuntime(ctx);
+    for (int i = 0; i < 10; i++) {
+      if (!JS_IsJobPending(rt)) {
+        break;
+      }
+      JSContext* job_ctx = ctx;
+      if (JS_ExecutePendingJob(rt, &job_ctx) < 0) {
+        MODULE_DEBUG_ERROR("Pending job failed during ES module evaluation: %s", resolved_path);
+        break;
+      }
+    }
+
+    MODULE_DEBUG_LOADER("Successfully loaded and evaluated ES module: %s", resolved_path);
+  } else {
+    // Only compiled: QuickJS will instantiate and evaluate the module
+    // later, as part of the importing parent module's evaluation
+    // (JS_EvalFunction on the parent triggers js_resolve_module which
+    // calls back into jsrt_esm_loader_callback for each import).
+    // Free the compiled bytecode; the module definition itself is owned
+    // by QuickJS's internal module table and remains valid.
+    JS_FreeValue(ctx, compiled_bytecode);
+    compiled_bytecode = JS_UNDEFINED;
+
+    MODULE_DEBUG_LOADER("Successfully loaded ES module: %s", resolved_path);
+  }
+
   return module;
 }
 
@@ -473,9 +1052,11 @@ char* jsrt_esm_normalize_callback(JSContext* ctx, const char* module_base_name, 
   if (rt && rt->compact_node_mode && !is_absolute_path(module_name) && !is_relative_path(module_name) &&
       JSRT_IsNodeModule(module_name)) {
     MODULE_DEBUG_RESOLVER("Compact Node mode (ESM): resolving '%s' as 'node:%s'", module_name, module_name);
-    char* prefixed = malloc(strlen(module_name) + 6);
+    /* [qjs-malloc-compat] 返回值由 QuickJS 用 js_free() 释放，必须用 js_malloc 分配 */
+    size_t prefixed_len = strlen(module_name) + 6;
+    char* prefixed = (char*)js_malloc(ctx, prefixed_len);
     if (prefixed) {
-      sprintf(prefixed, "node:%s", module_name);
+      snprintf(prefixed, prefixed_len, "node:%s", module_name);
       return prefixed;
     }
   }
@@ -485,8 +1066,14 @@ char* jsrt_esm_normalize_callback(JSContext* ctx, const char* module_base_name, 
   // When QuickJS loads a module directly (e.g., jsrt test.mjs), it may pass
   // a relative filename as module_base_name. For bare specifiers like 'hono',
   // the npm resolver needs an absolute base path to locate node_modules.
+  // A base that is a URL (contains "://", e.g. file:///.../alist.js?v=hash)
+  // is already absolute: is_absolute_path() only recognises leading '/', so
+  // without this guard a file:// base gets prefixed with cwd, producing bogus
+  // paths like <cwd>/file:///... and breaking relative imports from such a
+  // module (Node resolves relative specifiers against the URL's path).
   char* absolute_base = NULL;
-  if (module_base_name && !is_absolute_path(module_base_name)) {
+  if (module_base_name && !is_absolute_path(module_base_name) &&
+      !strstr(module_base_name, "://")) {
     // Get current working directory
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd))) {
@@ -496,6 +1083,18 @@ char* jsrt_esm_normalize_callback(JSContext* ctx, const char* module_base_name, 
       if (absolute_base) {
         snprintf(absolute_base, len, "%s/%s", cwd, module_base_name);
         MODULE_DEBUG_RESOLVER("Converted relative base '%s' to absolute '%s'", module_base_name, absolute_base);
+      }
+    } else {
+      // getcwd() failed (e.g., Android sandbox). Try /proc/self/cwd as fallback.
+      ssize_t rl = readlink("/proc/self/cwd", cwd, sizeof(cwd) - 1);
+      if (rl > 0) {
+        cwd[rl] = '\0';
+        size_t len = strlen(cwd) + strlen(module_base_name) + 2;
+        absolute_base = malloc(len);
+        if (absolute_base) {
+          snprintf(absolute_base, len, "%s/%s", cwd, module_base_name);
+          MODULE_DEBUG_RESOLVER("Converted relative base '%s' to absolute '%s' (via /proc/self/cwd)", module_base_name, absolute_base);
+        }
       }
     }
   }
@@ -521,8 +1120,15 @@ char* jsrt_esm_normalize_callback(JSContext* ctx, const char* module_base_name, 
     return NULL;
   }
 
-  // Extract the resolved path
-  char* result = strdup(resolved->resolved_path);
+  // [qjs-malloc-compat] 返回值由 QuickJS 用 js_free() 释放，必须用 js_malloc 分配，
+  // 不能 strdup（系统 malloc）——qjs_final 的 js_free 走 arena 分配器头部解析，
+  // 释放系统指针会越界导致堆破坏。
+  const char* rp = resolved->resolved_path;
+  size_t result_len = strlen(rp) + 1;
+  char* result = (char*)js_malloc(ctx, result_len);
+  if (result) {
+    memcpy(result, rp, result_len);
+  }
   jsrt_resolved_path_free(resolved);
 
   MODULE_DEBUG_RESOLVER("Resolved '%s' to '%s'", module_name, result);
@@ -609,8 +1215,11 @@ JSModuleDef* jsrt_esm_loader_callback(JSContext* ctx, const char* module_name, v
 
   JSRT_ModuleLoader* loader = rt->module_loader;
 
-  // Load the module using new ES module loader
-  JSModuleDef* module = jsrt_load_esm_module(ctx, loader, module_name, module_name);
+  // Load the module using new ES module loader.
+  // Pass evaluate=false: QuickJS will instantiate and evaluate this module
+  // itself as part of the importing parent module's evaluation, so we only
+  // need to compile it here.
+  JSModuleDef* module = jsrt_load_esm_module(ctx, loader, module_name, module_name, false);
 
   if (!module) {
     MODULE_DEBUG_ERROR("Failed to load ES module: %s", module_name);

@@ -143,10 +143,14 @@ JSValue jsrt_load_module(JSRT_ModuleLoader* loader, const char* specifier, const
 
     case JSRT_MODULE_FORMAT_ESM:
       MODULE_DEBUG_LOADER("Loading as ES module");
-      // For ES modules, we need to return the module's exports as a value
-      // This is a temporary wrapper - full ESM support needs QuickJS integration
+      // For ES modules, we need to return the module's exports as a value.
+      // We pass evaluate=true so the module is instantiated and its body is
+      // executed, populating the exports. Without evaluation, a subsequent
+      // JS_GetModuleNamespace call would dereference unallocated var_refs
+      // and crash with SIGSEGV (see js_build_module_ns in quickjs.c).
       {
-        JSModuleDef* esm_module = jsrt_load_esm_module(loader->ctx, loader, resolved->resolved_path, specifier);
+        JSModuleDef* esm_module =
+            jsrt_load_esm_module(loader->ctx, loader, resolved->resolved_path, specifier, true);
         if (esm_module) {
           // Get exports from the module
           result = jsrt_get_esm_exports(loader->ctx, esm_module);

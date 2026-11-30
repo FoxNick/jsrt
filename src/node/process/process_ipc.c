@@ -303,7 +303,7 @@ static JSValue js_process_on(JSContext* ctx, JSValueConst this_val, int argc, JS
   g_ipc_state->listeners = listener;
 
   JS_FreeCString(ctx, event_name);
-  return this_val;  // Return process for chaining
+  return JS_DupValue(ctx, this_val);  // Return process for chaining
 }
 
 // Simple process.emit() implementation for IPC events

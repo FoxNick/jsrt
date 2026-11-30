@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include "../../util/debug.h"
+#include "../../module/protocols/protocol_dispatcher.h"
 
 /**
  * Hook finalizer function
@@ -354,83 +355,10 @@ typedef struct NextResolveData {
   char** conditions;
 } NextResolveData;
 
-// Structure for nextLoad closure data
-typedef struct NextLoadData {
-  JSRTHookRegistry* registry;
-  JSRTModuleHook* next_hook;
-  char* url;
-  JSRTHookContext* context;
-  char* format;
-  char** conditions;
-} NextLoadData;
-
 // Forward declaration
 static JSRTHookLoadResult* jsrt_hook_execute_load_enhanced_recursive(JSRTHookRegistry* registry, const char* url,
                                                                      const JSRTHookContext* context, const char* format,
                                                                      char** conditions, JSRTModuleHook* start_hook);
-
-/**
- * NextLoad function that continues the hook chain
- *
- * This function implements the actual nextLoad() functionality by
- * calling the remaining hooks in the chain.
- *
- * @param ctx The JavaScript context
- * @param this_val The 'this' value
- * @param argc Number of arguments
- * @param argv Arguments array
- * @return Load result object or JS_NULL to continue normal processing
- */
-static JSValue jsrt_hook_next_load_fn_impl(JSContext* ctx, JSValue this_val, int argc, JSValue* argv) {
-  NextLoadData* data = JS_GetOpaque(this_val, 0);
-  if (!data) {
-    JSRT_Debug("nextLoad: closure data missing");
-    return JS_ThrowInternalError(ctx, "nextLoad: closure data missing");
-  }
-
-  JSRT_Debug("nextLoad called with URL: %s", data->url);
-
-  // Call remaining hooks in chain
-  JSRTHookLoadResult* result = jsrt_hook_execute_load_enhanced_recursive(
-      data->registry, data->url, data->context, data->format, data->conditions, data->next_hook);
-
-  if (result) {
-    // Convert hook result to JavaScript object
-    JSValue js_result = JS_NewObject(ctx);
-
-    // Set format
-    if (result->format) {
-      JS_SetPropertyStr(ctx, js_result, "format", JS_NewString(ctx, result->format));
-    }
-
-    // Set source based on type
-    switch (result->source_type) {
-      case JSRT_HOOK_SOURCE_STRING:
-        if (result->source.string) {
-          JS_SetPropertyStr(ctx, js_result, "source", JS_NewString(ctx, result->source.string));
-        }
-        break;
-      case JSRT_HOOK_SOURCE_ARRAY_BUFFER:
-      case JSRT_HOOK_SOURCE_UINT8_ARRAY:
-        // TODO: Implement binary source conversion
-        break;
-      default:
-        break;
-    }
-
-    // Set shortCircuit
-    JS_SetPropertyStr(ctx, js_result, "shortCircuit", JS_NewBool(ctx, result->short_circuit));
-
-    jsrt_hook_load_result_free(result);
-
-    JSRT_Debug("nextLoad returning hook result");
-    return js_result;
-  }
-
-  // No more hooks, return null to continue normal processing
-  JSRT_Debug("nextLoad: no more hooks, returning null");
-  return JS_NULL;
-}
 
 /**
  * Simple next function for legacy compatibility
@@ -452,16 +380,6 @@ static JSValue jsrt_hook_next_fn(JSContext* ctx, JSValue this_val, int argc, JSV
  */
 static void jsrt_next_resolve_finalizer(JSRuntime* rt, JSValue val) {
   NextResolveData* data = JS_GetOpaque(val, 0);
-  if (data) {
-    free(data);
-  }
-}
-
-/**
- * NextLoad finalizer
- */
-static void jsrt_next_load_finalizer(JSRuntime* rt, JSValue val) {
-  NextLoadData* data = JS_GetOpaque(val, 0);
   if (data) {
     free(data);
   }
@@ -536,10 +454,13 @@ static JSValue jsrt_hook_next_resolve_fn(JSContext* ctx, JSValue this_val, int a
       JS_FreeValue(ctx, context_obj);
       JS_FreeValue(ctx, next_fn);
 
-      free(custom_specifier);
+      // Note: custom_specifier is freed after the loop, not here,
+      // because effective_specifier may point to it and be used in
+      // the next iteration. Freeing here would cause use-after-free.
 
       if (JS_IsException(result)) {
         JSRT_Debug("Resolve hook in nextResolve threw exception");
+        free(custom_specifier);
         return JS_EXCEPTION;
       }
 
@@ -553,6 +474,7 @@ static JSValue jsrt_hook_next_resolve_fn(JSContext* ctx, JSValue this_val, int a
           // String result - convert to object
           const char* result_str = JS_ToCString(ctx, result);
           JS_FreeValue(ctx, result);
+          result = JS_NULL;  // Mark as freed
 
           if (result_str) {
             JSValue url_obj = JS_NewObject(ctx);
@@ -565,9 +487,9 @@ static JSValue jsrt_hook_next_resolve_fn(JSContext* ctx, JSValue this_val, int a
             return url_obj;
           }
         }
+      } else {
+        JS_FreeValue(ctx, result);
       }
-
-      JS_FreeValue(ctx, result);
     }
     current = current->next;
   }
@@ -582,18 +504,65 @@ static JSValue jsrt_hook_next_resolve_fn(JSContext* ctx, JSValue this_val, int a
 /**
  * Simple next function for legacy compatibility
  *
- * JavaScript function that always returns null to continue the normal processing chain.
- * This is used when hooks don't need to call nextLoad().
+ * JavaScript function that loads the module content from the filesystem
+ * and returns a {source, format} object (Node.js standard nextLoad return).
+ *
+ * When a load hook calls nextLoad(url, context), it expects to get the
+ * default-loaded module source so it can modify it. This implementation
+ * reads the file and returns its content as a Buffer/string.
  *
  * @param ctx The JavaScript context
  * @param this_val The 'this' value
  * @param argc Number of arguments
- * @param argv Arguments array
- * @return JS_NULL to continue normal processing
+ * @param argv Arguments array (url, context)
+ * @return Object with {source, format} or null on error
  */
 static JSValue jsrt_hook_simple_next_fn(JSContext* ctx, JSValue this_val, int argc, JSValue* argv) {
-  JSRT_Debug("Simple next function called - returning null");
-  return JS_NULL;
+  // nextLoad(url, context) - load the module content from filesystem
+  if (argc < 1) {
+    JSRT_Debug("nextLoad called with no arguments - returning null");
+    return JS_NULL;
+  }
+
+  const char* url = JS_ToCString(ctx, argv[0]);
+  if (!url) {
+    JSRT_Debug("nextLoad: failed to get URL string");
+    return JS_NULL;
+  }
+
+  JSRT_Debug("nextLoad called for URL: %s", url);
+
+  // Load content using the protocol dispatcher
+  JSRT_ReadFileResult file_result = jsrt_load_content_by_protocol(url);
+
+  if (file_result.error != JSRT_READ_FILE_OK) {
+    JSRT_Debug("nextLoad: failed to load content for %s", url);
+    JS_FreeCString(ctx, url);
+    JSRT_ReadFileResultFree(&file_result);
+    return JS_NULL;
+  }
+
+  // Create the result object: {source: <string>, format: null, shortCircuit: true}
+  JSValue result_obj = JS_NewObject(ctx);
+
+  // Set source as a string (most compatible)
+  JSValue source_str = JS_NewStringLen(ctx, file_result.data, file_result.size);
+  JS_SetPropertyStr(ctx, result_obj, "source", source_str);
+
+  // Set format to null (let the loader detect it)
+  JS_SetPropertyStr(ctx, result_obj, "format", JS_NULL);
+
+  // Set responseURL to the original URL
+  JS_SetPropertyStr(ctx, result_obj, "responseURL", JS_NewString(ctx, url));
+
+  // Set shortCircuit to true so the hook chain uses this result
+  JS_SetPropertyStr(ctx, result_obj, "shortCircuit", JS_NewBool(ctx, 1));
+
+  JS_FreeCString(ctx, url);
+  JSRT_ReadFileResultFree(&file_result);
+
+  JSRT_Debug("nextLoad: successfully loaded content");
+  return result_obj;
 }
 
 /**
@@ -613,8 +582,11 @@ static JSValue jsrt_hook_simple_next_fn(JSContext* ctx, JSValue this_val, int ar
 static JSValue jsrt_hook_create_next_resolve_fn(JSContext* ctx, JSRTHookRegistry* registry, JSRTModuleHook* next_hook,
                                                 const char* specifier, const JSRTHookContext* context,
                                                 char** conditions) {
-  // For now, return a simple function that continues normal processing
-  // TODO: Implement full nextResolve chaining in a follow-up task
+  // Return a simple nextResolve function that continues normal processing.
+  // Full hook chaining (calling the next hook in sequence) is not implemented
+  // because the current use case (esm-register.mjs) only registers a single
+  // resolve hook. If multiple resolve hooks are needed in the future, this
+  // should be enhanced to support closure-based chaining.
   JSValue next_fn = JS_NewCFunction(ctx, jsrt_hook_next_fn, "nextResolve", 0);
   if (JS_IsException(next_fn)) {
     return JS_EXCEPTION;
@@ -639,56 +611,6 @@ static JSValue jsrt_hook_create_next_resolve_fn(JSContext* ctx, JSRTHookRegistry
  * @param conditions Load conditions
  * @return JavaScript nextLoad function
  */
-static JSValue jsrt_hook_create_next_load_fn(JSContext* ctx, JSRTHookRegistry* registry, JSRTModuleHook* next_hook,
-                                             const char* url, const JSRTHookContext* context, const char* format,
-                                             char** conditions) {
-  // Create closure data
-  NextLoadData* data = malloc(sizeof(NextLoadData));
-  if (!data) {
-    JSRT_Debug("Failed to allocate memory for nextLoad closure data");
-    return JS_EXCEPTION;
-  }
-
-  memset(data, 0, sizeof(NextLoadData));
-  data->registry = registry;
-  data->next_hook = next_hook;
-
-  if (url) {
-    data->url = strdup(url);
-  }
-  if (format) {
-    data->format = strdup(format);
-  }
-  data->context = (JSRTHookContext*)context;  // Safe cast - context lifetime covers function call
-  data->conditions = conditions;
-
-  // Create function class for nextLoad closure
-  JSClassID next_load_class_id;
-  static JSClassDef next_load_class = {
-      .class_name = "nextLoad",
-      .finalizer = jsrt_next_load_finalizer,
-  };
-
-  // Register class (will be ignored if already registered)
-  JS_NewClassID(&next_load_class_id);
-  JS_NewClass(JS_GetRuntime(ctx), next_load_class_id, &next_load_class);
-
-  // Create the function with closure data
-  JSValue next_fn = JS_NewCFunction(ctx, jsrt_hook_next_load_fn_impl, "nextLoad", 3);
-  if (JS_IsException(next_fn)) {
-    free(data->url);
-    free(data->format);
-    free(data);
-    return JS_EXCEPTION;
-  }
-
-  // Store closure data in the function object
-  JS_SetOpaque(next_fn, data);
-
-  JSRT_Debug("Created nextLoad function with proper chaining");
-  return next_fn;
-}
-
 /**
  * Parse JavaScript value to determine source type
  *
@@ -769,15 +691,69 @@ static int jsrt_extract_source_data(JSContext* ctx, JSValue value, JSRTHookLoadR
     }
 
     case JSRT_HOOK_SOURCE_ARRAY_BUFFER: {
-      // TODO: Implement ArrayBuffer extraction in Phase 5
-      JSRT_Debug("ArrayBuffer source type not yet implemented");
-      return -1;
+      // Extract ArrayBuffer source data
+      size_t byte_len;
+      uint8_t* array_buffer = JS_GetArrayBuffer(ctx, &byte_len, value);
+      if (!array_buffer) {
+        JSRT_Debug("Failed to get ArrayBuffer data");
+        return -1;
+      }
+      result->source.string = malloc(byte_len + 1);
+      if (!result->source.string) {
+        JSRT_Debug("Failed to allocate memory for ArrayBuffer source");
+        return -1;
+      }
+      memcpy(result->source.string, array_buffer, byte_len);
+      result->source.string[byte_len] = '\0';
+      JSRT_Debug("Extracted ArrayBuffer source data (length: %zu)", byte_len);
+      return 0;
     }
 
     case JSRT_HOOK_SOURCE_UINT8_ARRAY: {
-      // TODO: Implement Uint8Array extraction in Phase 5
-      JSRT_Debug("Uint8Array source type not yet implemented");
-      return -1;
+      // Extract Uint8Array source data
+      size_t byte_len;
+      uint8_t* array_buffer = JS_GetArrayBuffer(ctx, &byte_len, value);
+      if (!array_buffer) {
+        // Try treating it as a typed array view
+        size_t offset = 0;
+        size_t length = 0;
+        JSValue buffer_val = JS_GetTypedArrayBuffer(ctx, value, &offset, &length, NULL);
+        if (JS_IsException(buffer_val)) {
+          JS_FreeValue(ctx, buffer_val);
+          JSRT_Debug("Failed to get Uint8Array buffer");
+          return -1;
+        }
+        array_buffer = JS_GetArrayBuffer(ctx, &byte_len, buffer_val);
+        JS_FreeValue(ctx, buffer_val);
+        if (!array_buffer) {
+          JSRT_Debug("Failed to get underlying ArrayBuffer for Uint8Array");
+          return -1;
+        }
+        // Apply offset and length
+        if (offset + length > byte_len) {
+          JSRT_Debug("Uint8Array view out of bounds");
+          return -1;
+        }
+        result->source.string = malloc(length + 1);
+        if (!result->source.string) {
+          JSRT_Debug("Failed to allocate memory for Uint8Array source");
+          return -1;
+        }
+        memcpy(result->source.string, array_buffer + offset, length);
+        result->source.string[length] = '\0';
+        JSRT_Debug("Extracted Uint8Array source data (length: %zu)", length);
+        return 0;
+      }
+      // Direct ArrayBuffer-backed Uint8Array
+      result->source.string = malloc(byte_len + 1);
+      if (!result->source.string) {
+        JSRT_Debug("Failed to allocate memory for Uint8Array source");
+        return -1;
+      }
+      memcpy(result->source.string, array_buffer, byte_len);
+      result->source.string[byte_len] = '\0';
+      JSRT_Debug("Extracted Uint8Array source data (length: %zu)", byte_len);
+      return 0;
     }
 
     default:
@@ -1046,6 +1022,7 @@ char* jsrt_hook_execute_resolve(JSRTHookRegistry* registry, const JSRTHookContex
       if (!JS_IsNull(result) && !JS_IsUndefined(result)) {
         const char* result_str = JS_ToCString(registry->ctx, result);
         JS_FreeValue(registry->ctx, result);
+        result = JS_NULL;  // Mark as freed to prevent double-free
 
         if (result_str) {
           char* result_copy = strdup(result_str);
@@ -1054,9 +1031,9 @@ char* jsrt_hook_execute_resolve(JSRTHookRegistry* registry, const JSRTHookContex
           JSRT_Debug("Resolve hook returned result: %s", result_copy);
           return result_copy;
         }
+      } else {
+        JS_FreeValue(registry->ctx, result);
       }
-
-      JS_FreeValue(registry->ctx, result);
     }
     current = current->next;
   }
@@ -1142,6 +1119,49 @@ char* jsrt_hook_execute_resolve_enhanced(JSRTHookRegistry* registry, const char*
         return NULL;
       }
 
+      // Node.js loader hooks are async: resolve() may return a Promise.
+      // Await it the same way jsrt_hook_execute_load_enhanced() does, otherwise
+      // reading .url off the Promise object yields undefined and the mapping is
+      // silently lost. This is required for Node-standard async resolve hooks.
+      {
+        JSValue then_fn = JS_GetPropertyStr(registry->ctx, result, "then");
+        bool is_promise = JS_IsFunction(registry->ctx, then_fn);
+        JS_FreeValue(registry->ctx, then_fn);
+
+        if (is_promise) {
+          JSRT_Debug("Resolve hook returned a Promise, awaiting...");
+          JSRuntime* rt = JS_GetRuntime(registry->ctx);
+          if (rt) {
+            int remaining = 1;
+            int iterations = 0;
+            while (remaining > 0 && iterations < 1000) {  // Safety limit
+              remaining = JS_ExecutePendingJob(rt, NULL);
+              if (remaining < 0) {
+                JSRT_Debug("Error executing pending jobs while awaiting resolve hook Promise");
+                break;
+              }
+              iterations++;
+            }
+          }
+
+          JSPromiseStateEnum promise_state = JS_PromiseState(registry->ctx, result);
+          if (promise_state == JS_PROMISE_FULFILLED) {
+            JSValue resolved = JS_PromiseResult(registry->ctx, result);
+            JS_FreeValue(registry->ctx, result);
+            result = resolved;
+          } else if (promise_state == JS_PROMISE_REJECTED) {
+            JSValue reason = JS_PromiseResult(registry->ctx, result);
+            JS_FreeValue(registry->ctx, result);
+            JS_Throw(registry->ctx, reason);  // takes ownership
+            return NULL;
+          } else {
+            JSRT_Debug("Resolve hook Promise still pending after awaiting");
+            JS_FreeValue(registry->ctx, result);
+            result = JS_NULL;
+          }
+        }
+      }
+
       // Check if hook returned a result (short-circuit)
       if (!JS_IsNull(result) && !JS_IsUndefined(result)) {
         if (JS_IsObject(result)) {
@@ -1151,6 +1171,7 @@ char* jsrt_hook_execute_resolve_enhanced(JSRTHookRegistry* registry, const char*
             const char* url_str = JS_ToCString(registry->ctx, url_val);
             JS_FreeValue(registry->ctx, url_val);
             JS_FreeValue(registry->ctx, result);
+            result = JS_NULL;  // Mark as freed
 
             if (url_str) {
               char* result_copy = strdup(url_str);
@@ -1162,12 +1183,14 @@ char* jsrt_hook_execute_resolve_enhanced(JSRTHookRegistry* registry, const char*
           } else {
             JS_FreeValue(registry->ctx, url_val);
           }
-
+          // result freed here (if not already freed above)
           JS_FreeValue(registry->ctx, result);
+          result = JS_NULL;
         } else {
           // String result - legacy compatibility
           const char* result_str = JS_ToCString(registry->ctx, result);
           JS_FreeValue(registry->ctx, result);
+          result = JS_NULL;  // Mark as freed
 
           if (result_str) {
             char* result_copy = strdup(result_str);
@@ -1177,9 +1200,10 @@ char* jsrt_hook_execute_resolve_enhanced(JSRTHookRegistry* registry, const char*
             return result_copy;
           }
         }
+      } else {
+        JS_FreeValue(registry->ctx, result);
+        result = JS_NULL;
       }
-
-      JS_FreeValue(registry->ctx, result);
     }
     current = current->next;
   }
@@ -1253,6 +1277,7 @@ char* jsrt_hook_execute_load(JSRTHookRegistry* registry, const JSRTHookContext* 
       if (!JS_IsNull(result) && !JS_IsUndefined(result)) {
         const char* result_str = JS_ToCString(registry->ctx, result);
         JS_FreeValue(registry->ctx, result);
+        result = JS_NULL;  // Mark as freed to prevent double-free
 
         if (result_str) {
           char* result_copy = strdup(result_str);
@@ -1261,9 +1286,9 @@ char* jsrt_hook_execute_load(JSRTHookRegistry* registry, const JSRTHookContext* 
           JSRT_Debug("Load hook returned result (length: %zu)", strlen(result_copy));
           return result_copy;
         }
+      } else {
+        JS_FreeValue(registry->ctx, result);
       }
-
-      JS_FreeValue(registry->ctx, result);
     }
     current = current->next;
   }
@@ -1414,6 +1439,55 @@ static JSRTHookLoadResult* jsrt_hook_execute_load_enhanced_recursive(JSRTHookReg
         }
 
         return NULL;
+      }
+
+      // If the load hook is async, it returns a Promise. We need to await it.
+      // Check if result is a Promise (has a .then method)
+      JSValue then_fn = JS_GetPropertyStr(registry->ctx, result, "then");
+      bool is_promise = JS_IsFunction(registry->ctx, then_fn);
+      JS_FreeValue(registry->ctx, then_fn);
+
+      if (is_promise) {
+        JSRT_Debug("Load hook returned a Promise, awaiting...");
+        JSRuntime* rt = JS_GetRuntime(registry->ctx);
+
+        // First, run pending jobs to allow the Promise to settle
+        if (rt) {
+          int remaining = 1;
+          int iterations = 0;
+          while (remaining > 0 && iterations < 1000) {  // Safety limit
+            remaining = JS_ExecutePendingJob(rt, NULL);
+            if (remaining < 0) {
+              JSRT_Debug("Error executing pending jobs while awaiting load hook Promise");
+              break;
+            }
+            iterations++;
+          }
+        }
+
+        // Check the Promise state before extracting the result
+        JSPromiseStateEnum promise_state = JS_PromiseState(registry->ctx, result);
+
+        if (promise_state == JS_PROMISE_FULFILLED) {
+          // Promise resolved successfully - extract the fulfilled value
+          JSValue resolved = JS_PromiseResult(registry->ctx, result);
+          JS_FreeValue(registry->ctx, result);
+          result = resolved;
+          JSRT_Debug("Load hook Promise fulfilled");
+        } else if (promise_state == JS_PROMISE_REJECTED) {
+          // Promise rejected - extract the rejection reason and throw it
+          JSValue reason = JS_PromiseResult(registry->ctx, result);
+          JS_FreeValue(registry->ctx, result);
+          JSRT_Debug("Load hook Promise rejected");
+          // Throw the rejection reason as an exception
+          JS_Throw(registry->ctx, reason);  // JS_Throw takes ownership of reason
+          result = JS_NULL;
+        } else {
+          // Promise still pending after running jobs - cannot proceed
+          JSRT_Debug("Load hook Promise still pending after awaiting");
+          JS_FreeValue(registry->ctx, result);
+          result = JS_NULL;
+        }
       }
 
       // Parse the hook result

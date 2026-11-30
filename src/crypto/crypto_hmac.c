@@ -1,25 +1,11 @@
 #include "crypto_hmac.h"
 
-// Platform-specific includes for dynamic loading
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 #include <string.h>
 
 #include "../util/debug.h"
 #include "crypto.h"
 
-// Cross-platform dynamic loading abstractions
-#ifdef _WIN32
-extern HMODULE openssl_handle;
-#define JSRT_DLSYM(handle, name) ((void*)GetProcAddress(handle, name))
-#else
-extern void* openssl_handle;
-#define JSRT_DLSYM(handle, name) dlsym(handle, name)
-#endif
+// openssl_handle and JSRT_DLSYM are provided by crypto.h
 
 // OpenSSL function pointers for HMAC
 typedef struct {
@@ -46,36 +32,16 @@ static bool load_hmac_functions(void) {
     return openssl_hmac_funcs.HMAC != NULL;
   }
 
-  if (!openssl_handle) {
-    JSRT_Debug("JSRT_Crypto_HMAC: OpenSSL handle not available");
-    return false;
-  }
-
-  // Load HMAC function
-  openssl_hmac_funcs.HMAC = JSRT_DLSYM(openssl_handle, "HMAC");
-
-  // Load hash algorithm functions
-  openssl_hmac_funcs.EVP_sha1 = JSRT_DLSYM(openssl_handle, "EVP_sha1");
-  openssl_hmac_funcs.EVP_sha256 = JSRT_DLSYM(openssl_handle, "EVP_sha256");
-  openssl_hmac_funcs.EVP_sha384 = JSRT_DLSYM(openssl_handle, "EVP_sha384");
-  openssl_hmac_funcs.EVP_sha512 = JSRT_DLSYM(openssl_handle, "EVP_sha512");
-
-  // Load random function for key generation
-  openssl_hmac_funcs.RAND_bytes = JSRT_DLSYM(openssl_handle, "RAND_bytes");
-
+  // Static OpenSSL: use functions directly (already declared in OpenSSL headers)
+  openssl_hmac_funcs.HMAC = (void*)HMAC;
+  openssl_hmac_funcs.EVP_sha1 = (void*)EVP_sha1;
+  openssl_hmac_funcs.EVP_sha256 = (void*)EVP_sha256;
+  openssl_hmac_funcs.EVP_sha384 = (void*)EVP_sha384;
+  openssl_hmac_funcs.EVP_sha512 = (void*)EVP_sha512;
+  openssl_hmac_funcs.RAND_bytes = (void*)RAND_bytes;
   hmac_funcs_loaded = true;
-
-  // Check if all required functions were loaded
-  bool success = openssl_hmac_funcs.HMAC && openssl_hmac_funcs.EVP_sha1 && openssl_hmac_funcs.EVP_sha256 &&
-                 openssl_hmac_funcs.EVP_sha384 && openssl_hmac_funcs.EVP_sha512 && openssl_hmac_funcs.RAND_bytes;
-
-  if (success) {
-    JSRT_Debug("JSRT_Crypto_HMAC: Successfully loaded OpenSSL HMAC functions");
-  } else {
-    JSRT_Debug("JSRT_Crypto_HMAC: Failed to load some OpenSSL HMAC functions");
-  }
-
-  return success;
+  JSRT_Debug("JSRT_Crypto_HMAC: Loaded OpenSSL HMAC functions (static)");
+  return true;
 }
 
 // Get OpenSSL hash function for HMAC algorithm

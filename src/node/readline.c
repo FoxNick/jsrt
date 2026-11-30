@@ -297,6 +297,16 @@ static JSValue js_readline_moveCursor(JSContext* ctx, JSValueConst this_val, int
   return JS_UNDEFINED;
 }
 
+// emitKeypressEvents(stream[, readlineInterface]) - stub.
+// In the real implementation this turns a stream into a keypress event emitter.
+// This minimal implementation is a no-op that returns the stream itself.
+static JSValue js_readline_emitKeypressEvents(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
+    return JS_UNDEFINED;
+  }
+  return JS_DupValue(ctx, argv[0]);
+}
+
 // Readline module initialization (CommonJS)
 JSValue JSRT_InitNodeReadline(JSContext* ctx) {
   JSValue readline_obj = JS_NewObject(ctx);
@@ -324,7 +334,9 @@ JSValue JSRT_InitNodeReadline(JSContext* ctx) {
   JS_SetPropertyStr(ctx, readline_obj, "clearScreenDown",
                     JS_NewCFunction(ctx, js_readline_clearScreenDown, "clearScreenDown", 0));
   JS_SetPropertyStr(ctx, readline_obj, "cursorTo", JS_NewCFunction(ctx, js_readline_cursorTo, "cursorTo", 3));
-  JS_SetPropertyStr(ctx, readline_obj, "moveCursor", JS_NewCFunction(ctx, js_readline_moveCursor, "moveCursor", 3));
+  JS_SetPropertyStr(ctx, readline_obj, "moveCursor", JS_NewCFunction(ctx, js_readline_moveCursor, "moveCursor", 2));
+  JS_SetPropertyStr(ctx, readline_obj, "emitKeypressEvents",
+                    JS_NewCFunction(ctx, js_readline_emitKeypressEvents, "emitKeypressEvents", 1));
 
   JS_FreeValue(ctx, proto);
   return readline_obj;
@@ -335,12 +347,17 @@ int js_node_readline_init(JSContext* ctx, JSModuleDef* m) {
   JSValue readline_obj = JSRT_InitNodeReadline(ctx);
 
   // Add exports
-  JS_SetModuleExport(ctx, m, "createInterface", JS_GetPropertyStr(ctx, readline_obj, "createInterface"));
-  JS_SetModuleExport(ctx, m, "createCompleter", JS_GetPropertyStr(ctx, readline_obj, "createCompleter"));
-  JS_SetModuleExport(ctx, m, "clearLine", JS_GetPropertyStr(ctx, readline_obj, "clearLine"));
-  JS_SetModuleExport(ctx, m, "clearScreenDown", JS_GetPropertyStr(ctx, readline_obj, "clearScreenDown"));
-  JS_SetModuleExport(ctx, m, "cursorTo", JS_GetPropertyStr(ctx, readline_obj, "cursorTo"));
-  JS_SetModuleExport(ctx, m, "moveCursor", JS_GetPropertyStr(ctx, readline_obj, "moveCursor"));
+  JS_SetModuleExport(ctx, m, "createInterface",
+                     JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "createInterface")));
+  JS_SetModuleExport(ctx, m, "createCompleter",
+                     JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "createCompleter")));
+  JS_SetModuleExport(ctx, m, "clearLine", JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "clearLine")));
+  JS_SetModuleExport(ctx, m, "clearScreenDown",
+                     JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "clearScreenDown")));
+  JS_SetModuleExport(ctx, m, "cursorTo", JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "cursorTo")));
+  JS_SetModuleExport(ctx, m, "moveCursor", JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "moveCursor")));
+  JS_SetModuleExport(ctx, m, "emitKeypressEvents",
+                     JS_DupValue(ctx, JS_GetPropertyStr(ctx, readline_obj, "emitKeypressEvents")));
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, readline_obj));
 
   JS_FreeValue(ctx, readline_obj);

@@ -1,5 +1,63 @@
 #include "events_internal.h"
 
+// Static listenerCount(emitter, eventName)
+// Returns the number of listeners for the given event on the given emitter.
+static JSValue js_events_listener_count_static(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2) {
+    return JS_NewInt32(ctx, 0);
+  }
+  // Delegate to the instance method: emitter.listenerCount(eventName)
+  // argv[0] = emitter, argv[1] = eventName
+  return js_event_emitter_listener_count(ctx, argv[0], 1, &argv[1]);
+}
+
+// Static on(emitter, eventName) - returns an AsyncIterator that iterates over
+// the events emitted on the given emitter for eventName.
+static JSValue js_events_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2) {
+    return JS_ThrowTypeError(ctx, "events.on requires emitter and eventName arguments");
+  }
+
+  // Build the async iterator using a JS factory for reliable Promise handling.
+  const char* code =
+      "(emitter, eventName) => {\n"
+      "  const queue = [];\n"
+      "  let pendingResolve = null;\n"
+      "  emitter.on(eventName, function() {\n"
+      "    const args = Array.prototype.slice.call(arguments);\n"
+      "    if (pendingResolve) {\n"
+      "      const resolve = pendingResolve;\n"
+      "      pendingResolve = null;\n"
+      "      resolve({ value: args, done: false });\n"
+      "    } else {\n"
+      "      queue.push(args);\n"
+      "    }\n"
+      "  });\n"
+      "  return {\n"
+      "    [Symbol.asyncIterator]() {\n"
+      "      return {\n"
+      "        next() {\n"
+      "          if (queue.length > 0) {\n"
+      "            return Promise.resolve({ value: queue.shift(), done: false });\n"
+      "          }\n"
+      "          return new Promise(function(resolve) { pendingResolve = resolve; });\n"
+      "        }\n"
+      "      };\n"
+      "    }\n"
+      "  };\n"
+      "}";
+
+  JSValue fn = JS_Eval(ctx, code, strlen(code), "<events.on>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(fn)) {
+    return fn;
+  }
+
+  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, 2, argv);
+  JS_FreeValue(ctx, fn);
+
+  return result;
+}
+
 // Initialize node:events module for CommonJS
 JSValue JSRT_InitNodeEvents(JSContext* ctx) {
   // Create EventEmitter constructor first - this will be the main export
@@ -76,6 +134,16 @@ JSValue JSRT_InitNodeEvents(JSContext* ctx) {
   JS_SetPropertyStr(ctx, EventEmitter, "addAbortListener",
                     JS_NewCFunction(ctx, js_events_add_abort_listener, "addAbortListener", 2));
 
+  // Add captureRejections static property (defaults to false)
+  JS_SetPropertyStr(ctx, EventEmitter, "captureRejections", JS_NewBool(ctx, 0));
+
+  // Add static listenerCount(emitter, eventName) method
+  JS_SetPropertyStr(ctx, EventEmitter, "listenerCount",
+                    JS_NewCFunction(ctx, js_events_listener_count_static, "listenerCount", 2));
+
+  // Add static on(emitter, eventName) async iterator method
+  JS_SetPropertyStr(ctx, EventEmitter, "on", JS_NewCFunction(ctx, js_events_on, "on", 2));
+
   // Add error handling symbols and features
   JSValue error_monitor = js_events_get_error_monitor(ctx, JS_UNDEFINED, 0, NULL);
   JS_SetPropertyStr(ctx, EventEmitter, "errorMonitor", error_monitor);
@@ -132,6 +200,21 @@ int js_node_events_init(JSContext* ctx, JSModuleDef* m) {
   JSValue addAbortListener = JS_GetPropertyStr(ctx, EventEmitter, "addAbortListener");
   JS_SetModuleExport(ctx, m, "addAbortListener", JS_DupValue(ctx, addAbortListener));
   JS_FreeValue(ctx, addAbortListener);
+
+  // Export captureRejections static property
+  JSValue captureRejections = JS_GetPropertyStr(ctx, EventEmitter, "captureRejections");
+  JS_SetModuleExport(ctx, m, "captureRejections", JS_DupValue(ctx, captureRejections));
+  JS_FreeValue(ctx, captureRejections);
+
+  // Export static listenerCount(emitter, eventName)
+  JSValue listenerCount = JS_GetPropertyStr(ctx, EventEmitter, "listenerCount");
+  JS_SetModuleExport(ctx, m, "listenerCount", JS_DupValue(ctx, listenerCount));
+  JS_FreeValue(ctx, listenerCount);
+
+  // Export static on(emitter, eventName) async iterator
+  JSValue on_static = JS_GetPropertyStr(ctx, EventEmitter, "on");
+  JS_SetModuleExport(ctx, m, "on", JS_DupValue(ctx, on_static));
+  JS_FreeValue(ctx, on_static);
 
   // Export errorMonitor symbol (property of EventEmitter)
   JSValue errorMonitor = JS_GetPropertyStr(ctx, EventEmitter, "errorMonitor");

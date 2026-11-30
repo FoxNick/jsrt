@@ -13,6 +13,7 @@
 #define JSRT_MODULE_ESM_LOADER_H
 
 #include <quickjs.h>
+#include <stdbool.h>
 #include "../core/module_context.h"
 
 #ifdef __cplusplus
@@ -20,16 +21,18 @@ extern "C" {
 #endif
 
 /**
- * Load and execute an ES module
+ * Load and optionally execute an ES module
  *
  * This function:
  * 1. Loads module content via protocol dispatcher
  * 2. Sets up import.meta.url (file:// URL of module)
  * 3. Sets up import.meta.resolve() function
  * 4. Compiles code as ES module (JS_EVAL_TYPE_MODULE)
- * 5. Handles top-level await if present
- * 6. Extracts JSModuleDef* from evaluation
- * 7. Caches module definition
+ * 5. If evaluate is true, instantiates and evaluates the module body
+ *    (via JS_EvalFunction) so its exports are populated.
+ * 6. Handles top-level await if present (runs pending jobs)
+ * 7. Extracts JSModuleDef* from evaluation
+ * 8. Caches module definition
  *
  * Supports:
  * - Named and default exports
@@ -42,6 +45,13 @@ extern "C" {
  * @param loader Module loader instance
  * @param resolved_path Absolute path to module file (already resolved)
  * @param specifier Original module specifier (for error messages)
+ * @param evaluate If true, the module is instantiated and evaluated so its
+ *                  exports are populated (required when the caller intends to
+ *                  read the module namespace/exports, e.g. when require()-ing
+ *                  an ESM module). If false, the module is only compiled and
+ *                  QuickJS is left to evaluate it later as part of a parent
+ *                  module's instantiation (used by the QuickJS module loader
+ *                  callback).
  * @return JSModuleDef* for the module, or NULL on error
  *
  * Error cases:
@@ -50,7 +60,7 @@ extern "C" {
  * - Runtime errors during module initialization
  */
 JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, const char* resolved_path,
-                                  const char* specifier);
+                                  const char* specifier, bool evaluate);
 
 /**
  * Set up import.meta for an ES module

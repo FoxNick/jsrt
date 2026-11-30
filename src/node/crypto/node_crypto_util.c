@@ -4,7 +4,7 @@
 // Utility Functions and Constants
 //==============================================================================
 
-// crypto.constants - basic constants object
+// crypto.constants - constants object with RSA padding and cipher mode values
 JSValue create_crypto_constants(JSContext* ctx) {
   JSValue constants = JS_NewObject(ctx);
 
@@ -14,6 +14,17 @@ JSValue create_crypto_constants(JSContext* ctx) {
   JS_SetPropertyStr(ctx, constants, "SSL_OP_NO_SSLv3", JS_NewInt32(ctx, 0x02000000));
   JS_SetPropertyStr(ctx, constants, "SSL_OP_NO_TLSv1", JS_NewInt32(ctx, 0x04000000));
   JS_SetPropertyStr(ctx, constants, "SSL_OP_NO_TLSv1_1", JS_NewInt32(ctx, 0x10000000));
+
+  // RSA padding modes (matching OpenSSL RSA_*_PADDING values)
+  JS_SetPropertyStr(ctx, constants, "RSA_PKCS1_PADDING", JS_NewInt32(ctx, 1));
+  JS_SetPropertyStr(ctx, constants, "RSA_PKCS1_OAEP_PADDING", JS_NewInt32(ctx, 4));
+  JS_SetPropertyStr(ctx, constants, "RSA_PKCS1_PSS_PADDING", JS_NewInt32(ctx, 6));
+  JS_SetPropertyStr(ctx, constants, "RSA_NO_PADDING", JS_NewInt32(ctx, 3));
+
+  // AES cipher modes (used by createCipheriv algorithm selection)
+  JS_SetPropertyStr(ctx, constants, "AES_CBC", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, constants, "AES_GCM", JS_NewInt32(ctx, 1));
+  JS_SetPropertyStr(ctx, constants, "AES_CTR", JS_NewInt32(ctx, 2));
 
   return constants;
 }
@@ -195,17 +206,12 @@ JSValue js_crypto_random_int(JSContext* ctx, JSValueConst this_val, int argc, JS
 JSValue js_crypto_get_ciphers(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue array = JS_NewArray(ctx);
 
-  // List of supported ciphers (based on our implementations)
-  const char* ciphers[] =
-      {
-          "aes-128-cbc",   "aes-128-gcm", "aes-192-cbc",       "aes-192-gcm", "aes-256-cbc",
-          "aes-256-gcm",   "aes-128-ctr", "aes-192-ctr",       "aes-256-ctr", "aes128",
-          "aes192",        "aes256",      "chacha20-poly1305",  // Potentially supported via OpenSSL
-          "des-ede3-cbc",                                       // 3DES
-          "id-aes128-GCM",                                      // Alias
-          "id-aes192-GCM",                                      // Alias
-          "id-aes256-GCM",                                      // Alias
-      };
+  // List of supported ciphers - exact list of what we actually implement
+  const char* ciphers[] = {
+      "aes-128-cbc", "aes-192-cbc", "aes-256-cbc",  // AES-CBC variants
+      "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",  // AES-GCM variants
+      "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",  // AES-CTR variants
+  };
 
   int num_ciphers = sizeof(ciphers) / sizeof(ciphers[0]);
   for (int i = 0; i < num_ciphers; i++) {
@@ -219,13 +225,21 @@ JSValue js_crypto_get_ciphers(JSContext* ctx, JSValueConst this_val, int argc, J
 JSValue js_crypto_get_hashes(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue array = JS_NewArray(ctx);
 
-  // List of supported hash algorithms
+  // Node v22 crypto.getHashes() algorithm names (OpenSSL-registered digest set).
+  // Matches the deterministic list returned by Node v22.13.x on OpenSSL 3.
   const char* hashes[] = {
-      "sha1",       "sha224",     "sha256",     "sha384",     "sha512",    "sha512-224", "sha512-256",
-      "sha3-224",   "sha3-256",   "sha3-384",   "sha3-512",   "shake128",  "shake256",   "md5",
-      "ripemd160",  "blake2b",    "blake2s",    "sm3",        "whirlpool", "sha",  // Alias for sha1
-      "rsa-sha1",                                                                  // RSA signature variants
-      "rsa-sha224", "rsa-sha256", "rsa-sha384", "rsa-sha512",
+      "RSA-MD5", "RSA-RIPEMD160", "RSA-SHA1", "RSA-SHA1-2", "RSA-SHA224",
+      "RSA-SHA256", "RSA-SHA3-224", "RSA-SHA3-256", "RSA-SHA3-384", "RSA-SHA3-512",
+      "RSA-SHA384", "RSA-SHA512", "RSA-SHA512/224", "RSA-SHA512/256", "RSA-SM3",
+      "blake2b512", "blake2s256", "id-rsassa-pkcs1-v1_5-with-sha3-224",
+      "id-rsassa-pkcs1-v1_5-with-sha3-256", "id-rsassa-pkcs1-v1_5-with-sha3-384",
+      "id-rsassa-pkcs1-v1_5-with-sha3-512", "md5", "md5-sha1", "md5WithRSAEncryption",
+      "ripemd", "ripemd160", "ripemd160WithRSA", "rmd160", "sha1", "sha1WithRSAEncryption",
+      "sha224", "sha224WithRSAEncryption", "sha256", "sha256WithRSAEncryption",
+      "sha3-224", "sha3-256", "sha3-384", "sha3-512", "sha384", "sha384WithRSAEncryption",
+      "sha512", "sha512-224", "sha512-224WithRSAEncryption", "sha512-256",
+      "sha512-256WithRSAEncryption", "sha512WithRSAEncryption", "shake128", "shake256",
+      "sm3", "sm3WithRSAEncryption", "ssl3-md5", "ssl3-sha1",
   };
 
   int num_hashes = sizeof(hashes) / sizeof(hashes[0]);
@@ -240,23 +254,14 @@ JSValue js_crypto_get_hashes(JSContext* ctx, JSValueConst this_val, int argc, JS
 JSValue js_crypto_get_curves(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue array = JS_NewArray(ctx);
 
-  // List of supported elliptic curves
+  // List of supported elliptic curves - exact list of what we actually implement
   const char* curves[] = {
-      "P-256",       // secp256r1 / prime256v1
-      "P-384",       // secp384r1
-      "P-521",       // secp521r1
-      "secp256k1",   // Bitcoin curve
-      "secp256r1",   // Alias for P-256
-      "prime256v1",  // Alias for P-256
-      "secp384r1",   // Alias for P-384
-      "secp521r1",   // Alias for P-521
-      "brainpoolP256r1",
-      "brainpoolP384r1",
-      "brainpoolP512r1",
-      "X25519",   // Curve25519 for ECDH
-      "X448",     // Curve448 for ECDH
-      "Ed25519",  // Edwards curve for signatures
-      "Ed448",    // Edwards curve for signatures
+      "P-256",        // WebCrypto / JWK name
+      "P-384",        // WebCrypto / JWK name
+      "P-521",        // WebCrypto / JWK name
+      "prime256v1",   // OpenSSL / SECG name for P-256
+      "secp384r1",    // OpenSSL / SECG name for P-384
+      "secp521r1",    // OpenSSL / SECG name for P-521
   };
 
   int num_curves = sizeof(curves) / sizeof(curves[0]);

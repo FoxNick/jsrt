@@ -1,8 +1,12 @@
 #include "fetch.h"
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <uv.h>
 #include "../crypto/crypto.h"
 #include "../util/debug.h"
@@ -34,6 +38,11 @@ typedef struct {
   size_t body_len;
   int is_https;
 
+  // Proxy support: actual TCP connection target (may differ from host/port)
+  char* connect_host;
+  int connect_port;
+  int use_proxy;  // 1 if using HTTP proxy
+
   jsrt_header_entry_t* headers;
 
   jsrt_http_parser_t* parser;
@@ -52,9 +61,85 @@ typedef struct {
 
   // SSL/TLS support
   jsrt_ssl_client_t* ssl_client;
+
+  // Redirect support
+  char* url;           // Full request URL, used to resolve relative redirects
+  int redirect_count;  // Number of redirects followed so far
+
+  // AbortSignal support (WHATWG Fetch: options.signal)
+  JSValue abort_signal;       // The AbortSignal object (or null/undefined)
+  JSValue abort_handler;      // The 'abort' event listener (a C function data)
+  int abort_listener_added;   // 1 if the listener was registered on the signal
+  int aborted;                // 1 if this fetch was aborted via the signal
+  int abort_handle;           // handle id into g_abort_handles (0 = not registered)
+  // NOTE: aborted is read by the HTTPS worker thread (https_work_cb) and
+  // written by the main thread (fetch_abort_handler). Use __atomic builtins
+  // for all accesses to guarantee visibility across threads. volatile alone
+  // is insufficient on multi-core ARM/x86.
+  int closing;                // 1 if uv_close has been called (prevent double-free)
+  int tcp_initialized;        // 1 if uv_tcp_init was called (protect uv_is_closing)
+  int freed;                  // 1 if fetch_context_free has been called (prevent double-free)
+  int dns_pending;            // 1 while uv_getaddrinfo is in flight; on_resolve clears it
+  int free_after_dns;         // 1 if free was requested while DNS pending; on_resolve frees ctx
+  int settled;                // 1 once the promise was resolved/rejected (idempotent settle)
+
+  // HTTPS worker-thread support: the entire SSL handshake + request write +
+  // response read cycle is offloaded to a libuv worker thread via
+  // uv_queue_work so the event loop is not blocked during concurrent fetches.
+  uv_work_t work_req;
+  volatile int work_started;  // 1 if uv_queue_work was called (protect work_req)
+  int work_result;            // 0 = success, -1 = SSL/parsing failure
+  int work_read_total;        // bytes read in work thread (for error messages)
+  int saved_fd_flags;         // original fd flags (to restore non-blocking)
 } jsrt_fetch_context_t;
 
+/* ---- AbortSignal handle table -------------------------------------------
+ * The 'abort' event listener used to carry the raw jsrt_fetch_context_t*
+ * pointer in a JS Int64. If a JS caller kept a reference to the AbortSignal
+ * (or its listener) beyond the fetch lifetime and fired 'abort' afterwards,
+ * fetch_abort_handler would dereference a freed ctx -> heap corruption /
+ * SIGSEGV (observed on Android Scudo as "Pointer tag ... was truncated").
+ * Use an indirect integer handle instead: ctx is registered on creation and
+ * unregistered on free, so a stale handle simply fails the lookup. */
+#define FETCH_ABORT_HANDLE_INVALID 0
+static jsrt_fetch_context_t* g_abort_handles[4096];  /* index = handle id */
+static unsigned int g_abort_next_handle = 1;
+
+static int fetch_abort_register(jsrt_fetch_context_t* ctx) {
+  for (unsigned int tries = 0; tries < 4095; tries++) {
+    unsigned int id = g_abort_next_handle++;
+    if (g_abort_next_handle == FETCH_ABORT_HANDLE_INVALID)
+      g_abort_next_handle = 1;
+    if (id == FETCH_ABORT_HANDLE_INVALID || g_abort_handles[id] != NULL)
+      continue;
+    g_abort_handles[id] = ctx;
+    ctx->abort_handle = (int)id;
+    return (int)id;
+  }
+  return -1;
+}
+
+static void fetch_abort_unregister(jsrt_fetch_context_t* ctx) {
+  if (ctx && ctx->abort_handle > 0 && ctx->abort_handle < 4096) {
+    g_abort_handles[ctx->abort_handle] = NULL;
+    ctx->abort_handle = 0;
+  }
+}
+
+static jsrt_fetch_context_t* fetch_abort_lookup(int handle) {
+  if (handle <= 0 || handle >= 4096)
+    return NULL;
+  return g_abort_handles[handle];
+}
+
 static int headers_copy_from_jsobject(JSContext* ctx, JSValue headers_map, JSValueConst source);
+
+// Forward declarations for redirect support
+static char* resolve_redirect_url(const char* location, const char* base_url);
+static void fetch_start_internal(JSContext* ctx, const char* url, const char* method, const char* body,
+                                 size_t body_len, jsrt_header_entry_t* headers, JSValue resolve_func,
+                                 JSValue reject_func, int redirect_count, JSValueConst signal);
+static int fetch_maybe_redirect(jsrt_fetch_context_t* ctx);
 
 typedef enum {
   JSRT_HEADERS_ITERATOR_KEYS,
@@ -94,6 +179,89 @@ static int parse_url(const char* url, char** host, int* port, char** path, int* 
   return 0;
 }
 
+// Check if a host matches the no_proxy pattern list.
+// no_proxy is a comma-separated list of hostnames/IPs. A leading dot means
+// subdomain match (e.g., ".example.com" matches "foo.example.com").
+static int host_in_no_proxy(const char* host, const char* no_proxy) {
+  if (!no_proxy || !*no_proxy)
+    return 0;
+
+  char* dup = strdup(no_proxy);
+  if (!dup)
+    return 0;
+
+  char* saveptr = NULL;
+  char* token = strtok_r(dup, ",", &saveptr);
+  while (token) {
+    // Trim whitespace
+    while (*token == ' ' || *token == '\t')
+      token++;
+    char* end = token + strlen(token) - 1;
+    while (end > token && (*end == ' ' || *end == '\t'))
+      *end-- = '\0';
+
+    if (*token == '\0')
+      goto next;
+
+    if (token[0] == '.') {
+      // Subdomain match: .example.com matches foo.example.com and example.com
+      size_t tlen = strlen(token);
+      size_t hlen = strlen(host);
+      if (hlen >= tlen - 1) {
+        if (strcasecmp(host + hlen - (tlen - 1), token + 1) == 0)
+          { free(dup); return 1; }
+        if (hlen >= tlen && strcasecmp(host + hlen - tlen, token) == 0)
+          { free(dup); return 1; }
+      }
+    } else {
+      if (strcasecmp(host, token) == 0)
+        { free(dup); return 1; }
+    }
+
+  next:
+    token = strtok_r(NULL, ",", &saveptr);
+  }
+
+  free(dup);
+  return 0;
+}
+
+// Determine proxy for a given URL scheme and host.
+// Returns malloc'd proxy URL string (caller must free) or NULL if no proxy.
+static char* get_proxy_for_url(int is_https, const char* host) {
+  const char* proxy_env = is_https ? "https_proxy" : "http_proxy";
+  const char* proxy = getenv(proxy_env);
+  if (!proxy || !*proxy) {
+    proxy = getenv(is_https ? "HTTPS_PROXY" : "HTTP_PROXY");
+  }
+  if (!proxy || !*proxy)
+    return NULL;
+
+  // Check no_proxy
+  const char* no_proxy = getenv("no_proxy");
+  if (!no_proxy || !*no_proxy)
+    no_proxy = getenv("NO_PROXY");
+  if (host_in_no_proxy(host, no_proxy))
+    return NULL;
+
+  return strdup(proxy);
+}
+
+// Parse a proxy URL like "http://127.0.0.1:18080" into host and port.
+static int parse_proxy_url(const char* proxy_url, char** host, int* port) {
+  jsrt_url_t parsed;
+  if (jsrt_url_parse(proxy_url, &parsed) != 0)
+    return -1;
+
+  *host = strdup(parsed.host);
+  *port = parsed.port > 0 ? parsed.port : (parsed.is_secure ? 443 : 80);
+
+  jsrt_url_free(&parsed);
+  if (!*host)
+    return -1;
+  return 0;
+}
+
 static char* build_http_request(const char* method, const char* path, const char* host, int port, const char* body,
                                 size_t body_len, jsrt_header_entry_t* headers) {
   // Use the shared HTTP request builder
@@ -111,9 +279,90 @@ static void free_header_list(jsrt_header_entry_t* headers) {
   }
 }
 
+// Remove all header entries whose name matches `name` (case-insensitive).
+static void headers_remove_by_name(jsrt_header_entry_t** head, const char* name) {
+  jsrt_header_entry_t** pp = head;
+  while (*pp) {
+    if (strcasecmp((*pp)->name, name) == 0) {
+      jsrt_header_entry_t* victim = *pp;
+      *pp = victim->next;
+      free(victim->name);
+      free(victim->value);
+      free(victim);
+    } else {
+      pp = &(*pp)->next;
+    }
+  }
+}
+
+/* ---- Idempotent promise settle -------------------------------------------
+ * The resolve/reject callbacks can be reached from multiple async paths:
+ * the HTTP read callback, on_connect/on_resolve error paths, the HTTPS worker
+ * completion callback, and the AbortSignal handler. Before this helper, each
+ * path did JS_Call(fn) + JS_FreeValue(error) directly but did NOT clear the
+ * callback, so a late 'abort' (signals are commonly kept/reused by callers)
+ * could Call+Free the same JSValue again -> double-free of the JS function
+ * object. On Android Scudo/MTE this manifests as
+ * "Pointer tag ... was truncated" followed by SIGABRT (signal 6).
+ *
+ * These helpers guarantee settle happens at most once: the callback is moved
+ * out and the slot cleared BEFORE invoking it, so any reentrant/late path sees
+ * an empty slot and becomes a no-op. The error/response value ownership is
+ * taken by the helper (it always frees it).
+ */
+static void fetch_settle_reject(jsrt_fetch_context_t* ctx, JSValue error) {
+  JSContext* jctx = (ctx && ctx->rt) ? ctx->rt->ctx : NULL;
+  if (ctx && !ctx->settled && jctx && !JS_IsUndefined(ctx->reject_func)) {
+    ctx->settled = 1;
+    JSValue fn = ctx->reject_func;
+    ctx->reject_func = JS_UNDEFINED;   /* clear before Call (reentrancy-safe) */
+    if (!JS_IsUndefined(ctx->resolve_func)) {
+      JS_FreeValue(jctx, ctx->resolve_func);
+      ctx->resolve_func = JS_UNDEFINED;
+    }
+    JS_Call(jctx, fn, JS_UNDEFINED, 1, &error);
+    JS_FreeValue(jctx, fn);
+  }
+  if (jctx)
+    JS_FreeValue(jctx, error);
+}
+
+static void fetch_settle_resolve(jsrt_fetch_context_t* ctx, JSValue value) {
+  JSContext* jctx = (ctx && ctx->rt) ? ctx->rt->ctx : NULL;
+  if (ctx && !ctx->settled && jctx && !JS_IsUndefined(ctx->resolve_func)) {
+    ctx->settled = 1;
+    JSValue fn = ctx->resolve_func;
+    ctx->resolve_func = JS_UNDEFINED;  /* clear before Call (reentrancy-safe) */
+    if (!JS_IsUndefined(ctx->reject_func)) {
+      JS_FreeValue(jctx, ctx->reject_func);
+      ctx->reject_func = JS_UNDEFINED;
+    }
+    JS_Call(jctx, fn, JS_UNDEFINED, 1, &value);
+    JS_FreeValue(jctx, fn);
+  }
+  if (jctx)
+    JS_FreeValue(jctx, value);
+}
+
 static void fetch_context_free(jsrt_fetch_context_t* ctx) {
-  if (!ctx)
+  if (!ctx || ctx->freed)
     return;
+
+  /* UAF fix: if a uv_getaddrinfo request is still in flight, libuv keeps a
+   * pointer to (ctx->dns_req) whose ->data points back to ctx. Freeing ctx now
+   * leaves that callback holding a dangling pointer; when DNS completes,
+   * on_resolve() dereferences freed memory (JS_NewError on ctx->rt->ctx) and
+   * crashes. Defer the actual free to on_resolve() instead. */
+  if (ctx->dns_pending) {
+    ctx->free_after_dns = 1;
+    return;
+  }
+
+  ctx->freed = 1;  // Prevent double-free if JS_Call reenters
+
+  /* Unregister the abort handle BEFORE the ctx memory goes away, so any
+   * later (stale) 'abort' event resolves to NULL instead of freed memory. */
+  fetch_abort_unregister(ctx);
 
   // Clean up SSL resources
   if (ctx->ssl_client) {
@@ -127,6 +376,8 @@ static void fetch_context_free(jsrt_fetch_context_t* ctx) {
   free(ctx->body);
   free(ctx->request_buffer);
   free(ctx->response_buffer);
+  free(ctx->connect_host);
+  free(ctx->url);
 
   if (ctx->headers) {
     free_header_list(ctx->headers);
@@ -137,11 +388,30 @@ static void fetch_context_free(jsrt_fetch_context_t* ctx) {
   }
 
   if (ctx->rt && ctx->rt->ctx) {
+    JSContext* jctx = ctx->rt->ctx;
+    // Remove the abort event listener from the signal (if it was added) so
+    // the signal does not keep a reference to the now-freed fetch context.
+    if (ctx->abort_listener_added && !JS_IsUndefined(ctx->abort_signal) &&
+        !JS_IsNull(ctx->abort_signal)) {
+      JSValue remove_fn = JS_GetPropertyStr(jctx, ctx->abort_signal, "removeEventListener");
+      if (JS_IsFunction(jctx, remove_fn)) {
+        JSValue args[2] = {JS_NewString(jctx, "abort"), ctx->abort_handler};
+        JS_Call(jctx, remove_fn, ctx->abort_signal, 2, args);
+        JS_FreeValue(jctx, args[0]);
+      }
+      JS_FreeValue(jctx, remove_fn);
+    }
+    if (!JS_IsUndefined(ctx->abort_signal)) {
+      JS_FreeValue(jctx, ctx->abort_signal);
+    }
+    if (!JS_IsUndefined(ctx->abort_handler)) {
+      JS_FreeValue(jctx, ctx->abort_handler);
+    }
     if (!JS_IsUndefined(ctx->resolve_func)) {
-      JS_FreeValue(ctx->rt->ctx, ctx->resolve_func);
+      JS_FreeValue(jctx, ctx->resolve_func);
     }
     if (!JS_IsUndefined(ctx->reject_func)) {
-      JS_FreeValue(ctx->rt->ctx, ctx->reject_func);
+      JS_FreeValue(jctx, ctx->reject_func);
     }
   }
 
@@ -151,8 +421,154 @@ static void fetch_context_free(jsrt_fetch_context_t* ctx) {
 static void on_close(uv_handle_t* handle) {
   jsrt_fetch_context_t* ctx = (jsrt_fetch_context_t*)handle->data;
   if (ctx) {
+    /* Do NOT clear ctx->closing here - it prevents reentrant
+     * fetch_context_safe_close calls during JS_Call in fetch_context_free
+     * from triggering another uv_close on the already-closed handle. */
     fetch_context_free(ctx);
   }
+}
+
+/**
+ * Safely close a fetch context, avoiding use-after-free.
+ *
+ * When the libuv tcp_handle has been initialized (uv_tcp_init was called),
+ * we MUST NOT call fetch_context_free directly because libuv still holds a
+ * reference to the handle and will access ctx->tcp_handle during
+ * uv__stream_destroy. Instead, we call uv_close which schedules the handle
+ * for closure; the on_close callback then calls fetch_context_free.
+ *
+ * If the handle has NOT been initialized yet (early error path before
+ * uv_tcp_init), we can free directly.
+ *
+ * Key fixes:
+ * - tcp_initialized flag: prevents calling uv_is_closing/uv_close on
+ *   uninitialized handle (C-1 fix)
+ * - closing flag NOT cleared in on_close: prevents reentrant double-close
+ *   during JS_Call in fetch_context_free (C-2 fix)
+ * - All bare uv_close calls replaced with this function (C-4 fix)
+ */
+static void fetch_context_safe_close(jsrt_fetch_context_t* ctx) {
+  if (!ctx || ctx->freed)
+    return;
+
+  /* Already closing/closed - on_close will handle cleanup */
+  if (ctx->closing)
+    return;
+
+  /* If HTTPS work is in progress (uv_queue_work dispatched but done_cb not
+   * yet called), we must NOT close the tcp_handle or free ctx — the worker
+   * thread (https_work_cb) may still be using the fd and ctx. Instead, set
+   * the aborted flag so https_work_cb exits ASAP, and let https_done_cb
+   * call fetch_context_safe_close when the work completes. */
+  if (ctx->work_started) {
+    __atomic_store_n(&ctx->aborted, 1, __ATOMIC_RELEASE);
+    /* Try to cancel the work request. If work_cb hasn't started yet, this
+     * will succeed and done_cb will be called with UV_ECANCELED. If work_cb
+     * is already running, uv_cancel returns UV_EBUSY and we just wait for
+     * the 3s timeout + abort check to end it. */
+    uv_cancel((uv_req_t*)&ctx->work_req);
+    return;  /* https_done_cb will handle cleanup */
+  }
+
+  /* Only use uv_close if tcp_handle was actually initialized via uv_tcp_init.
+   * Calling uv_is_closing or uv_close on an uninitialized handle is UB. */
+  if (ctx->tcp_initialized && ctx->rt && ctx->rt->uv_loop) {
+    if (!uv_is_closing((uv_handle_t*)&ctx->tcp_handle)) {
+      /* Handle is initialized and not closing - close via uv_close.
+       * on_close callback will call fetch_context_free. */
+      ctx->closing = 1;
+      uv_close((uv_handle_t*)&ctx->tcp_handle, on_close);
+      return;
+    }
+    /* Handle is already closing - on_close will free ctx, nothing to do */
+    return;
+  }
+
+  /* tcp_handle not initialized (early error path) - safe to free directly */
+  fetch_context_free(ctx);
+}
+
+// Resolve a (possibly relative) redirect Location against the base request URL.
+// Returns a malloc'd absolute URL string (caller must free), or NULL on failure.
+static char* resolve_redirect_url(const char* location, const char* base_url) {
+  if (!location || !base_url)
+    return NULL;
+
+  // Absolute URL: http://... or https://...
+  if (strncasecmp(location, "http://", 7) == 0 || strncasecmp(location, "https://", 8) == 0) {
+    return strdup(location);
+  }
+
+  // Protocol-relative URL: //host/path
+  if (location[0] == '/' && location[1] == '/') {
+    const char* proto_end = strstr(base_url, "://");
+    if (proto_end) {
+      size_t proto_len = proto_end - base_url;
+      size_t loc_len = strlen(location);
+      char* result = malloc(proto_len + 1 + loc_len + 1);
+      if (result) {
+        memcpy(result, base_url, proto_len);
+        result[proto_len] = ':';
+        memcpy(result + proto_len + 1, location, loc_len + 1);
+      }
+      return result;
+    }
+    return strdup(location);
+  }
+
+  // Absolute path: /path
+  if (location[0] == '/') {
+    const char* proto_end = strstr(base_url, "://");
+    if (proto_end) {
+      const char* host_start = proto_end + 3;
+      const char* path_start = strchr(host_start, '/');
+      size_t host_len = path_start ? (size_t)(path_start - base_url) : strlen(base_url);
+      size_t loc_len = strlen(location);
+      char* result = malloc(host_len + loc_len + 1);
+      if (result) {
+        memcpy(result, base_url, host_len);
+        memcpy(result + host_len, location, loc_len + 1);
+      }
+      return result;
+    }
+    return strdup(location);
+  }
+
+  // Relative path: resolve against the directory of the base URL path
+  const char* proto_end = strstr(base_url, "://");
+  if (proto_end) {
+    const char* host_start = proto_end + 3;
+    const char* path_start = strchr(host_start, '/');
+    if (path_start) {
+      const char* last_slash = strrchr(path_start, '/');
+      if (last_slash) {
+        size_t base_len = last_slash - base_url + 1;
+        size_t loc_len = strlen(location);
+        char* result = malloc(base_len + loc_len + 1);
+        if (result) {
+          memcpy(result, base_url, base_len);
+          memcpy(result + base_len, location, loc_len + 1);
+        }
+        return result;
+      }
+    }
+  }
+
+  return strdup(location);
+}
+
+// Build a Response JS object from the parsed HTTP message, setting the
+// WHATWG `url` and `redirected` properties from the fetch context.
+static JSValue jsrt_build_response(jsrt_fetch_context_t* ctx) {
+  JSValue response_obj = jsrt_http_message_to_js(ctx->rt->ctx, ctx->parser->current_message);
+  if (JS_IsException(response_obj))
+    return response_obj;
+  if (ctx->url) {
+    JS_SetPropertyStr(ctx->rt->ctx, response_obj, "url", JS_NewString(ctx->rt->ctx, ctx->url));
+  }
+  JS_SetPropertyStr(ctx->rt->ctx, response_obj, "redirected",
+                    JS_NewBool(ctx->rt->ctx, ctx->redirect_count > 0));
+  return response_obj;
 }
 
 static void on_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
@@ -176,31 +592,33 @@ static void on_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
           if (!ctx->parser->current_message->complete) {
             ctx->parser->current_message->complete = 1;
           }
-          JSValue response_obj = jsrt_http_message_to_js(ctx->rt->ctx, ctx->parser->current_message);
-          JS_Call(ctx->rt->ctx, ctx->resolve_func, JS_UNDEFINED, 1, &response_obj);
-          JS_FreeValue(ctx->rt->ctx, response_obj);
+          // Check for 3xx redirect before resolving the promise
+          if (fetch_maybe_redirect(ctx)) {
+            // Redirect followed: promise/resources transferred to a new fetch.
+            // Just close this connection; do not resolve here.
+          } else {
+            JSValue response_obj = jsrt_build_response(ctx);
+            fetch_settle_resolve(ctx, response_obj);
+          }
         } else {
           JSValue error = JS_NewError(ctx->rt->ctx);
           JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Incomplete HTTP response"));
-          JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-          JS_FreeValue(ctx->rt->ctx, error);
+          fetch_settle_reject(ctx, error);
         }
       } else {
         JSValue error = JS_NewError(ctx->rt->ctx);
         JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "No HTTP response received"));
-        JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-        JS_FreeValue(ctx->rt->ctx, error);
+        fetch_settle_reject(ctx, error);
       }
     } else {
       JSValue error = JS_NewError(ctx->rt->ctx);
       char error_msg[256];
       snprintf(error_msg, sizeof(error_msg), "Read error: %s", uv_strerror(nread));
       JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
+      fetch_settle_reject(ctx, error);
     }
 
-    uv_close((uv_handle_t*)&ctx->tcp_handle, on_close);
+    fetch_context_safe_close(ctx);
     if (buf->base)
       free(buf->base);
     return;
@@ -212,14 +630,18 @@ static void on_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
     if (result != JSRT_HTTP_OK && result != JSRT_HTTP_ERROR_INCOMPLETE) {
       JSValue error = JS_NewError(ctx->rt->ctx);
       JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "HTTP parsing error"));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      uv_close((uv_handle_t*)&ctx->tcp_handle, on_close);
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
     } else if (ctx->parser->current_message && ctx->parser->current_message->complete) {
-      JSValue response_obj = jsrt_http_message_to_js(ctx->rt->ctx, ctx->parser->current_message);
-      JS_Call(ctx->rt->ctx, ctx->resolve_func, JS_UNDEFINED, 1, &response_obj);
-      JS_FreeValue(ctx->rt->ctx, response_obj);
-      uv_close((uv_handle_t*)&ctx->tcp_handle, on_close);
+      // Check for 3xx redirect before resolving the promise
+      if (fetch_maybe_redirect(ctx)) {
+        // Redirect followed: promise/resources transferred to a new fetch.
+        fetch_context_safe_close(ctx);
+      } else {
+        JSValue response_obj = jsrt_build_response(ctx);
+        fetch_settle_resolve(ctx, response_obj);
+        fetch_context_safe_close(ctx);
+      }
     }
   }
 
@@ -240,11 +662,219 @@ static void on_write(uv_write_t* req, int status) {
       char error_msg[256];
       snprintf(error_msg, sizeof(error_msg), "Write failed: %s", uv_strerror(status));
       JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      uv_close((uv_handle_t*)&ctx->tcp_handle, on_close);
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
     }
   }
+}
+
+// ============================================================================
+// HTTPS worker-thread implementation
+//
+// The entire SSL handshake + HTTP request write + response read cycle is
+// executed in a libuv worker thread (via uv_queue_work) so that the main
+// event loop is not blocked. This is critical for concurrent fetch support:
+// the previous synchronous implementation stalled the event loop for up to
+// 9 seconds per HTTPS request (handshake + write + read, each with 3s
+// timeout), causing all other concurrent fetches, DNS callbacks, and abort
+// signals to be queued until the stall ended.
+//
+// Thread-safety contract:
+//   - https_work_cb runs in the libuv thread pool. It MUST NOT touch any
+//     QuickJS API (JSContext, JSValue, JS_Call, JS_NewString, etc.).
+//     It only operates on C data structures: the SSL client, the socket fd,
+//     the HTTP parser, and C-string buffers.
+//   - https_done_cb runs on the main thread after work_cb completes. It
+//     handles all JS operations (resolve/reject promise, build response).
+//   - ctx->aborted is declared volatile int and is safe to read from the
+//     worker thread (set by the main thread via AbortController).
+// ============================================================================
+
+static void https_work_cb(uv_work_t* req) {
+  jsrt_fetch_context_t* ctx = (jsrt_fetch_context_t*)req->data;
+  if (!ctx || !ctx->ssl_client) {
+    ctx->work_result = -1;
+    return;
+  }
+
+  int fd;
+  int ret_fd = uv_fileno((uv_handle_t*)&ctx->tcp_handle, (uv_os_fd_t*)&fd);
+  if (ret_fd != 0) {
+    ctx->work_result = -1;
+    return;
+  }
+
+  // Set socket to blocking mode with timeout for each SSL operation.
+  // 3s for handshake/send, 8s for receive (reduced from 5s/10s to free
+  // worker threads faster under high concurrency, preventing thread pool
+  // exhaustion during aggregate search with many sources).
+  int flags = fcntl(fd, F_GETFL, 0);
+  ctx->saved_fd_flags = flags;
+  if (flags >= 0) {
+    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+  }
+  struct timeval tv;
+  tv.tv_sec = 3;
+  tv.tv_usec = 0;
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  tv.tv_sec = 8;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  // If using proxy, send CONNECT request to establish tunnel
+  if (ctx->use_proxy) {
+    char connect_req[1024];
+    snprintf(connect_req, sizeof(connect_req),
+             "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\nProxy-Connection: keep-alive\r\n\r\n",
+             ctx->host, ctx->port, ctx->host, ctx->port);
+    int connect_len = strlen(connect_req);
+    int sent = 0;
+    while (sent < connect_len) {
+      int n = send(fd, connect_req + sent, connect_len - sent, 0);
+      if (n <= 0) {
+        ctx->work_result = -1;
+        return;
+      }
+      sent += n;
+    }
+    // Read CONNECT response
+    char connect_resp[4096];
+    int resp_len = 0;
+    while (resp_len < (int)sizeof(connect_resp) - 1) {
+      int n = recv(fd, connect_resp + resp_len, sizeof(connect_resp) - 1 - resp_len, 0);
+      if (n <= 0) break;
+      resp_len += n;
+      connect_resp[resp_len] = '\0';
+      if (strstr(connect_resp, "\r\n\r\n")) break;
+    }
+    if (resp_len < 12 || strncmp(connect_resp + 9, "200", 3) != 0) {
+      ctx->work_result = -1;
+      return;
+    }
+  }
+
+  // Check abort before handshake
+  if (__atomic_load_n(&ctx->aborted, __ATOMIC_ACQUIRE)) {
+    ctx->work_result = -1;
+    return;
+  }
+
+  // SSL handshake (blocking, with timeout) — runs in worker thread, does not
+  // touch any JS API. jsrt_ssl_client_handshake only calls BoringSSL functions.
+  int handshake_ret = jsrt_ssl_client_handshake(ctx->ssl_client);
+  if (handshake_ret != 1) {
+    ctx->work_result = -1;
+    return;
+  }
+
+  // Check abort after handshake
+  if (__atomic_load_n(&ctx->aborted, __ATOMIC_ACQUIRE)) {
+    ctx->work_result = -1;
+    return;
+  }
+
+  // Write request via SSL
+  int written = jsrt_ssl_client_write(ctx->ssl_client, ctx->request_buffer, ctx->request_len);
+  if (written <= 0) {
+    ctx->work_result = -1;
+    return;
+  }
+
+  // Read response via SSL (loop until complete or timeout)
+  char read_buf[16384];
+  int read_total = 0;
+  int parse_ok = 1;
+
+  while (1) {
+    if (__atomic_load_n(&ctx->aborted, __ATOMIC_ACQUIRE)) {
+      parse_ok = 0;
+      break;
+    }
+    int n = jsrt_ssl_client_read(ctx->ssl_client, read_buf, sizeof(read_buf));
+    if (n > 0) {
+      // http_parser_execute only operates on C structures (no JS API)
+      jsrt_http_error_t result = jsrt_http_parser_execute(ctx->parser, read_buf, n);
+      if (result != JSRT_HTTP_OK && result != JSRT_HTTP_ERROR_INCOMPLETE) {
+        parse_ok = 0;
+        break;
+      }
+      if (ctx->parser->current_message && ctx->parser->current_message->complete) {
+        break;
+      }
+      read_total += n;
+    } else if (n == 0) {
+      break;
+    } else {
+      break;
+    }
+  }
+
+  // Force complete parsing
+  if (parse_ok && ctx->parser && ctx->parser->current_message) {
+    jsrt_http_parser_execute(ctx->parser, "", 0);
+  }
+
+  ctx->work_read_total = read_total;
+  ctx->work_result = parse_ok ? 0 : -1;
+}
+
+static void https_done_cb(uv_work_t* req, int status) {
+  jsrt_fetch_context_t* ctx = (jsrt_fetch_context_t*)req->data;
+  if (!ctx || !ctx->rt || !ctx->rt->ctx) {
+    if (ctx) {
+      ctx->work_started = 0;
+      fetch_context_safe_close(ctx);
+    }
+    return;
+  }
+
+  /* Mark work as complete so fetch_context_safe_close will proceed with
+   * uv_close instead of deferring to this callback. */
+  ctx->work_started = 0;
+
+  // Restore non-blocking mode and clear timeout
+  int fd;
+  if (uv_fileno((uv_handle_t*)&ctx->tcp_handle, (uv_os_fd_t*)&fd) == 0) {
+    if (ctx->saved_fd_flags >= 0) {
+      fcntl(fd, F_SETFL, ctx->saved_fd_flags | O_NONBLOCK);
+    }
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  }
+
+  // If uv_queue_work was cancelled or the fetch was aborted, reject
+  if (status == UV_ECANCELED || __atomic_load_n(&ctx->aborted, __ATOMIC_ACQUIRE)) {
+    JSValue error = JS_NewError(ctx->rt->ctx);
+    JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Fetch aborted"));
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
+    return;
+  }
+
+  // Resolve or reject based on work_result
+  if (ctx->work_result == 0 && ctx->parser && ctx->parser->current_message &&
+      ctx->parser->current_message->status_code > 0) {
+    if (!ctx->parser->current_message->complete) {
+      ctx->parser->current_message->complete = 1;
+    }
+    // Check for 3xx redirect before resolving the promise
+    if (fetch_maybe_redirect(ctx)) {
+      // Redirect followed: promise/resources transferred to a new fetch.
+    } else {
+      JSValue response_obj = jsrt_build_response(ctx);
+      fetch_settle_resolve(ctx, response_obj);
+    }
+  } else {
+    JSValue error = JS_NewError(ctx->rt->ctx);
+    JS_SetPropertyStr(ctx->rt->ctx, error, "message",
+                      JS_NewString(ctx->rt->ctx,
+                                   ctx->work_read_total > 0 ? "SSL HTTP parsing error" : "SSL read failed or timeout"));
+    fetch_settle_reject(ctx, error);
+  }
+
+  fetch_context_safe_close(ctx);
 }
 
 static void on_connect(uv_connect_t* req, int status) {
@@ -252,7 +882,7 @@ static void on_connect(uv_connect_t* req, int status) {
 
   if (!ctx || !ctx->rt || !ctx->rt->ctx) {
     if (ctx)
-      fetch_context_free(ctx);
+      fetch_context_safe_close(ctx);
     return;
   }
 
@@ -261,82 +891,91 @@ static void on_connect(uv_connect_t* req, int status) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "Connection failed: %s", uv_strerror(status));
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
     return;
   }
 
-  // Handle SSL/TLS for HTTPS connections
+  // Handle SSL/TLS for HTTPS connections — offloaded to worker thread
   if (ctx->is_https) {
-    // Initialize SSL global functions first
+    // Initialize SSL global functions (loads BoringSSL dynamically).
+    // Done on the main thread because dlopen may not be thread-safe.
     if (!jsrt_ssl_global_init()) {
       JSValue error = JS_NewError(ctx->rt->ctx);
       JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "SSL/TLS functions not available"));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      fetch_context_free(ctx);
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
       return;
     }
 
-    // Create SSL client
+    // Create SSL client on the main thread (SSL_CTX is shared & mutex-guarded)
     ctx->ssl_client = jsrt_ssl_client_new();
     if (!ctx->ssl_client) {
       JSValue error = JS_NewError(ctx->rt->ctx);
       JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Failed to create SSL client"));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      fetch_context_free(ctx);
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
       return;
     }
 
-    // Get the file descriptor from the TCP handle
+    // Get fd and setup SSL client (SSL_set_fd + SNI)
     int fd;
-    int ret = uv_fileno((uv_handle_t*)&ctx->tcp_handle, (uv_os_fd_t*)&fd);
-    if (ret != 0) {
+    int ret_fd = uv_fileno((uv_handle_t*)&ctx->tcp_handle, (uv_os_fd_t*)&fd);
+    if (ret_fd != 0) {
       JSValue error = JS_NewError(ctx->rt->ctx);
-      char error_msg[256];
-      snprintf(error_msg, sizeof(error_msg), "Failed to get socket descriptor: %s", uv_strerror(ret));
-      JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      fetch_context_free(ctx);
+      JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Failed to get socket descriptor"));
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
       return;
     }
-
-    // Setup SSL client for this connection
     if (jsrt_ssl_client_setup(ctx->ssl_client, fd, ctx->host) != 0) {
       JSValue error = JS_NewError(ctx->rt->ctx);
       JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Failed to setup SSL client"));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      fetch_context_free(ctx);
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
       return;
     }
 
-    // Perform SSL handshake
-    int handshake_ret = jsrt_ssl_client_handshake(ctx->ssl_client);
-    if (handshake_ret != 1) {
+    // Build HTTP request on the main thread (build_http_request is C-only)
+    ctx->request_buffer =
+        build_http_request(ctx->method, ctx->path, ctx->host, ctx->port, ctx->body, ctx->body_len, ctx->headers);
+    if (!ctx->request_buffer) {
       JSValue error = JS_NewError(ctx->rt->ctx);
-      JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "SSL handshake failed"));
-      JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-      JS_FreeValue(ctx->rt->ctx, error);
-      fetch_context_free(ctx);
+      JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Failed to build HTTP request"));
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
       return;
     }
+    ctx->request_len = strlen(ctx->request_buffer);
 
-    JSRT_Debug("JSRT_Fetch: SSL handshake successful for %s:%d", ctx->host, ctx->port);
+    // Offload the entire SSL handshake + write + read cycle to a libuv
+    // worker thread. This prevents the event loop from being blocked during
+    // concurrent HTTPS fetches. The worker thread (https_work_cb) only
+    // touches C data structures; all JS operations happen in https_done_cb
+    // on the main thread after the work completes.
+    ctx->work_req.data = ctx;
+    ctx->work_started = 1;
+    int qr = uv_queue_work(ctx->rt->uv_loop, &ctx->work_req, https_work_cb, https_done_cb);
+    if (qr != 0) {
+      JSValue error = JS_NewError(ctx->rt->ctx);
+      JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Failed to queue HTTPS work"));
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
+    }
+    // https_done_cb will handle resolve/reject + safe_close
+    return;
   }
 
+  // For HTTP (non-SSL): use libuv event loop I/O
+  // Restore non-blocking mode
   int ret = uv_read_start((uv_stream_t*)&ctx->tcp_handle, alloc_buffer, on_read);
   if (ret != 0) {
     JSValue error = JS_NewError(ctx->rt->ctx);
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "Read start failed: %s", uv_strerror(ret));
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
     return;
   }
 
@@ -345,9 +984,8 @@ static void on_connect(uv_connect_t* req, int status) {
   if (!ctx->request_buffer) {
     JSValue error = JS_NewError(ctx->rt->ctx);
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, "Failed to build HTTP request"));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
     return;
   }
 
@@ -360,18 +998,30 @@ static void on_connect(uv_connect_t* req, int status) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "Write failed: %s", uv_strerror(ret));
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
   }
 }
 
 static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
   jsrt_fetch_context_t* ctx = (jsrt_fetch_context_t*)req->data;
 
+  /* UAF fix: DNS request has completed, so it is now safe to free ctx.
+   * If fetch_context_free() was called while DNS was in flight it deferred
+   * the free via free_after_dns; perform it here before any JS API use. */
+  if (ctx) {
+    ctx->dns_pending = 0;
+    if (ctx->free_after_dns) {
+      if (res)
+        uv_freeaddrinfo(res);
+      fetch_context_free(ctx);  /* now dns_pending==0 -> real free */
+      return;
+    }
+  }
+
   if (!ctx || !ctx->rt || !ctx->rt->ctx) {
     if (ctx)
-      fetch_context_free(ctx);
+      fetch_context_safe_close(ctx);
     if (res)
       uv_freeaddrinfo(res);
     return;
@@ -382,9 +1032,8 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "DNS resolution failed: %s", uv_strerror(status));
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
     if (res)
       uv_freeaddrinfo(res);
     return;
@@ -396,13 +1045,13 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "TCP initialization failed: %s", uv_strerror(ret));
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
     if (res)
       uv_freeaddrinfo(res);
     return;
   }
+  ctx->tcp_initialized = 1;  // Mark handle as initialized for safe_close
 
   ctx->tcp_handle.data = ctx;
   ctx->connect_req.data = ctx;
@@ -413,9 +1062,8 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "TCP connect failed: %s", uv_strerror(ret));
     JS_SetPropertyStr(ctx->rt->ctx, error, "message", JS_NewString(ctx->rt->ctx, error_msg));
-    JS_Call(ctx->rt->ctx, ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx->rt->ctx, error);
-    fetch_context_free(ctx);
+    fetch_settle_reject(ctx, error);
+    fetch_context_safe_close(ctx);
   }
 
   if (res)
@@ -483,6 +1131,72 @@ static JSValue headers_set(JSContext* ctx, JSValueConst this_val, int argc, JSVa
   JS_FreeValue(ctx, headers_map);
   JS_FreeCString(ctx, name);
   free(lower_name);
+
+  return JS_UNDEFINED;
+}
+
+// Headers.append(name, value)
+// If the header already exists, the new value is appended to the existing
+// value, separated by ", " (RFC 7230). Otherwise it behaves like set().
+static JSValue headers_append(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2) {
+    return JS_UNDEFINED;
+  }
+
+  const char* name = JS_ToCString(ctx, argv[0]);
+  if (!name) {
+    return JS_UNDEFINED;
+  }
+
+  // Convert name to lowercase for case-insensitive storage
+  size_t name_len = strlen(name);
+  char* lower_name = malloc(name_len + 1);
+  if (!lower_name) {
+    JS_FreeCString(ctx, name);
+    return JS_UNDEFINED;
+  }
+  for (size_t i = 0; i < name_len; i++) {
+    lower_name[i] = (char)tolower((unsigned char)name[i]);
+  }
+  lower_name[name_len] = '\0';
+
+  JSValue value_str = JS_ToString(ctx, argv[1]);
+  if (JS_IsException(value_str)) {
+    free(lower_name);
+    JS_FreeCString(ctx, name);
+    return value_str;
+  }
+
+  JSValue headers_map = JS_GetPropertyStr(ctx, this_val, "_headers");
+  JSValue existing = JS_GetPropertyStr(ctx, headers_map, lower_name);
+
+  if (JS_IsString(existing)) {
+    // Append with ", " separator (RFC 7230)
+    const char* old_val = JS_ToCString(ctx, existing);
+    const char* new_val = JS_ToCString(ctx, value_str);
+    if (old_val && new_val) {
+      size_t new_len = strlen(old_val) + 2 + strlen(new_val) + 1;
+      char* combined = malloc(new_len);
+      if (combined) {
+        snprintf(combined, new_len, "%s, %s", old_val, new_val);
+        JS_DefinePropertyValueStr(ctx, headers_map, lower_name, JS_NewString(ctx, combined), JS_PROP_C_W_E);
+        free(combined);
+      }
+    }
+    if (old_val)
+      JS_FreeCString(ctx, old_val);
+    if (new_val)
+      JS_FreeCString(ctx, new_val);
+  } else {
+    // New header, just set it
+    JS_DefinePropertyValueStr(ctx, headers_map, lower_name, JS_DupValue(ctx, value_str), JS_PROP_C_W_E);
+  }
+
+  JS_FreeValue(ctx, existing);
+  JS_FreeValue(ctx, headers_map);
+  JS_FreeValue(ctx, value_str);
+  free(lower_name);
+  JS_FreeCString(ctx, name);
 
   return JS_UNDEFINED;
 }
@@ -1018,67 +1732,165 @@ static JSValue headers_symbol_iterator(JSContext* ctx, JSValueConst this_val, in
   return headers_entries(ctx, this_val, argc, argv);
 }
 
-// Response methods for Response constructor
-static JSValue response_text_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue body = JS_GetPropertyStr(ctx, this_val, "_body");
-  if (!JS_IsString(body)) {
-    JS_FreeValue(ctx, body);
-    body = JS_NewString(ctx, "");
+// Convert a JS body value (string, ArrayBuffer, Blob-like, null/undefined)
+// into an ArrayBuffer and store it on `obj` as `_body_buffer`. Also resets
+// `_body` to undefined and `_bodyUsed` to false.
+//
+// Returns 0 on success, -1 on failure (JS exception is set on failure).
+static int jsrt_store_body_as_arraybuffer(JSContext* ctx, JSValue obj, JSValueConst body_val) {
+  JSValue body_ab;
+
+  if (JS_IsUndefined(body_val) || JS_IsNull(body_val)) {
+    body_ab = JS_NewArrayBufferCopy(ctx, NULL, 0);
+  } else {
+    // Check for Blob-like object with _buffer property first (Blob/File in
+    // jsrt store their data on _buffer as an ArrayBuffer). We must check
+    // this BEFORE jsrt_to_bytes, otherwise the helper's JS_ToString fallback
+    // would stringify the Blob to "[object Object]".
+    JSValue inner_buf = JS_GetPropertyStr(ctx, body_val, "_buffer");
+    if (!JS_IsException(inner_buf) && !JS_IsUndefined(inner_buf) && !JS_IsNull(inner_buf)) {
+      size_t inner_size = 0;
+      uint8_t* inner_data = JS_GetArrayBuffer(ctx, &inner_size, inner_buf);
+      if (inner_data) {
+        body_ab = JS_NewArrayBufferCopy(ctx, inner_data, inner_size);
+      } else {
+        body_ab = JS_NewArrayBufferCopy(ctx, NULL, 0);
+      }
+    } else {
+      // Use the unified helper to handle String/TypedArray/DataView/
+      // ArrayBuffer/fallback uniformly. This fixes the previous fallthrough
+      // bug where a TypedArray would slip through JS_GetArrayBuffer (which
+      // returns NULL for typed arrays) into the wrong JS_ToString path.
+      jsrt_bytes_t bytes;
+      if (jsrt_to_bytes(ctx, &bytes, body_val) != 0 || bytes.start == NULL) {
+        JS_FreeValue(ctx, inner_buf);
+        return -1;
+      }
+      body_ab = JS_NewArrayBufferCopy(ctx, bytes.start, bytes.length);
+      jsrt_bytes_free(ctx, &bytes);
+    }
+    JS_FreeValue(ctx, inner_buf);
   }
 
-  JSValue resolving_funcs[2];
-  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs);
-  if (JS_IsException(promise)) {
-    JS_FreeValue(ctx, body);
-    return promise;
+  if (JS_IsException(body_ab)) {
+    return -1;
   }
 
-  JS_Call(ctx, resolving_funcs[0], JS_UNDEFINED, 1, &body);
-  JS_FreeValue(ctx, body);
-  JS_FreeValue(ctx, resolving_funcs[0]);
-  JS_FreeValue(ctx, resolving_funcs[1]);
+  JS_SetPropertyStr(ctx, obj, "_body_buffer", body_ab);
+  JS_SetPropertyStr(ctx, obj, "_body", JS_UNDEFINED);
+  JS_SetPropertyStr(ctx, obj, "_bodyUsed", JS_FALSE);
+  return 0;
+}
 
+// Helper: build a resolved Promise(value) using the global Promise constructor.
+static JSValue jsrt_resolved_promise(JSContext* ctx, JSValueConst value) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
+  JS_FreeValue(ctx, global);
+  if (JS_IsException(promise_ctor) || JS_IsUndefined(promise_ctor) || JS_IsNull(promise_ctor)) {
+    JS_FreeValue(ctx, promise_ctor);
+    return JS_NULL;
+  }
+  JSValue resolve_func = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
+  JSValue promise = JS_Call(ctx, resolve_func, promise_ctor, 1, &value);
+  JS_FreeValue(ctx, resolve_func);
+  JS_FreeValue(ctx, promise_ctor);
   return promise;
 }
 
-static JSValue response_json_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue body = JS_GetPropertyStr(ctx, this_val, "_body");
-
-  JSValue resolving_funcs[2];
-  JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs);
-  if (JS_IsException(promise)) {
-    JS_FreeValue(ctx, body);
+// formData() body method — FormData parsing is not implemented; resolves with
+// an empty FormData-like object so callers that don't inspect the contents
+// still get a fulfilled promise.
+static JSValue body_formdata_method(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue used = JS_GetPropertyStr(ctx, this_val, "_bodyUsed");
+  int is_used = JS_ToBool(ctx, used);
+  JS_FreeValue(ctx, used);
+  if (is_used) {
+    JSValue resolving_funcs[2];
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs);
+    if (!JS_IsException(promise)) {
+      JSValue error = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Body already used"));
+      JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, &error);
+      JS_FreeValue(ctx, error);
+      JS_FreeValue(ctx, resolving_funcs[0]);
+      JS_FreeValue(ctx, resolving_funcs[1]);
+    }
     return promise;
   }
+  JS_SetPropertyStr(ctx, this_val, "_bodyUsed", JS_TRUE);
 
-  if (JS_IsString(body)) {
-    const char* json_str = JS_ToCString(ctx, body);
-    if (json_str) {
-      JSValue parsed = JS_ParseJSON(ctx, json_str, strlen(json_str), "<response>");
-      if (JS_IsException(parsed)) {
-        JSValue error = JS_NewError(ctx);
-        JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Invalid JSON"));
-        JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, &error);
-        JS_FreeValue(ctx, error);
-        JS_FreeValue(ctx, parsed);
-      } else {
-        JS_Call(ctx, resolving_funcs[0], JS_UNDEFINED, 1, &parsed);
-        JS_FreeValue(ctx, parsed);
-      }
-      JS_FreeCString(ctx, json_str);
-    }
-  } else {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "No response body"));
-    JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx, error);
+  JSValue formdata = JS_NewObject(ctx);
+  JSValue promise = jsrt_resolved_promise(ctx, formdata);
+  JS_FreeValue(ctx, formdata);
+  return promise;
+}
+
+// Request.clone() — returns a new Request with shared body buffer but
+// independent bodyUsed. Throws TypeError if body already used.
+static JSValue request_clone_method(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue used = JS_GetPropertyStr(ctx, this_val, "_bodyUsed");
+  int is_used = JS_ToBool(ctx, used);
+  JS_FreeValue(ctx, used);
+  if (is_used) {
+    return JS_ThrowTypeError(ctx, "Cannot clone: body already used");
   }
 
-  JS_FreeValue(ctx, body);
-  JS_FreeValue(ctx, resolving_funcs[0]);
-  JS_FreeValue(ctx, resolving_funcs[1]);
+  JSValue clone = JS_NewObject(ctx);
+  if (JS_IsException(clone))
+    return clone;
 
-  return promise;
+  const char* props[] = {"url", "method", "cache", "credentials", "destination",
+                         "integrity", "keepalive", "mode", "redirect", "referrer",
+                         "referrerPolicy"};
+  for (size_t i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
+    JSValue val = JS_GetPropertyStr(ctx, this_val, props[i]);
+    if (!JS_IsException(val) && !JS_IsUndefined(val)) {
+      JS_SetPropertyStr(ctx, clone, props[i], val);  // takes ownership
+    } else {
+      JS_FreeValue(ctx, val);
+    }
+  }
+
+  // Share headers (dup so both keep a reference)
+  JSValue headers = JS_GetPropertyStr(ctx, this_val, "headers");
+  if (!JS_IsException(headers) && !JS_IsUndefined(headers) && !JS_IsNull(headers)) {
+    JS_SetPropertyStr(ctx, clone, "headers", JS_DupValue(ctx, headers));
+  } else {
+    JS_SetPropertyStr(ctx, clone, "headers", JS_NewObject(ctx));
+  }
+  JS_FreeValue(ctx, headers);
+
+  // Share signal (dup) or null
+  JSValue signal = JS_GetPropertyStr(ctx, this_val, "signal");
+  if (!JS_IsException(signal) && !JS_IsUndefined(signal) && !JS_IsNull(signal)) {
+    JS_SetPropertyStr(ctx, clone, "signal", JS_DupValue(ctx, signal));
+  } else {
+    JS_SetPropertyStr(ctx, clone, "signal", JS_NULL);
+  }
+  JS_FreeValue(ctx, signal);
+
+  // Share body buffer
+  JSValue body_buf = JS_GetPropertyStr(ctx, this_val, "_body_buffer");
+  if (!JS_IsException(body_buf) && !JS_IsNull(body_buf) && !JS_IsUndefined(body_buf)) {
+    JS_SetPropertyStr(ctx, clone, "_body_buffer", JS_DupValue(ctx, body_buf));
+  } else {
+    JS_SetPropertyStr(ctx, clone, "_body_buffer", JS_NewArrayBuffer(ctx, NULL, 0, NULL, NULL, 0));
+  }
+  JS_FreeValue(ctx, body_buf);
+
+  JS_SetPropertyStr(ctx, clone, "_body", JS_UNDEFINED);
+  JS_SetPropertyStr(ctx, clone, "_bodyUsed", JS_FALSE);
+  JS_SetPropertyStr(ctx, clone, "body", JS_NULL);
+
+  // Install text/json/arrayBuffer/blob/clone + bodyUsed getter
+  jsrt_response_install_methods(ctx, clone);
+  // Override clone() with the Request-specific implementation
+  JS_SetPropertyStr(ctx, clone, "clone", JS_NewCFunction(ctx, request_clone_method, "clone", 0));
+  // Add formData()
+  JS_SetPropertyStr(ctx, clone, "formData", JS_NewCFunction(ctx, body_formdata_method, "formData", 0));
+
+  return clone;
 }
 
 // Request class implementation
@@ -1096,36 +1908,220 @@ static JSValue request_constructor(JSContext* ctx, JSValueConst new_target, int 
     return obj;
   }
 
-  // Get URL
-  const char* url = JS_ToCString(ctx, argv[0]);
-  if (!url) {
+  // URL: accept a string or an existing Request (copy its url).
+  JSValue url_val = JS_NewString(ctx, "");
+  if (JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0])) {
+    JSValue existing_url = JS_GetPropertyStr(ctx, argv[0], "url");
+    if (JS_IsString(existing_url)) {
+      JS_FreeValue(ctx, url_val);
+      url_val = existing_url;
+    } else {
+      JS_FreeValue(ctx, existing_url);
+    }
+  } else {
+    JSValue converted = JS_ToString(ctx, argv[0]);
+    if (JS_IsException(converted)) {
+      JS_FreeValue(ctx, url_val);
+      JS_FreeValue(ctx, obj);
+      return converted;
+    }
+    JS_FreeValue(ctx, url_val);
+    url_val = converted;
+  }
+  JS_SetPropertyStr(ctx, obj, "url", url_val);  // takes ownership
+
+  // Option defaults (WHATWG Fetch standard)
+  JSValue method_val = JS_NewString(ctx, "GET");
+  JSValue cache_val = JS_NewString(ctx, "default");
+  JSValue credentials_val = JS_NewString(ctx, "same-origin");
+  JSValue destination_val = JS_NewString(ctx, "empty");
+  JSValue integrity_val = JS_NewString(ctx, "");
+  JSValue keepalive_val = JS_FALSE;
+  JSValue mode_val = JS_NewString(ctx, "cors");
+  JSValue redirect_val = JS_NewString(ctx, "follow");
+  JSValue referrer_val = JS_NewString(ctx, "about:client");
+  JSValue referrer_policy_val = JS_NewString(ctx, "");
+  JSValue signal_val = JS_NULL;
+  JSValue body_val = JS_UNDEFINED;
+  JSValue headers_init = JS_UNDEFINED;
+
+  // If the first arg is an existing Request, inherit its options.
+  if (JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0])) {
+    JSValue src_method = JS_GetPropertyStr(ctx, argv[0], "method");
+    if (JS_IsString(src_method)) {
+      JS_FreeValue(ctx, method_val);
+      method_val = JS_DupValue(ctx, src_method);
+    }
+    JS_FreeValue(ctx, src_method);
+
+    JSValue src_headers = JS_GetPropertyStr(ctx, argv[0], "headers");
+    if (!JS_IsUndefined(src_headers) && !JS_IsNull(src_headers)) {
+      JS_FreeValue(ctx, headers_init);
+      headers_init = JS_DupValue(ctx, src_headers);
+    }
+    JS_FreeValue(ctx, src_headers);
+
+    JSValue src_signal = JS_GetPropertyStr(ctx, argv[0], "signal");
+    if (!JS_IsUndefined(src_signal) && !JS_IsNull(src_signal)) {
+      JS_FreeValue(ctx, signal_val);
+      signal_val = JS_DupValue(ctx, src_signal);
+    }
+    JS_FreeValue(ctx, src_signal);
+
+    // Inherit other Request properties
+    const char* opt_props[] = {"cache", "credentials", "destination", "integrity",
+                               "keepalive", "mode", "redirect", "referrer", "referrerPolicy"};
+    JSValue* opt_targets[] = {&cache_val, &credentials_val, &destination_val, &integrity_val,
+                              &keepalive_val, &mode_val, &redirect_val, &referrer_val,
+                              &referrer_policy_val};
+    for (size_t i = 0; i < sizeof(opt_props) / sizeof(opt_props[0]); i++) {
+      JSValue v = JS_GetPropertyStr(ctx, argv[0], opt_props[i]);
+      if (!JS_IsUndefined(v) && !JS_IsNull(v)) {
+        JS_FreeValue(ctx, *opt_targets[i]);
+        *opt_targets[i] = JS_DupValue(ctx, v);
+      }
+      JS_FreeValue(ctx, v);
+    }
+  }
+
+  // Parse options object (overrides inherited values)
+  if (argc >= 2 && JS_IsObject(argv[1])) {
+    JSValue opt;
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "method");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, method_val);
+      method_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "cache");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, cache_val);
+      cache_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "credentials");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, credentials_val);
+      credentials_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "destination");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, destination_val);
+      destination_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "integrity");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, integrity_val);
+      integrity_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "keepalive");
+    if (JS_IsBool(opt)) {
+      JS_FreeValue(ctx, keepalive_val);
+      keepalive_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "mode");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, mode_val);
+      mode_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "redirect");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, redirect_val);
+      redirect_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "referrer");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, referrer_val);
+      referrer_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "referrerPolicy");
+    if (JS_IsString(opt)) {
+      JS_FreeValue(ctx, referrer_policy_val);
+      referrer_policy_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "signal");
+    if (!JS_IsUndefined(opt) && !JS_IsNull(opt)) {
+      JS_FreeValue(ctx, signal_val);
+      signal_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "headers");
+    if (!JS_IsUndefined(opt) && !JS_IsNull(opt)) {
+      JS_FreeValue(ctx, headers_init);
+      headers_init = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+
+    opt = JS_GetPropertyStr(ctx, argv[1], "body");
+    if (!JS_IsUndefined(opt) && !JS_IsNull(opt)) {
+      body_val = JS_DupValue(ctx, opt);
+    }
+    JS_FreeValue(ctx, opt);
+  }
+
+  // Set all properties (these take ownership of the JSValues)
+  JS_SetPropertyStr(ctx, obj, "method", method_val);
+  JS_SetPropertyStr(ctx, obj, "cache", cache_val);
+  JS_SetPropertyStr(ctx, obj, "credentials", credentials_val);
+  JS_SetPropertyStr(ctx, obj, "destination", destination_val);
+  JS_SetPropertyStr(ctx, obj, "integrity", integrity_val);
+  JS_SetPropertyStr(ctx, obj, "keepalive", keepalive_val);
+  JS_SetPropertyStr(ctx, obj, "mode", mode_val);
+  JS_SetPropertyStr(ctx, obj, "redirect", redirect_val);
+  JS_SetPropertyStr(ctx, obj, "referrer", referrer_val);
+  JS_SetPropertyStr(ctx, obj, "referrerPolicy", referrer_policy_val);
+  JS_SetPropertyStr(ctx, obj, "signal", signal_val);
+
+  // Headers
+  JSValue headers_obj = headers_create(ctx, headers_init);
+  if (!JS_IsUndefined(headers_init)) {
+    JS_FreeValue(ctx, headers_init);
+  }
+  if (JS_IsException(headers_obj)) {
+    JS_FreeValue(ctx, obj);
+    return headers_obj;
+  }
+  JS_SetPropertyStr(ctx, obj, "headers", headers_obj);
+
+  // Body: convert to ArrayBuffer and store as _body_buffer.
+  // For GET/HEAD requests the body is ignored per spec.
+  JSValueConst body_arg = body_val;
+  if (jsrt_store_body_as_arraybuffer(ctx, obj, body_arg) != 0) {
+    JS_FreeValue(ctx, body_val);
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
   }
-  JS_SetPropertyStr(ctx, obj, "url", JS_NewString(ctx, url));
-  JS_FreeCString(ctx, url);
+  JS_FreeValue(ctx, body_val);
 
-  // Default method is GET
-  const char* method = "GET";
+  // body property (ReadableStream not supported → null)
+  JS_SetPropertyStr(ctx, obj, "body", JS_NULL);
 
-  // Parse options if provided
-  if (argc >= 2 && JS_IsObject(argv[1])) {
-    JSValue method_val = JS_GetPropertyStr(ctx, argv[1], "method");
-    if (JS_IsString(method_val)) {
-      const char* method_str = JS_ToCString(ctx, method_val);
-      if (method_str) {
-        JS_SetPropertyStr(ctx, obj, "method", JS_NewString(ctx, method_str));
-        JS_FreeCString(ctx, method_str);
-      } else {
-        JS_SetPropertyStr(ctx, obj, "method", JS_NewString(ctx, method));
-      }
-    } else {
-      JS_SetPropertyStr(ctx, obj, "method", JS_NewString(ctx, method));
-    }
-    JS_FreeValue(ctx, method_val);
-  } else {
-    JS_SetPropertyStr(ctx, obj, "method", JS_NewString(ctx, method));
-  }
+  // Install body-reading methods (text/json/arrayBuffer/blob/clone + bodyUsed
+  // getter) then override clone() with the Request-specific version and add
+  // formData().
+  jsrt_response_install_methods(ctx, obj);
+  JS_SetPropertyStr(ctx, obj, "clone", JS_NewCFunction(ctx, request_clone_method, "clone", 0));
+  JS_SetPropertyStr(ctx, obj, "formData", JS_NewCFunction(ctx, body_formdata_method, "formData", 0));
 
   return obj;
 }
@@ -1190,29 +2186,140 @@ static JSValue response_constructor(JSContext* ctx, JSValueConst new_target, int
 
   JS_SetPropertyStr(ctx, obj, "statusText", status_text_js);
 
-  JSValue body_js = JS_NewString(ctx, "");
-  if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
-    JSValue converted_body = JS_ToString(ctx, argv[0]);
-    if (JS_IsException(converted_body)) {
-      JS_FreeValue(ctx, body_js);
-      JS_FreeValue(ctx, obj);
-      return converted_body;
-    }
-    JS_FreeValue(ctx, body_js);
-    body_js = converted_body;
+  // Convert body to ArrayBuffer (_body_buffer) so that arrayBuffer()/blob()
+  // return the correct types instead of falling back to text().
+  JSValueConst body_arg = (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) ? argv[0] : JS_UNDEFINED;
+  if (jsrt_store_body_as_arraybuffer(ctx, obj, body_arg) != 0) {
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
   }
 
-  JS_SetPropertyStr(ctx, obj, "_body", body_js);
+  // Standard Response properties
+  JS_SetPropertyStr(ctx, obj, "url", JS_NewString(ctx, ""));
+  JS_SetPropertyStr(ctx, obj, "type", JS_NewString(ctx, "basic"));
+  JS_SetPropertyStr(ctx, obj, "redirected", JS_FALSE);
+  JS_SetPropertyStr(ctx, obj, "body", JS_NULL);
 
-  // Add methods
-  JS_SetPropertyStr(ctx, obj, "text", JS_NewCFunction(ctx, response_text_stub, "text", 0));
-  JS_SetPropertyStr(ctx, obj, "json", JS_NewCFunction(ctx, response_json_stub, "json", 0));
+  // trailer: Promise<Headers> — resolve immediately with an empty Headers
+  // object since this implementation buffers the full body.
+  {
+    JSValue trailer_headers = JS_NewObject(ctx);
+    JSValue trailer_promise = jsrt_resolved_promise(ctx, trailer_headers);
+    JS_SetPropertyStr(ctx, obj, "trailer", trailer_promise);
+    JS_FreeValue(ctx, trailer_headers);
+  }
 
-  // Add stub methods for arrayBuffer and blob
-  JS_SetPropertyStr(ctx, obj, "arrayBuffer", JS_NewCFunction(ctx, response_text_stub, "arrayBuffer", 0));
-  JS_SetPropertyStr(ctx, obj, "blob", JS_NewCFunction(ctx, response_text_stub, "blob", 0));
+  // Install text/json/arrayBuffer/blob/clone + read-only bodyUsed getter.
+  jsrt_response_install_methods(ctx, obj);
 
   return obj;
+}
+
+// Response.redirect(url, status=302) — static method
+static JSValue response_redirect_static(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_ThrowTypeError(ctx, "Response.redirect requires a URL argument");
+  }
+
+  JSValue url_str = JS_ToString(ctx, argv[0]);
+  if (JS_IsException(url_str))
+    return url_str;
+
+  int status = 302;
+  if (argc >= 2 && JS_IsNumber(argv[1])) {
+    JS_ToInt32(ctx, &status, argv[1]);
+  }
+
+  if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) {
+    JS_FreeValue(ctx, url_str);
+    return JS_ThrowRangeError(ctx, "Invalid redirect status code");
+  }
+
+  const char* status_text = "";
+  switch (status) {
+    case 301: status_text = "Moved Permanently"; break;
+    case 302: status_text = "Found"; break;
+    case 303: status_text = "See Other"; break;
+    case 307: status_text = "Temporary Redirect"; break;
+    case 308: status_text = "Permanent Redirect"; break;
+  }
+
+  JSValue init = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, init, "status", JS_NewInt32(ctx, status));
+  JS_SetPropertyStr(ctx, init, "statusText", JS_NewString(ctx, status_text));
+
+  JSValue headers = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, headers, "location", JS_DupValue(ctx, url_str));
+  JS_SetPropertyStr(ctx, init, "headers", headers);
+
+  // new Response(null, init)
+  JSValue args[2] = {JS_NULL, init};
+  JSValue result = JS_CallConstructor(ctx, this_val, 2, args);
+
+  JS_FreeValue(ctx, init);
+  JS_FreeValue(ctx, url_str);
+  return result;
+}
+
+// Response.error() — static method, creates an error response
+static JSValue response_error_static(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue result = JS_CallConstructor(ctx, this_val, 0, NULL);
+  if (JS_IsException(result))
+    return result;
+
+  // Per spec: type="error", status=0, statusText="", ok=false
+  JS_SetPropertyStr(ctx, result, "type", JS_NewString(ctx, "error"));
+  JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, result, "statusText", JS_NewString(ctx, ""));
+  JS_SetPropertyStr(ctx, result, "ok", JS_FALSE);
+  return result;
+}
+
+// Response.json(body, init) — static method, creates a JSON response
+static JSValue response_json_static(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue body = (argc >= 1) ? argv[0] : JS_UNDEFINED;
+
+  // JSON.stringify(body)
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue json_obj = JS_GetPropertyStr(ctx, global, "JSON");
+  JSValue stringify_fn = JS_GetPropertyStr(ctx, json_obj, "stringify");
+  JSValue json_str = JS_Call(ctx, stringify_fn, json_obj, 1, &body);
+  JS_FreeValue(ctx, stringify_fn);
+  JS_FreeValue(ctx, json_obj);
+  JS_FreeValue(ctx, global);
+
+  if (JS_IsException(json_str))
+    return json_str;
+
+  // Build init with Content-Type: application/json
+  JSValue init = JS_NewObject(ctx);
+  JSValue headers = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, headers, "content-type", JS_NewString(ctx, "application/json"));
+  JS_SetPropertyStr(ctx, init, "headers", headers);
+
+  if (argc >= 2 && JS_IsObject(argv[1])) {
+    JSValue opt;
+    opt = JS_GetPropertyStr(ctx, argv[1], "status");
+    if (!JS_IsUndefined(opt)) {
+      JS_SetPropertyStr(ctx, init, "status", opt);  // takes ownership
+    } else {
+      JS_FreeValue(ctx, opt);
+    }
+    opt = JS_GetPropertyStr(ctx, argv[1], "statusText");
+    if (!JS_IsUndefined(opt)) {
+      JS_SetPropertyStr(ctx, init, "statusText", opt);  // takes ownership
+    } else {
+      JS_FreeValue(ctx, opt);
+    }
+  }
+
+  // new Response(json_str, init)
+  JSValue args[2] = {json_str, init};
+  JSValue result = JS_CallConstructor(ctx, this_val, 2, args);
+
+  JS_FreeValue(ctx, init);
+  JS_FreeValue(ctx, json_str);
+  return result;
 }
 
 static JSValue headers_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
@@ -1225,12 +2332,344 @@ static JSValue headers_constructor(JSContext* ctx, JSValueConst new_target, int 
   return headers_create(ctx, init);
 }
 
+// Abort event handler — invoked when the AbortSignal's 'abort' event fires.
+// Receives the fetch_ctx pointer encoded as an int64 in func_data[0].
+// Rejects the fetch promise with an AbortError and closes the TCP connection.
+static JSValue fetch_abort_handler(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
+                                   int magic, JSValueConst* func_data) {
+  int64_t handle_val = 0;
+  if (JS_ToInt64(ctx, &handle_val, func_data[0]) != 0)
+    return JS_UNDEFINED;
+  /* Resolve through the handle table: a stale listener fires with a handle
+   * whose slot has been cleared on ctx free -> NULL, no dangling pointer. */
+  jsrt_fetch_context_t* fetch_ctx = fetch_abort_lookup((int)handle_val);
+  // Use atomic load for aborted/freed/closing since aborted may be written
+  // by the HTTPS worker thread. freed/closing are main-thread-only but we
+  // load them atomically alongside aborted for consistency.
+  if (!fetch_ctx || __atomic_load_n(&fetch_ctx->aborted, __ATOMIC_ACQUIRE) ||
+      fetch_ctx->freed || fetch_ctx->closing)
+    return JS_UNDEFINED;
+  __atomic_store_n(&fetch_ctx->aborted, 1, __ATOMIC_RELEASE);
+
+  JSContext* jctx = (fetch_ctx->rt && fetch_ctx->rt->ctx) ? fetch_ctx->rt->ctx : ctx;
+
+  // Reject the promise with an AbortError (if not already settled).
+  // fetch_settle_reject is idempotent: it clears both callbacks before
+  // invoking them and is a no-op if the promise already settled via an
+  // async I/O callback. This closes the double-free window that Scudo/MTE
+  // reported as "Pointer tag ... was truncated" + SIGABRT.
+  if (!JS_IsUndefined(fetch_ctx->reject_func) && !fetch_ctx->settled) {
+    JSValue error = JS_NewError(jctx);
+    JS_SetPropertyStr(jctx, error, "name", JS_NewString(jctx, "AbortError"));
+    JS_SetPropertyStr(jctx, error, "message", JS_NewString(jctx, "The user aborted a request."));
+    fetch_settle_reject(fetch_ctx, error);
+  }
+
+  // Cancel the in-flight request by safely closing the TCP connection.
+  // fetch_context_safe_close checks tcp_initialized, closing, and work_started
+  // flags to prevent double-close and use-after-free. If HTTPS work is in
+  // progress (uv_queue_work dispatched), it sets aborted + uv_cancel instead
+  // of closing the handle, letting https_done_cb handle cleanup.
+  fetch_context_safe_close(fetch_ctx);
+  return JS_UNDEFINED;
+}
+
+// Internal fetch starter shared by jsrt_fetch and the redirect follower.
+//
+// Takes ownership of:
+//   - resolve_func / reject_func (one reference each; freed on completion)
+//   - body (malloc'd buffer, may be NULL)
+//   - headers (linked list, may be NULL)
+// method and url are duplicated internally (caller keeps ownership).
+// `signal` is a borrowed reference to an AbortSignal (or null/undefined);
+// fetch_start_internal dups it if it needs to keep it.
+static void fetch_start_internal(JSContext* ctx, const char* url, const char* method, const char* body,
+                                 size_t body_len, jsrt_header_entry_t* headers, JSValue resolve_func,
+                                 JSValue reject_func, int redirect_count, JSValueConst signal) {
+  jsrt_fetch_context_t* fetch_ctx = malloc(sizeof(jsrt_fetch_context_t));
+  if (!fetch_ctx) {
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Out of memory"));
+    JS_Call(ctx, reject_func, JS_UNDEFINED, 1, &error);
+    JS_FreeValue(ctx, error);
+    JS_FreeValue(ctx, resolve_func);
+    JS_FreeValue(ctx, reject_func);
+    if (body)
+      free((void*)body);
+    if (headers)
+      free_header_list(headers);
+    return;
+  }
+
+  memset(fetch_ctx, 0, sizeof(jsrt_fetch_context_t));
+  fetch_ctx->rt = JS_GetContextOpaque(ctx);
+  fetch_ctx->resolve_func = resolve_func;
+  fetch_ctx->reject_func = reject_func;
+  fetch_ctx->method = strdup(method ? method : "GET");
+  fetch_ctx->body = (char*)body;
+  fetch_ctx->body_len = body_len;
+  fetch_ctx->headers = headers;
+  fetch_ctx->url = strdup(url);
+  fetch_ctx->redirect_count = redirect_count;
+  fetch_ctx->abort_signal = JS_UNDEFINED;
+  fetch_ctx->abort_handler = JS_UNDEFINED;
+  fetch_ctx->abort_listener_added = 0;
+  fetch_ctx->aborted = 0;
+
+  // AbortSignal support: if a signal is provided, check whether it has already
+  // been aborted (reject immediately) or register an 'abort' listener so the
+  // in-flight request can be cancelled.
+  if (!JS_IsUndefined(signal) && !JS_IsNull(signal) && JS_IsObject(signal)) {
+    // Check signal.aborted
+    JSValue aborted_val = JS_GetPropertyStr(ctx, signal, "aborted");
+    int already_aborted = JS_ToBool(ctx, aborted_val);
+    JS_FreeValue(ctx, aborted_val);
+
+    if (already_aborted) {
+      // Signal already aborted — reject immediately with an AbortError.
+      JSValue error = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AbortError"));
+      JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "The user aborted a request."));
+      fetch_settle_reject(fetch_ctx, error);
+      fetch_context_safe_close(fetch_ctx);
+      return;
+    }
+
+    // Keep a reference to the signal.
+    fetch_ctx->abort_signal = JS_DupValue(ctx, signal);
+
+    // Register an indirect handle (never expose the raw ctx pointer to JS).
+    if (fetch_abort_register(fetch_ctx) < 0) {
+      // Handle table full: skip listener registration; request still works,
+      // it just cannot be aborted via the signal.
+      JS_FreeValue(ctx, fetch_ctx->abort_signal);
+      fetch_ctx->abort_signal = JS_UNDEFINED;
+    }
+
+    // Create the abort handler as a C function carrying the opaque handle.
+    JSValue ptr_val = JS_NewInt64(ctx, (int64_t)fetch_ctx->abort_handle);
+    fetch_ctx->abort_handler = JS_NewCFunctionData(ctx, fetch_abort_handler, 0, 0, 1, &ptr_val);
+    JS_FreeValue(ctx, ptr_val);
+
+    if (!JS_IsException(fetch_ctx->abort_handler)) {
+      // Register the listener: signal.addEventListener('abort', handler)
+      JSValue add_fn = JS_GetPropertyStr(ctx, fetch_ctx->abort_signal, "addEventListener");
+      if (JS_IsFunction(ctx, add_fn)) {
+        JSValue args[2] = {JS_NewString(ctx, "abort"), fetch_ctx->abort_handler};
+        JSValue call_result = JS_Call(ctx, add_fn, fetch_ctx->abort_signal, 2, args);
+        if (!JS_IsException(call_result)) {
+          fetch_ctx->abort_listener_added = 1;
+        }
+        JS_FreeValue(ctx, call_result);
+        JS_FreeValue(ctx, args[0]);
+      }
+      JS_FreeValue(ctx, add_fn);
+    }
+  }
+
+  if (parse_url(url, &fetch_ctx->host, &fetch_ctx->port, &fetch_ctx->path, &fetch_ctx->is_https) != 0) {
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Invalid URL"));
+    fetch_settle_reject(fetch_ctx, error);
+    fetch_context_safe_close(fetch_ctx);
+    return;
+  }
+
+  // Check for HTTP proxy support
+  // For HTTP URLs: connect to proxy, send full URL as request path
+  // For HTTPS URLs: connect to proxy, send CONNECT to establish tunnel,
+  //   then do SSL handshake over the tunnel
+  {
+    char* proxy_url = get_proxy_for_url(fetch_ctx->is_https, fetch_ctx->host);
+    if (proxy_url) {
+      char* proxy_host = NULL;
+      int proxy_port = 0;
+      if (parse_proxy_url(proxy_url, &proxy_host, &proxy_port) == 0 && proxy_host) {
+        fetch_ctx->use_proxy = 1;
+        fetch_ctx->connect_host = proxy_host;
+        fetch_ctx->connect_port = proxy_port;
+
+        if (!fetch_ctx->is_https) {
+          // HTTP proxy: rebuild path as full URL
+          char new_path[4096];
+          if (fetch_ctx->port == 80) {
+            snprintf(new_path, sizeof(new_path), "http://%s%s", fetch_ctx->host, fetch_ctx->path);
+          } else {
+            snprintf(new_path, sizeof(new_path), "http://%s:%d%s", fetch_ctx->host, fetch_ctx->port, fetch_ctx->path);
+          }
+          free(fetch_ctx->path);
+          fetch_ctx->path = strdup(new_path);
+        }
+        // For HTTPS: path stays as-is; CONNECT tunnel is handled in on_connect
+      } else {
+        free(proxy_host);
+      }
+      free(proxy_url);
+    }
+  }
+
+  // If not using proxy, connect directly to the target host
+  if (!fetch_ctx->use_proxy) {
+    fetch_ctx->connect_host = strdup(fetch_ctx->host);
+    fetch_ctx->connect_port = fetch_ctx->port;
+  }
+
+  // Check for HTTPS support if needed
+  if (fetch_ctx->is_https && !openssl_handle) {
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "message",
+                      JS_NewString(ctx,
+                                   "HTTPS not supported: OpenSSL library not found. "
+                                   "Please install OpenSSL to use HTTPS URLs. "
+                                   "当前不支持 HTTPS：未找到 OpenSSL 库。请安装 OpenSSL 以使用 HTTPS URL。"));
+    fetch_settle_reject(fetch_ctx, error);
+    fetch_context_safe_close(fetch_ctx);
+    return;
+  }
+
+  fetch_ctx->parser = jsrt_http_parser_create(ctx, JSRT_HTTP_RESPONSE);
+  if (!fetch_ctx->parser) {
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Failed to create HTTP parser"));
+    fetch_settle_reject(fetch_ctx, error);
+    fetch_context_safe_close(fetch_ctx);
+    return;
+  }
+
+  fetch_ctx->dns_req.data = fetch_ctx;
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%d", fetch_ctx->connect_port);
+
+  fetch_ctx->dns_pending = 1;  /* UAF fix: mark DNS in flight */
+  int ret = uv_getaddrinfo(fetch_ctx->rt->uv_loop, &fetch_ctx->dns_req, on_resolve, fetch_ctx->connect_host, port_str, &hints);
+  if (ret != 0) {
+    fetch_ctx->dns_pending = 0;  /* uv_getaddrinfo failed synchronously; no callback will fire */
+    JSValue error = JS_NewError(ctx);
+    char error_msg[256];
+    snprintf(error_msg, sizeof(error_msg), "DNS resolution start failed: %s", uv_strerror(ret));
+    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, error_msg));
+    fetch_settle_reject(fetch_ctx, error);
+    fetch_context_safe_close(fetch_ctx);
+  }
+}
+
+// Check whether the completed response in `ctx` is a 3xx redirect that should
+// be followed. If so, steals the promise (resolve/reject), headers and (maybe)
+// body from `ctx`, starts a new fetch towards the Location URL, and returns 1.
+// Returns 0 when no redirect is followed (caller resolves the promise normally).
+//
+// When this returns 1, the caller MUST NOT touch ctx->resolve_func,
+// ctx->reject_func, ctx->headers or ctx->body (they have been transferred to
+// the new fetch). The caller should still close the current TCP connection.
+static int fetch_maybe_redirect(jsrt_fetch_context_t* ctx) {
+  if (!ctx || !ctx->rt || !ctx->rt->ctx)
+    return 0;
+  if (!ctx->parser || !ctx->parser->current_message)
+    return 0;
+
+  jsrt_http_message_t* msg = ctx->parser->current_message;
+  int status = msg->status_code;
+  if (status < 300 || status >= 400)
+    return 0;
+  if (status == 304)
+    return 0;
+  // Only follow 301, 302, 303, 307, 308
+  if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+    return 0;
+  // Prevent infinite redirect loops
+  if (ctx->redirect_count >= 20)
+    return 0;
+
+  const char* location = jsrt_http_headers_get(&msg->headers, "location");
+  if (!location || !*location)
+    return 0;
+
+  char* new_url = resolve_redirect_url(location, ctx->url);
+  if (!new_url)
+    return 0;
+
+  // Determine the new method and whether to drop the request body.
+  // 303 -> always GET, drop body.
+  // 301/302 with POST -> GET, drop body (matches browser behavior).
+  // 307/308 -> preserve method and body.
+  const char* new_method = ctx->method;
+  int drop_body = 0;
+  if (status == 303) {
+    new_method = "GET";
+    drop_body = 1;
+  } else if ((status == 301 || status == 302) && ctx->method && strcasecmp(ctx->method, "POST") == 0) {
+    new_method = "GET";
+    drop_body = 1;
+  }
+
+  // Steal the promise callbacks so the new fetch resolves the same promise.
+  JSValue resolve_func = ctx->resolve_func;
+  JSValue reject_func = ctx->reject_func;
+  ctx->resolve_func = JS_UNDEFINED;
+  ctx->reject_func = JS_UNDEFINED;
+
+  // Steal the headers list.
+  jsrt_header_entry_t* headers = ctx->headers;
+  ctx->headers = NULL;
+
+  // Steal the body (unless it must be dropped).
+  char* body = NULL;
+  size_t body_len = 0;
+  if (!drop_body && ctx->body) {
+    body = ctx->body;
+    body_len = ctx->body_len;
+    ctx->body = NULL;
+    ctx->body_len = 0;
+  }
+
+  // When the body is dropped, also strip body-related headers.
+  if (drop_body && headers) {
+    headers_remove_by_name(&headers, "Content-Length");
+    headers_remove_by_name(&headers, "Content-Type");
+  }
+
+  int redirect_count = ctx->redirect_count + 1;
+  JSContext* jctx = ctx->rt->ctx;
+
+  JSRT_Debug("JSRT_Fetch: following %d redirect -> %s (method=%s, count=%d)", status, new_url, new_method,
+             redirect_count);
+
+  // Start a new fetch reusing the same promise. fetch_start_internal takes
+  // ownership of resolve_func, reject_func, body and headers.
+  // Pass the abort signal through so redirects can still be cancelled.
+  fetch_start_internal(jctx, new_url, new_method, body, body_len, headers, resolve_func, reject_func,
+                       redirect_count, ctx->abort_signal);
+
+  free(new_url);
+  return 1;
+}
+
 JSValue jsrt_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "fetch requires at least 1 argument");
   }
 
-  const char* url = JS_ToCString(ctx, argv[0]);
+  // Accept either a URL string or a Request object as the first argument.
+  const char* url = NULL;
+  if (JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0])) {
+    // Request object — extract its url property.
+    JSValue url_val = JS_GetPropertyStr(ctx, argv[0], "url");
+    if (JS_IsString(url_val)) {
+      url = JS_ToCString(ctx, url_val);
+    }
+    JS_FreeValue(ctx, url_val);
+    if (!url) {
+      return JS_ThrowTypeError(ctx, "fetch: first argument is not a valid URL or Request");
+    }
+  } else {
+    url = JS_ToCString(ctx, argv[0]);
+  }
   if (!url) {
     return JS_EXCEPTION;
   }
@@ -1242,41 +2681,83 @@ JSValue jsrt_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
     return JS_EXCEPTION;
   }
 
-  jsrt_fetch_context_t* fetch_ctx = malloc(sizeof(jsrt_fetch_context_t));
-  if (!fetch_ctx) {
-    JS_FreeCString(ctx, url);
-    JS_FreeValue(ctx, resolving_funcs[0]);
-    JS_FreeValue(ctx, resolving_funcs[1]);
-    return JS_ThrowOutOfMemory(ctx);
-  }
+  // The promise callbacks are duplicated here; fetch_start_internal takes
+  // ownership of these references (it frees them when the fetch completes).
+  JSValue resolve_func = JS_DupValue(ctx, resolving_funcs[0]);
+  JSValue reject_func = JS_DupValue(ctx, resolving_funcs[1]);
 
-  memset(fetch_ctx, 0, sizeof(jsrt_fetch_context_t));
-  fetch_ctx->rt = JS_GetContextOpaque(ctx);
-  fetch_ctx->resolve_func = JS_DupValue(ctx, resolving_funcs[0]);
-  fetch_ctx->reject_func = JS_DupValue(ctx, resolving_funcs[1]);
-  fetch_ctx->method = strdup("GET");
+  // Defaults
+  const char* method = "GET";
+  char* method_alloc = NULL;
+  char* body = NULL;
+  size_t body_len = 0;
+  jsrt_header_entry_t* headers = NULL;
 
-  if (parse_url(url, &fetch_ctx->host, &fetch_ctx->port, &fetch_ctx->path, &fetch_ctx->is_https) != 0) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Invalid URL"));
-    JS_Call(ctx, fetch_ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx, error);
-    fetch_context_free(fetch_ctx);
-    goto cleanup;
-  }
+  // When the first argument is a Request object, inherit its method, body and
+  // headers (options may still override these below).
+  int first_arg_is_request = (JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0]));
+  if (first_arg_is_request) {
+    JSValue req_method = JS_GetPropertyStr(ctx, argv[0], "method");
+    if (JS_IsString(req_method)) {
+      const char* method_str = JS_ToCString(ctx, req_method);
+      if (method_str) {
+        method_alloc = strdup(method_str);
+        if (method_alloc)
+          method = method_alloc;
+        JS_FreeCString(ctx, method_str);
+      }
+    }
+    JS_FreeValue(ctx, req_method);
 
-  // Check for HTTPS support if needed
-  if (fetch_ctx->is_https && !openssl_handle) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message",
-                      JS_NewString(ctx,
-                                   "HTTPS not supported: OpenSSL library not found. "
-                                   "Please install OpenSSL to use HTTPS URLs. "
-                                   "当前不支持 HTTPS：未找到 OpenSSL 库。请安装 OpenSSL 以使用 HTTPS URL。"));
-    JS_Call(ctx, fetch_ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx, error);
-    fetch_context_free(fetch_ctx);
-    goto cleanup;
+    // Body: extract bytes from the Request's _body_buffer (ArrayBuffer).
+    JSValue body_buf = JS_GetPropertyStr(ctx, argv[0], "_body_buffer");
+    if (!JS_IsException(body_buf) && !JS_IsUndefined(body_buf) && !JS_IsNull(body_buf)) {
+      size_t ab_size = 0;
+      uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_size, body_buf);
+      if (ab_data && ab_size > 0) {
+        body = malloc(ab_size);
+        if (body) {
+          memcpy(body, ab_data, ab_size);
+          body_len = ab_size;
+        }
+      }
+    }
+    JS_FreeValue(ctx, body_buf);
+
+    // Headers: copy from the Request's headers object.
+    JSValue req_headers = JS_GetPropertyStr(ctx, argv[0], "headers");
+    if (JS_IsObject(req_headers)) {
+      JSPropertyEnum* tab;
+      uint32_t len;
+      if (JS_GetOwnPropertyNames(ctx, &tab, &len, req_headers, JS_GPN_STRING_MASK) == 0) {
+        jsrt_header_entry_t** current_header = &headers;
+        for (uint32_t i = 0; i < len; i++) {
+          JSValue key = JS_AtomToString(ctx, tab[i].atom);
+          JSValue value = JS_GetProperty(ctx, req_headers, tab[i].atom);
+          const char* key_str = JS_ToCString(ctx, key);
+          const char* value_str = JS_ToCString(ctx, value);
+          if (key_str && value_str && !JS_IsFunction(ctx, value)) {
+            jsrt_header_entry_t* entry = malloc(sizeof(jsrt_header_entry_t));
+            if (entry) {
+              entry->name = strdup(key_str);
+              entry->value = strdup(value_str);
+              entry->next = NULL;
+              *current_header = entry;
+              current_header = &entry->next;
+            }
+          }
+          if (key_str)
+            JS_FreeCString(ctx, key_str);
+          if (value_str)
+            JS_FreeCString(ctx, value_str);
+          JS_FreeValue(ctx, key);
+          JS_FreeValue(ctx, value);
+          JS_FreeAtom(ctx, tab[i].atom);
+        }
+        js_free(ctx, tab);
+      }
+    }
+    JS_FreeValue(ctx, req_headers);
   }
 
   if (argc >= 2 && JS_IsObject(argv[1])) {
@@ -1284,34 +2765,77 @@ JSValue jsrt_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
     if (JS_IsString(method_val)) {
       const char* method_str = JS_ToCString(ctx, method_val);
       if (method_str) {
-        free(fetch_ctx->method);
-        fetch_ctx->method = strdup(method_str);
+        if (method_alloc)
+          free(method_alloc);
+        method_alloc = strdup(method_str);
+        if (method_alloc)
+          method = method_alloc;
         JS_FreeCString(ctx, method_str);
       }
     }
     JS_FreeValue(ctx, method_val);
 
     JSValue body_val = JS_GetPropertyStr(ctx, argv[1], "body");
-    if (JS_IsString(body_val)) {
-      size_t body_len;
-      const char* body_str = JS_ToCStringLen(ctx, &body_len, body_val);
-      if (body_str) {
-        fetch_ctx->body = malloc(body_len + 1);
-        memcpy(fetch_ctx->body, body_str, body_len);
-        fetch_ctx->body[body_len] = '\0';
-        fetch_ctx->body_len = body_len;
-        JS_FreeCString(ctx, body_str);
+    if (!JS_IsUndefined(body_val) && !JS_IsNull(body_val)) {
+      // Free any inherited body before replacing it.
+      if (body) {
+        free(body);
+        body = NULL;
+        body_len = 0;
+      }
+
+      // Check for Blob-like object with _buffer property first (Blob/File in
+      // jsrt store their data on _buffer as an ArrayBuffer). We must check
+      // this BEFORE jsrt_to_bytes, otherwise the helper's JS_ToString fallback
+      // would stringify the Blob to "[object Object]".
+      JSValue inner = JS_GetPropertyStr(ctx, body_val, "_buffer");
+      size_t ab_size = 0;
+      uint8_t* ab_data = NULL;
+      if (!JS_IsException(inner) && !JS_IsUndefined(inner) && !JS_IsNull(inner)) {
+        ab_data = JS_GetArrayBuffer(ctx, &ab_size, inner);
+      }
+      JS_FreeValue(ctx, inner);
+
+      if (ab_data && ab_size > 0) {
+        body = malloc(ab_size);
+        if (body) {
+          memcpy(body, ab_data, ab_size);
+          body_len = ab_size;
+        }
+      } else {
+        // Use the unified helper to handle String/TypedArray/DataView/
+        // ArrayBuffer/fallback uniformly. This fixes the previous fallthrough
+        // bug where a TypedArray would slip through JS_GetArrayBuffer (which
+        // returns NULL for typed arrays) into the wrong JS_ToString path
+        // (yielding e.g. "1,2,3" for a Uint8Array).
+        jsrt_bytes_t bytes;
+        if (jsrt_to_bytes(ctx, &bytes, body_val) == 0 && bytes.start != NULL) {
+          body = malloc(bytes.length + 1);
+          if (body) {
+            memcpy(body, bytes.start, bytes.length);
+            body[bytes.length] = '\0';
+            body_len = bytes.length;
+          } else {
+            body_len = 0;
+          }
+        }
+        jsrt_bytes_free(ctx, &bytes);
       }
     }
     JS_FreeValue(ctx, body_val);
 
-    // Parse headers
+    // Parse headers (replace any inherited headers).
     JSValue headers_val = JS_GetPropertyStr(ctx, argv[1], "headers");
     if (JS_IsObject(headers_val)) {
+      // Free inherited headers.
+      if (headers) {
+        free_header_list(headers);
+        headers = NULL;
+      }
       JSPropertyEnum* tab;
       uint32_t len;
       if (JS_GetOwnPropertyNames(ctx, &tab, &len, headers_val, JS_GPN_STRING_MASK) == 0) {
-        jsrt_header_entry_t** current_header = &fetch_ctx->headers;
+        jsrt_header_entry_t** current_header = &headers;
 
         for (uint32_t i = 0; i < len; i++) {
           JSValue key = JS_AtomToString(ctx, tab[i].atom);
@@ -1346,38 +2870,42 @@ JSValue jsrt_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
     JS_FreeValue(ctx, headers_val);
   }
 
-  fetch_ctx->parser = jsrt_http_parser_create(ctx, JSRT_HTTP_RESPONSE);
-  if (!fetch_ctx->parser) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Failed to create HTTP parser"));
-    JS_Call(ctx, fetch_ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx, error);
-    fetch_context_free(fetch_ctx);
-    goto cleanup;
+  // Extract AbortSignal from options (WHATWG Fetch: options.signal).
+  // Also supports passing a Request as the first argument, in which case the
+  // Request's signal is inherited unless the options override it.
+  JSValue signal_val = JS_UNDEFINED;
+  if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0])) {
+    // First arg may be a Request object — inherit its signal.
+    JSValue req_signal = JS_GetPropertyStr(ctx, argv[0], "signal");
+    if (!JS_IsUndefined(req_signal) && !JS_IsNull(req_signal)) {
+      signal_val = req_signal;
+    } else {
+      JS_FreeValue(ctx, req_signal);
+    }
+  }
+  if (argc >= 2 && JS_IsObject(argv[1])) {
+    JSValue opt_signal = JS_GetPropertyStr(ctx, argv[1], "signal");
+    if (!JS_IsUndefined(opt_signal) && !JS_IsNull(opt_signal)) {
+      // Options signal overrides any inherited signal.
+      if (!JS_IsUndefined(signal_val)) {
+        JS_FreeValue(ctx, signal_val);
+      }
+      signal_val = opt_signal;
+    } else {
+      JS_FreeValue(ctx, opt_signal);
+    }
   }
 
-  fetch_ctx->dns_req.data = fetch_ctx;
+  // fetch_start_internal takes ownership of resolve_func, reject_func, body
+  // and headers. method and url are duplicated internally. signal is borrowed.
+  fetch_start_internal(ctx, url, method, body, body_len, headers, resolve_func, reject_func, 0, signal_val);
 
-  struct addrinfo hints;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_STREAM;
+  if (method_alloc)
+    free(method_alloc);
 
-  char port_str[16];
-  snprintf(port_str, sizeof(port_str), "%d", fetch_ctx->port);
-
-  int ret = uv_getaddrinfo(fetch_ctx->rt->uv_loop, &fetch_ctx->dns_req, on_resolve, fetch_ctx->host, port_str, &hints);
-  if (ret != 0) {
-    JSValue error = JS_NewError(ctx);
-    char error_msg[256];
-    snprintf(error_msg, sizeof(error_msg), "DNS resolution start failed: %s", uv_strerror(ret));
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, error_msg));
-    JS_Call(ctx, fetch_ctx->reject_func, JS_UNDEFINED, 1, &error);
-    JS_FreeValue(ctx, error);
-    fetch_context_free(fetch_ctx);
+  if (!JS_IsUndefined(signal_val)) {
+    JS_FreeValue(ctx, signal_val);
   }
-
-cleanup:
   JS_FreeValue(ctx, resolving_funcs[0]);
   JS_FreeValue(ctx, resolving_funcs[1]);
   JS_FreeCString(ctx, url);
@@ -1390,6 +2918,7 @@ void JSRT_RuntimeSetupHttpFetch(JSRT_Runtime* rt) {
   JSValue headers_proto = JS_NewObject(rt->ctx);
   JS_SetPropertyStr(rt->ctx, headers_proto, "get", JS_NewCFunction(rt->ctx, headers_get, "get", 1));
   JS_SetPropertyStr(rt->ctx, headers_proto, "set", JS_NewCFunction(rt->ctx, headers_set, "set", 2));
+  JS_SetPropertyStr(rt->ctx, headers_proto, "append", JS_NewCFunction(rt->ctx, headers_append, "append", 2));
   JS_SetPropertyStr(rt->ctx, headers_proto, "has", JS_NewCFunction(rt->ctx, headers_has, "has", 1));
   JS_SetPropertyStr(rt->ctx, headers_proto, "delete", JS_NewCFunction(rt->ctx, headers_delete, "delete", 1));
   JS_SetPropertyStr(rt->ctx, headers_proto, "entries", JS_NewCFunction(rt->ctx, headers_entries, "entries", 0));
@@ -1417,7 +2946,16 @@ void JSRT_RuntimeSetupHttpFetch(JSRT_Runtime* rt) {
   JS_SetPropertyStr(rt->ctx, rt->global, "Headers", headers_ctor);
   JS_SetPropertyStr(rt->ctx, rt->global, "Request",
                     JS_NewCFunction2(rt->ctx, request_constructor, "Request", 2, JS_CFUNC_constructor, 0));
-  JS_SetPropertyStr(rt->ctx, rt->global, "Response",
-                    JS_NewCFunction2(rt->ctx, response_constructor, "Response", 2, JS_CFUNC_constructor, 0));
+
+  JSValue response_ctor =
+      JS_NewCFunction2(rt->ctx, response_constructor, "Response", 2, JS_CFUNC_constructor, 0);
+  // Response static methods (WHATWG Fetch standard)
+  JS_SetPropertyStr(rt->ctx, response_ctor, "redirect",
+                    JS_NewCFunction(rt->ctx, response_redirect_static, "redirect", 2));
+  JS_SetPropertyStr(rt->ctx, response_ctor, "error",
+                    JS_NewCFunction(rt->ctx, response_error_static, "error", 0));
+  JS_SetPropertyStr(rt->ctx, response_ctor, "json",
+                    JS_NewCFunction(rt->ctx, response_json_static, "json", 2));
+  JS_SetPropertyStr(rt->ctx, rt->global, "Response", response_ctor);
   JSRT_Debug("HTTP Fetch with llhttp setup completed");
 }

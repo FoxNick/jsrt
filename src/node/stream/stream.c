@@ -171,7 +171,7 @@ JSValue js_stream_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSVal
   }
 
   if (stream->destroyed) {
-    return this_val;  // Already destroyed
+    return JS_DupValue(ctx, this_val);  // Already destroyed
   }
 
   stream->destroyed = true;
@@ -255,31 +255,44 @@ JSValue js_stream_get_errored(JSContext* ctx, JSValueConst this_val, int argc, J
   return JS_NULL;
 }
 
-// Writable.prototype.end - shared with PassThrough, Duplex, Transform
-static JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    stream = js_stream_get_data(ctx, this_val, js_duplex_class_id);
-  }
-  if (!stream) {
-    stream = js_stream_get_data(ctx, this_val, js_transform_class_id);
-  }
-  if (!stream) {
-    stream = js_stream_get_data(ctx, this_val, js_passthrough_class_id);
-  }
-  if (!stream) {
-    return JS_ThrowTypeError(ctx, "Not a writable stream");
+// Writable.prototype.end is implemented in writable.c and shared with
+// Duplex, Transform, PassThrough via the prototype chain setup below.
+
+// Generic stream initializer - preserves this_val (works with .call(this) pattern)
+// Unlike JS_CFUNC_constructor_or_func which discards this_val, JS_CFUNC_generic preserves it
+static JSValue js_stream_init_generic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (!JS_IsObject(this_val)) {
+    return JS_ThrowTypeError(ctx, "Stream init requires an object as this");
   }
 
-  stream->writable = false;
-  stream->ended = true;
+  // Check if _emitter already exists (avoid double-initialization)
+  JSValue existing = JS_GetPropertyStr(ctx, this_val, "_emitter");
+  if (!JS_IsUndefined(existing)) {
+    JS_FreeValue(ctx, existing);
+    return JS_DupValue(ctx, this_val);
+  }
+  JS_FreeValue(ctx, existing);
+
+  // Initialize EventEmitter on this_val
+  JSValue emitter = init_stream_event_emitter(ctx, this_val);
+  if (JS_IsException(emitter)) {
+    return emitter;
+  }
+  JS_FreeValue(ctx, emitter);
+
+  // Set default stream properties
+  JS_SetPropertyStr(ctx, this_val, "readable", JS_NewBool(ctx, false));
   JS_SetPropertyStr(ctx, this_val, "writable", JS_NewBool(ctx, false));
+  JS_SetPropertyStr(ctx, this_val, "destroyed", JS_NewBool(ctx, false));
 
-  return JS_UNDEFINED;
+  return JS_DupValue(ctx, this_val);
 }
 
-// Base Stream constructor
-JSValue js_stream_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+// Base Stream constructor (called with new Stream() via JS wrapper)
+JSValue js_stream_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  // When called via JS wrapper with new, this_val is new_target (the constructor function).
+  // When called without new, this_val is JS_UNDEFINED (constructor_or_func behavior).
+  // In both cases, we create a new stream object.
   JSStreamData* stream = malloc(sizeof(JSStreamData));
   if (!stream) {
     return JS_ThrowOutOfMemory(ctx);
@@ -447,7 +460,11 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   jsrt_stream_init_classes(ctx);
 
   // Create constructors
-  JSValue stream_ctor = JS_NewCFunction2(ctx, js_stream_constructor, "Stream", 0, JS_CFUNC_constructor, 0);
+  // Stream uses a JS wrapper around a generic C init function to properly support
+  // Stream.call(this) pattern (used by util.inherits). C constructor_or_func discards
+  // this_val when called via .call(), so we need JS_CFUNC_generic which preserves it.
+  JSValue stream_native_ctor = JS_NewCFunction2(ctx, js_stream_constructor, "Stream", 0, JS_CFUNC_constructor, 0);
+  JSValue stream_init_fn = JS_NewCFunction(ctx, js_stream_init_generic, "__jsrt_stream_init", 0);
   JSValue readable_ctor = JS_NewCFunction2(ctx, js_readable_constructor, "Readable", 1, JS_CFUNC_constructor, 0);
   JSValue writable_ctor = JS_NewCFunction2(ctx, js_writable_constructor, "Writable", 1, JS_CFUNC_constructor, 0);
   JSValue duplex_ctor = JS_NewCFunction2(ctx, js_duplex_constructor, "Duplex", 1, JS_CFUNC_constructor, 0);
@@ -598,7 +615,7 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_SetPrototype(ctx, passthrough_proto, transform_proto);
 
   // Set prototypes
-  JS_SetPropertyStr(ctx, stream_ctor, "prototype", stream_proto);
+  JS_SetPropertyStr(ctx, stream_native_ctor, "prototype", stream_proto);
   JS_SetPropertyStr(ctx, readable_ctor, "prototype", readable_proto);
   JS_SetPropertyStr(ctx, writable_ctor, "prototype", writable_proto);
   JS_SetPropertyStr(ctx, duplex_ctor, "prototype", duplex_proto);
@@ -606,7 +623,7 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_SetPropertyStr(ctx, passthrough_ctor, "prototype", passthrough_proto);
 
   // Set constructor property on prototypes
-  JS_SetPropertyStr(ctx, stream_proto, "constructor", JS_DupValue(ctx, stream_ctor));
+  JS_SetPropertyStr(ctx, stream_proto, "constructor", JS_DupValue(ctx, stream_native_ctor));
   JS_SetPropertyStr(ctx, readable_proto, "constructor", JS_DupValue(ctx, readable_ctor));
   JS_SetPropertyStr(ctx, writable_proto, "constructor", JS_DupValue(ctx, writable_ctor));
   JS_SetPropertyStr(ctx, duplex_proto, "constructor", JS_DupValue(ctx, duplex_ctor));
@@ -620,6 +637,63 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_SetClassProto(ctx, js_duplex_class_id, JS_DupValue(ctx, duplex_proto));
   JS_SetClassProto(ctx, js_transform_class_id, JS_DupValue(ctx, transform_proto));
   JS_SetClassProto(ctx, js_passthrough_class_id, JS_DupValue(ctx, passthrough_proto));
+
+  // Create Stream JS wrapper that properly handles:
+  // 1. new Stream() - creates new object with Stream.prototype
+  // 2. Stream.call(this) - initializes on existing object (util.inherits pattern)
+  // 3. Stream() without new - creates new object
+  // This is necessary because C functions with constructor_or_func discard this_val
+  // when called via .call(), while JS_CFUNC_generic preserves it.
+  const char* stream_wrapper_src =
+      "(function(nativeCtor, init) {\n"
+      "  'use strict';\n"
+      "  function Stream(options) {\n"
+      "    if (new.target) {\n"
+      "      // new Stream() - this is already a new object with Stream.prototype\n"
+      "      init.call(this);\n"
+      "      return this;\n"
+      "    } else if (this !== undefined && this !== globalThis) {\n"
+      "      // Stream.call(this) - initialize on existing object (util.inherits pattern)\n"
+      "      init.call(this);\n"
+      "      return this;\n"
+      "    } else {\n"
+      "      // Stream() without new - create new object\n"
+      "      const obj = Object.create(Stream.prototype);\n"
+      "      init.call(obj);\n"
+      "      return obj;\n"
+      "    }\n"
+      "  }\n"
+      "  Stream.prototype = nativeCtor.prototype;\n"
+      "  Object.defineProperty(Stream.prototype, 'constructor', {\n"
+      "    value: Stream,\n"
+      "    writable: true,\n"
+      "    configurable: true\n"
+      "  });\n"
+      "  Object.setPrototypeOf(Stream, nativeCtor);\n"
+      "  Stream.__native = nativeCtor;\n"
+      "  return Stream;\n"
+      "})";
+
+  JSValue stream_wrapper_factory = JS_Eval(ctx, stream_wrapper_src, strlen(stream_wrapper_src),
+                                            "<jsrt:stream-wrapper>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(stream_wrapper_factory)) {
+    JS_FreeValue(ctx, stream_init_fn);
+    JS_FreeValue(ctx, stream_native_ctor);
+    JS_FreeValue(ctx, stream_module);
+    return stream_wrapper_factory;
+  }
+
+  JSValue stream_factory_args[2] = {JS_DupValue(ctx, stream_native_ctor), JS_DupValue(ctx, stream_init_fn)};
+  JSValue stream_ctor = JS_Call(ctx, stream_wrapper_factory, JS_UNDEFINED, 2, stream_factory_args);
+  JS_FreeValue(ctx, stream_factory_args[0]);
+  JS_FreeValue(ctx, stream_factory_args[1]);
+  JS_FreeValue(ctx, stream_wrapper_factory);
+  JS_FreeValue(ctx, stream_init_fn);
+  if (JS_IsException(stream_ctor)) {
+    JS_FreeValue(ctx, stream_native_ctor);
+    JS_FreeValue(ctx, stream_module);
+    return stream_ctor;
+  }
 
   const char* transform_wrapper_src =
       "(function(nativeCtor, init) {\n"
@@ -645,6 +719,8 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
                                     "<jsrt:stream-transform-wrapper>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(wrapper_factory)) {
     JS_FreeValue(ctx, transform_init_fn);
+    JS_FreeValue(ctx, stream_native_ctor);
+    JS_FreeValue(ctx, stream_ctor);
     JS_FreeValue(ctx, stream_module);
     return wrapper_factory;
   }
@@ -656,11 +732,63 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_FreeValue(ctx, wrapper_factory);
   JS_FreeValue(ctx, transform_init_fn);
   if (JS_IsException(transform_wrapper_local)) {
+    JS_FreeValue(ctx, stream_native_ctor);
+    JS_FreeValue(ctx, stream_ctor);
     JS_FreeValue(ctx, stream_module);
     return transform_wrapper_local;
   }
 
   transform_wrapper = transform_wrapper_local;
+
+  // Create Writable JS wrapper that properly handles:
+  // 1. new Writable() - creates new object with Writable.prototype
+  // 2. Writable.call(this) - initializes on existing object (follow-redirects pattern)
+  // 3. Writable() without new - creates new object
+  JSValue writable_init_fn = JS_NewCFunction(ctx, js_writable_init_generic, "__jsrt_writable_init", 0);
+  const char* writable_wrapper_src =
+      "(function(nativeCtor, init) {\n"
+      "  'use strict';\n"
+      "  function Writable(options) {\n"
+      "    if (new.target) {\n"
+      "      return new nativeCtor(options);\n"
+      "    } else if (this !== undefined && this !== globalThis) {\n"
+      "      init.call(this);\n"
+      "      return this;\n"
+      "    } else {\n"
+      "      const obj = Object.create(Writable.prototype);\n"
+      "      init.call(obj);\n"
+      "      return obj;\n"
+      "    }\n"
+      "  }\n"
+      "  Writable.prototype = nativeCtor.prototype;\n"
+      "  Object.defineProperty(Writable.prototype, 'constructor', {\n"
+      "    value: Writable,\n"
+      "    writable: true,\n"
+      "    configurable: true\n"
+      "  });\n"
+      "  Object.setPrototypeOf(Writable, nativeCtor);\n"
+      "  Writable.__native = nativeCtor;\n"
+      "  return Writable;\n"
+      "})";
+
+  JSValue writable_wrapper_factory = JS_Eval(ctx, writable_wrapper_src, strlen(writable_wrapper_src),
+                                              "<jsrt:stream-writable-wrapper>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(writable_wrapper_factory)) {
+    JS_FreeValue(ctx, writable_init_fn);
+  } else {
+    JSValue writable_wrapper_args[2] = {JS_DupValue(ctx, writable_ctor), JS_DupValue(ctx, writable_init_fn)};
+    JSValue writable_wrapper_local = JS_Call(ctx, writable_wrapper_factory, JS_UNDEFINED, 2, writable_wrapper_args);
+    JS_FreeValue(ctx, writable_wrapper_args[0]);
+    JS_FreeValue(ctx, writable_wrapper_args[1]);
+    JS_FreeValue(ctx, writable_wrapper_factory);
+    if (!JS_IsException(writable_wrapper_local)) {
+      JS_FreeValue(ctx, writable_ctor);
+      writable_ctor = writable_wrapper_local;
+    } else {
+      JS_FreeValue(ctx, writable_wrapper_local);
+    }
+  }
+  JS_FreeValue(ctx, writable_init_fn);
 
   // Add to module
   JS_SetPropertyStr(ctx, stream_module, "Stream", stream_ctor);
@@ -685,6 +813,12 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   js_stream_init_utilities(ctx, stream_module);
   JS_SetPropertyStr(ctx, stream_ctor, "pipeline", JS_GetPropertyStr(ctx, stream_module, "pipeline"));
   JS_SetPropertyStr(ctx, stream_ctor, "finished", JS_GetPropertyStr(ctx, stream_module, "finished"));
+
+  // Expose Stream on the returned module object
+  JS_SetPropertyStr(ctx, stream_ctor, "Stream", JS_DupValue(ctx, stream_ctor));
+
+  // Free the native constructor (the JS wrapper holds a reference via __native)
+  JS_FreeValue(ctx, stream_native_ctor);
 
   // Return the constructor as the module (like Node.js does)
   return stream_ctor;

@@ -108,8 +108,13 @@ void add_event_emitter_methods(JSContext* ctx, JSValue obj) {
     if (!JS_IsException(event_emitter)) {
       JSValue prototype = JS_GetPropertyStr(ctx, event_emitter, "prototype");
       if (!JS_IsException(prototype)) {
-        // Copy EventEmitter methods
-        const char* methods[] = {"on", "emit", "once", "removeListener", "removeAllListeners", "listenerCount", NULL};
+        // Copy ALL EventEmitter methods (must match EventEmitter.prototype in node_events.c)
+        const char* methods[] = {
+          "on", "addListener", "emit", "once", "removeListener", "off",
+          "removeAllListeners", "listenerCount", "prependListener",
+          "prependOnceListener", "eventNames", "listeners", "rawListeners",
+          "setMaxListeners", "getMaxListeners", NULL
+        };
         for (int i = 0; methods[i]; i++) {
           JSValue method = JS_GetPropertyStr(ctx, prototype, methods[i]);
           if (JS_IsFunction(ctx, method)) {
@@ -204,10 +209,9 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
     // Emit 'data' event with the buffer content
     JSValue emit = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
     if (JS_IsFunction(ctx, emit)) {
-      // For now, always return strings to maintain compatibility
-      // TODO: Implement proper Buffer support when encoding is not set
-      // This requires caching the Buffer constructor to avoid module loading during callbacks
-      JSValue data = JS_NewStringLen(ctx, buf->base, nread);
+      // Use ArrayBuffer for binary-safe data transfer
+      // JS_NewStringLen corrupts binary data via UTF-8 conversion (Latin1 → UTF-8 expansion)
+      JSValue data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf->base, nread);
       JSValue args[] = {JS_NewString(ctx, "data"), data};
       JSValue result = JS_Call(ctx, emit, conn->socket_obj, 2, args);
       if (JS_IsException(result)) {

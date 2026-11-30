@@ -417,6 +417,17 @@ JSValue jsrt_create_stdout_stream(JSContext* ctx) {
   // Set fd property (for TTY streams, this is already set)
   JS_SetPropertyStr(ctx, stdout_obj, "fd", JS_NewInt32(ctx, STDOUT_FILENO));
 
+  // Ensure constructor property exists (needed by pino's hasBeenTampered check)
+  JSValue ctor_val = JS_GetPropertyStr(ctx, stdout_obj, "constructor");
+  if (JS_IsUndefined(ctor_val) || JS_IsNull(ctor_val)) {
+    JSValue global_obj = JS_GetGlobalObject(ctx);
+    JSValue object_ctor = JS_GetPropertyStr(ctx, global_obj, "Object");
+    JS_SetPropertyStr(ctx, stdout_obj, "constructor", JS_DupValue(ctx, object_ctor));
+    JS_FreeValue(ctx, object_ctor);
+    JS_FreeValue(ctx, global_obj);
+  }
+  JS_FreeValue(ctx, ctor_val);
+
   return stdout_obj;
 }
 

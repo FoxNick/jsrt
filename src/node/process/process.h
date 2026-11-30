@@ -4,6 +4,15 @@
 #include <quickjs.h>
 #include "../../runtime.h"
 
+// Static initializer for JS_NULL that works in both NaN-boxing and struct modes.
+// Using plain {0} is WRONG: it creates integer 0 (JS_TAG_INT=0) instead of
+// null (JS_TAG_NULL=2), causing globalThis.process === 0 instead of the process object.
+#ifdef JS_NAN_BOXING
+#define JS_NULL_STATIC JS_MKVAL(JS_TAG_NULL, 0)
+#else
+#define JS_NULL_STATIC { { .int32 = 0 }, JS_TAG_NULL }
+#endif
+
 // Platform-specific includes and definitions
 #ifdef _WIN32
 #include <process.h>
@@ -45,8 +54,12 @@ JSValue js_process_get_arch(JSContext* ctx, JSValueConst this_val, int argc, JSV
 JSValue js_process_get_version(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_process_get_versions(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
-// Environment variables (env.c)
+// Environment variables (env.c) — persistent Proxy-backed process.env
 JSValue js_process_get_env(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_process_env_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_process_env_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_process_env_del(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_process_env_keys(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // Timing functions (timing.c)
 JSValue js_process_uptime(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

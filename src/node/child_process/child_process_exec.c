@@ -151,7 +151,10 @@ JSValue js_child_process_exec(JSContext* ctx, JSValueConst this_val, int argc, J
           child_data->timeout_ms = timeout;
 
           // Allocate and start timer
-          child_data->timeout_timer = js_malloc(ctx, sizeof(uv_timer_t));
+          // [vm-fix] uv_timer_t 是纯 libuv C 句柄，由 on_timer_close() 用系统 free() 释放。
+          // 必须用系统 malloc 分配，不能用 js_malloc（qjs_final arena 分配器返回指针带偏移，
+          // 交给系统 free 会触发 bad-free / munmap_chunk(): invalid pointer）。
+          child_data->timeout_timer = malloc(sizeof(uv_timer_t));
           if (child_data->timeout_timer) {
             JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
             uv_timer_init(rt->uv_loop, child_data->timeout_timer);
@@ -272,7 +275,10 @@ JSValue js_child_process_exec_file(JSContext* ctx, JSValueConst this_val, int ar
           child_data->timeout_ms = timeout;
 
           // Allocate and start timer
-          child_data->timeout_timer = js_malloc(ctx, sizeof(uv_timer_t));
+          // [vm-fix] uv_timer_t 是纯 libuv C 句柄，由 on_timer_close() 用系统 free() 释放。
+          // 必须用系统 malloc 分配，不能用 js_malloc（qjs_final arena 分配器返回指针带偏移，
+          // 交给系统 free 会触发 bad-free / munmap_chunk(): invalid pointer）。
+          child_data->timeout_timer = malloc(sizeof(uv_timer_t));
           if (child_data->timeout_timer) {
             JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
             uv_timer_init(rt->uv_loop, child_data->timeout_timer);
@@ -290,6 +296,52 @@ JSValue js_child_process_exec_file(JSContext* ctx, JSValueConst this_val, int ar
       free(child_data->file);
     }
     child_data->file = strdup(file);
+
+    // If spawn failed, the 'error' event will be emitted asynchronously,
+    // but on_process_exit will never fire. We need to schedule the exec
+    // callback to be called with an error so promises resolve/reject.
+    if (!child_data->spawned && !JS_IsUndefined(child_data->exec_callback)) {
+      JSValue global = JS_GetGlobalObject(ctx);
+      JSValue setTimeout_func = JS_GetPropertyStr(ctx, global, "setTimeout");
+      if (JS_IsFunction(ctx, setTimeout_func)) {
+        // Create error object
+        JSValue error = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "ENOENT"));
+        JS_SetPropertyStr(ctx, error, "errno", JS_NewInt32(ctx, -2));
+        JS_SetPropertyStr(ctx, error, "syscall", JS_NewString(ctx, "spawn"));
+        JS_SetPropertyStr(ctx, error, "path", JS_NewString(ctx, file));
+
+        char msg[512];
+        snprintf(msg, sizeof(msg), "spawn %s ENOENT", file);
+        JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, msg));
+
+        // Create wrapper: function(cb, err) { cb(err, '', ''); }
+        JSValue wrapper = JS_Eval(ctx,
+          "(function(cb, err) { cb(err, '', ''); })",
+          strlen("(function(cb, err) { cb(err, '', ''); })"),
+          "<exec_error>", JS_EVAL_TYPE_GLOBAL);
+
+        if (JS_IsFunction(ctx, wrapper)) {
+          // setTimeout(wrapper, 0, execCallback, error)
+          // JS_Call does not consume args; setTimeout dups what it keeps
+          JSValue timer_argv[4] = {wrapper, JS_NewInt32(ctx, 0),
+                                   JS_DupValue(ctx, child_data->exec_callback),
+                                   error};
+          JSValue result = JS_Call(ctx, setTimeout_func, global, 4, timer_argv);
+          JS_FreeValue(ctx, result);
+          // Free all args (setTimeout dups internally if needed)
+          JS_FreeValue(ctx, timer_argv[0]);  // wrapper
+          JS_FreeValue(ctx, timer_argv[1]);  // int 0
+          JS_FreeValue(ctx, timer_argv[2]);  // exec_callback dup
+          JS_FreeValue(ctx, timer_argv[3]);  // error
+        } else {
+          JS_FreeValue(ctx, wrapper);
+          JS_FreeValue(ctx, error);
+        }
+      }
+      JS_FreeValue(ctx, setTimeout_func);
+      JS_FreeValue(ctx, global);
+    }
   }
 
   JS_FreeCString(ctx, file);

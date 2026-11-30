@@ -68,6 +68,7 @@ extern const char* jsrt_http_headers_get(jsrt_http_headers_impl_t* headers, cons
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -81,6 +82,8 @@ typedef int socklen_t;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -303,34 +306,66 @@ static JSRT_HttpResponse http_request_internal(const char* url, int redirect_cou
   serv_addr.sin_family = AF_INET;
   serv_addr.sin_port = htons(port);
 
-  // Resolve hostname
-#ifdef _WIN32
-  struct addrinfo hints, *result = NULL;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_STREAM;
+  // Resolve hostname - use getaddrinfo (thread-safe) instead of gethostbyname
+  // (which is NOT thread-safe and causes data races in concurrent module loading)
+  {
+    struct addrinfo hints, *result = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
 
-  if (getaddrinfo(host, NULL, &hints, &result) != 0 || !result) {
-    response.error = JSRT_HTTP_ERROR_NETWORK;
-    goto cleanup;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    if (getaddrinfo(host, port_str, &hints, &result) != 0 || !result) {
+      response.error = JSRT_HTTP_ERROR_NETWORK;
+      goto cleanup;
+    }
+
+    struct sockaddr_in* addr_in = (struct sockaddr_in*)result->ai_addr;
+    serv_addr.sin_addr = addr_in->sin_addr;
+    freeaddrinfo(result);
   }
 
-  struct sockaddr_in* addr_in = (struct sockaddr_in*)result->ai_addr;
-  serv_addr.sin_addr = addr_in->sin_addr;
-  freeaddrinfo(result);
-#else
-  struct hostent* server = gethostbyname(host);
-  if (!server) {
-    response.error = JSRT_HTTP_ERROR_NETWORK;
-    goto cleanup;
-  }
-  memcpy(&serv_addr.sin_addr.s_addr, server->h_addr, server->h_length);
-#endif
+  // Set connect timeout (5 seconds) to prevent indefinite blocking
+  // during module loading when a server is unreachable
+  {
+    int flags = fcntl(sockfd, F_GETFL, 0);
+    fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
 
-  // Connect to server
-  if (connect(sockfd, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
-    response.error = JSRT_HTTP_ERROR_NETWORK;
-    goto cleanup;
+    int connect_ret = connect(sockfd, (struct sockaddr*)&serv_addr, sizeof(serv_addr));
+    if (connect_ret < 0) {
+      if (errno == EINPROGRESS) {
+        // Wait for connection with timeout
+        fd_set write_fds;
+        FD_ZERO(&write_fds);
+        FD_SET(sockfd, &write_fds);
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+
+        int select_ret = select(sockfd + 1, NULL, &write_fds, NULL, &tv);
+        if (select_ret <= 0) {
+          // Timeout or error
+          response.error = JSRT_HTTP_ERROR_NETWORK;
+          goto cleanup;
+        }
+
+        // Check if connection succeeded
+        int sock_error = 0;
+        socklen_t sock_error_len = sizeof(sock_error);
+        if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &sock_error, &sock_error_len) < 0 || sock_error != 0) {
+          response.error = JSRT_HTTP_ERROR_NETWORK;
+          goto cleanup;
+        }
+      } else {
+        response.error = JSRT_HTTP_ERROR_NETWORK;
+        goto cleanup;
+      }
+    }
+
+    // Restore blocking mode
+    fcntl(sockfd, F_SETFL, flags);
   }
 
   // Setup SSL connection if needed

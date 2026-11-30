@@ -79,7 +79,7 @@ int client_on_header_field(llhttp_t* parser, const char* at, size_t length) {
         } else {
           // Convert to array
           JSValue arr = JS_NewArray(client_req->ctx);
-          JS_SetPropertyUint32(client_req->ctx, arr, 0, existing);
+          JS_SetPropertyUint32(client_req->ctx, arr, 0, JS_DupValue(client_req->ctx, existing));
           JS_SetPropertyUint32(client_req->ctx, arr, 1,
                                JS_NewString(client_req->ctx, client_req->current_header_value));
           JS_SetPropertyStr(client_req->ctx, headers, lower_name, arr);
@@ -157,7 +157,7 @@ int client_on_headers_complete(llhttp_t* parser) {
           JS_SetPropertyUint32(ctx, existing, len, JS_NewString(ctx, client_req->current_header_value));
         } else {
           JSValue arr = JS_NewArray(ctx);
-          JS_SetPropertyUint32(ctx, arr, 0, existing);
+          JS_SetPropertyUint32(ctx, arr, 0, JS_DupValue(ctx, existing));
           JS_SetPropertyUint32(ctx, arr, 1, JS_NewString(ctx, client_req->current_header_value));
           JS_SetPropertyStr(ctx, headers, lower_name, arr);
         }
@@ -203,9 +203,10 @@ int client_on_body(llhttp_t* parser, const char* at, size_t length) {
   JSContext* ctx = client_req->ctx;
 
   // Emit 'data' event on IncomingMessage (response)
+  // Use ArrayBuffer for binary-safe data transfer
   JSValue emit = JS_GetPropertyStr(ctx, client_req->response_obj, "emit");
   if (JS_IsFunction(ctx, emit)) {
-    JSValue chunk = JS_NewStringLen(ctx, at, length);
+    JSValue chunk = create_buffer_chunk(ctx, (const uint8_t*)at, length);
     JSValue args[] = {JS_NewString(ctx, "data"), chunk};
     JSValue result = JS_Call(ctx, emit, client_req->response_obj, 2, args);
     JS_FreeValue(ctx, result);
@@ -383,11 +384,11 @@ static void write_to_socket(JSHTTPClientRequest* client_req, const char* data, s
       JS_FreeValue(ctx, result);
       JS_FreeValue(ctx, header_str);
 
-      // Write chunk data
-      JSValue data_str = JS_NewStringLen(ctx, data, data_len);
-      result = JS_Call(ctx, write_method, client_req->socket, 1, &data_str);
+      // Write chunk data - use ArrayBuffer for binary safety
+      JSValue data_val = JS_NewArrayBufferCopy(ctx, (const uint8_t*)data, data_len);
+      result = JS_Call(ctx, write_method, client_req->socket, 1, &data_val);
       JS_FreeValue(ctx, result);
-      JS_FreeValue(ctx, data_str);
+      JS_FreeValue(ctx, data_val);
 
       // Write trailing CRLF
       JSValue crlf = JS_NewString(ctx, "\r\n");
@@ -395,11 +396,11 @@ static void write_to_socket(JSHTTPClientRequest* client_req, const char* data, s
       JS_FreeValue(ctx, result);
       JS_FreeValue(ctx, crlf);
     } else {
-      // Write data directly (not chunked or before headers sent)
-      JSValue data_str = JS_NewStringLen(ctx, data, data_len);
-      JSValue result = JS_Call(ctx, write_method, client_req->socket, 1, &data_str);
+      // Write data directly - use ArrayBuffer for binary safety
+      JSValue data_val = JS_NewArrayBufferCopy(ctx, (const uint8_t*)data, data_len);
+      JSValue result = JS_Call(ctx, write_method, client_req->socket, 1, &data_val);
       JS_FreeValue(ctx, result);
-      JS_FreeValue(ctx, data_str);
+      JS_FreeValue(ctx, data_val);
     }
   }
   JS_FreeValue(ctx, write_method);
@@ -680,7 +681,7 @@ JSValue js_http_client_request_set_timeout(JSContext* ctx, JSValueConst this_val
     JS_FreeValue(ctx, on_method);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_http_client_request_set_no_delay(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -699,7 +700,7 @@ JSValue js_http_client_request_set_no_delay(JSContext* ctx, JSValueConst this_va
     JS_FreeValue(ctx, set_no_delay);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_http_client_request_set_socket_keep_alive(JSContext* ctx, JSValueConst this_val, int argc,
@@ -719,7 +720,7 @@ JSValue js_http_client_request_set_socket_keep_alive(JSContext* ctx, JSValueCons
     JS_FreeValue(ctx, set_keep_alive);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_http_client_request_flush_headers(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {

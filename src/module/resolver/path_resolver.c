@@ -119,13 +119,20 @@ char* jsrt_validate_url(const char* url) {
   }
 
   // Check for valid URL protocols
-  if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0 && strncmp(url, "file://", 7) != 0) {
-    MODULE_DEBUG_RESOLVER("Invalid URL protocol: %s", url);
-    return NULL;
+  // Per Node.js standard module system, file:, node:, and data: URL schemes
+  // are supported natively (plus http/https for remote modules).
+  //
+  // Custom protocols like assets:// are allowed to pass through validation
+  // so that load hooks (registered via module.register()) can handle them.
+  // If no load hook handles the URL, the protocol dispatcher will reject it.
+  if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0 &&
+      strncmp(url, "file://", 7) != 0 && strncmp(url, "data:", 5) != 0) {
+    // Allow custom protocols (e.g., assets://) to pass through
+    // They will be handled by load hooks if registered
+    MODULE_DEBUG_RESOLVER("Custom URL protocol (passing to load hooks): %s", url);
+    return strdup(url);
   }
 
-  // For now, just return a copy
-  // TODO: Add more validation (e.g., security checks from http/security.h)
   MODULE_DEBUG_RESOLVER("Validated URL: %s", url);
   return strdup(url);
 }
@@ -165,7 +172,9 @@ JSRT_ResolvedPath* jsrt_resolve_path(JSContext* ctx, const char* specifier, cons
       if (hook_resolved) {
         hook_resolved->resolved_path = hook_result;
         hook_resolved->type = JSRT_SPECIFIER_BARE;  // Hook result type
-        hook_resolved->is_url = (strstr(hook_result, "://") != NULL);
+        // data: URIs use "data:" prefix without "://" separator
+        hook_resolved->is_url = (strstr(hook_result, "://") != NULL) ||
+                                (strncmp(hook_result, "data:", 5) == 0);
         hook_resolved->is_builtin = false;
 
         // Extract protocol if URL
@@ -176,6 +185,8 @@ JSRT_ResolvedPath* jsrt_resolve_path(JSContext* ctx, const char* specifier, cons
             hook_resolved->protocol = strdup("https");
           } else if (strncmp(hook_result, "file://", 7) == 0) {
             hook_resolved->protocol = strdup("file");
+          } else if (strncmp(hook_result, "data:", 5) == 0) {
+            hook_resolved->protocol = strdup("data");
           }
         }
 

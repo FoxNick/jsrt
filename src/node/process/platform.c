@@ -111,7 +111,22 @@ char* jsrt_process_getcwd(char* buf, size_t size) {
 #ifdef _WIN32
   return jsrt_getcwd_win32(buf, size);
 #else
-  return getcwd(buf, size);
+  char* result = getcwd(buf, size);
+  if (result == NULL) {
+    // Android sandbox: getcwd() may fail with ENOENT when the current
+    // directory has been deleted or is inaccessible. Fall back to /proc/self/cwd.
+    ssize_t len = readlink("/proc/self/cwd", buf, size - 1);
+    if (len > 0) {
+      buf[len] = '\0';
+      return buf;
+    }
+    // Final fallback: return empty string instead of NULL to avoid crashes
+    if (size > 0) {
+      buf[0] = '\0';
+      return buf;
+    }
+  }
+  return result;
 #endif
 }
 

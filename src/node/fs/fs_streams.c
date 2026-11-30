@@ -15,6 +15,17 @@
 
 // Forward declaration
 extern void js_std_dump_error(JSContext* ctx);
+extern JSValue JSRT_InitNodeStream(JSContext* ctx);
+
+// Ensure stream classes and prototypes are initialized before creating streams
+// This is needed because fs.createReadStream/createWriteStream use js_readable_constructor
+// and js_writable_constructor directly, which require class prototypes to be set
+static bool fs_streams_initialized = false;
+static void ensure_stream_classes_init(JSContext* ctx) {
+  if (fs_streams_initialized) return;
+  JSRT_InitNodeStream(ctx);
+  fs_streams_initialized = true;
+}
 
 // ReadStream context - stores file descriptor and read state
 typedef struct {
@@ -65,7 +76,134 @@ static void free_write_context(FSWriteStreamContext* ctx) {
   free(ctx);
 }
 
-// Read method for ReadStream - reads from file
+// _read method for ReadStream - called by the Readable stream to get more data
+static JSValue js_fs_read_stream_underflow(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  // Get stream data
+  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_readable_class_id);
+  if (!stream) {
+    return JS_UNDEFINED;
+  }
+
+  // Get file context
+  JSValue ctx_val = JS_GetPropertyStr(ctx, this_val, "__fs_context");
+  if (JS_IsUndefined(ctx_val)) {
+    return JS_UNDEFINED;
+  }
+
+  FSReadStreamContext* fs_ctx = JS_GetOpaque(ctx_val, 0);
+  JS_FreeValue(ctx, ctx_val);
+
+  if (!fs_ctx || fs_ctx->fd < 0 || fs_ctx->closed) {
+    // Push null to end the stream
+    JSValue push_method = JS_GetPropertyStr(ctx, this_val, "push");
+    if (JS_IsFunction(ctx, push_method)) {
+      JSValue null_val = JS_NULL;
+      JSValue ret = JS_Call(ctx, push_method, this_val, 1, &null_val);
+      JS_FreeValue(ctx, ret);
+    }
+    JS_FreeValue(ctx, push_method);
+    return JS_UNDEFINED;
+  }
+
+  // Determine chunk size
+  size_t chunk_size = 65536;  // Default 64KB
+  if (argc > 0) {
+    int32_t size_val;
+    if (JS_ToInt32(ctx, &size_val, argv[0]) == 0 && size_val > 0) {
+      chunk_size = size_val;
+    }
+  }
+
+  // Check if we've reached the end position
+  if (fs_ctx->end > 0 && fs_ctx->pos >= fs_ctx->end) {
+    if (fs_ctx->auto_close && !fs_ctx->closed) {
+      close(fs_ctx->fd);
+      fs_ctx->closed = true;
+    }
+    // Push null to end the stream
+    JSValue push_method = JS_GetPropertyStr(ctx, this_val, "push");
+    if (JS_IsFunction(ctx, push_method)) {
+      JSValue null_val = JS_NULL;
+      JSValue ret = JS_Call(ctx, push_method, this_val, 1, &null_val);
+      JS_FreeValue(ctx, ret);
+    }
+    JS_FreeValue(ctx, push_method);
+    return JS_UNDEFINED;
+  }
+
+  // Limit chunk size to not exceed end position
+  if (fs_ctx->end > 0) {
+    uint64_t remaining = fs_ctx->end - fs_ctx->pos;
+    if (chunk_size > remaining) {
+      chunk_size = remaining;
+    }
+  }
+
+  uint8_t* buffer = malloc(chunk_size);
+  if (!buffer) {
+    return JS_UNDEFINED;
+  }
+
+  ssize_t bytes_read = read(fs_ctx->fd, buffer, chunk_size);
+
+  if (bytes_read < 0) {
+    free(buffer);
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, strerror(errno)));
+    JS_SetPropertyStr(ctx, error, "errno", JS_NewInt32(ctx, errno));
+    stream_emit(ctx, this_val, "error", 1, &error);
+    JS_FreeValue(ctx, error);
+    return JS_UNDEFINED;
+  }
+
+  if (bytes_read == 0) {
+    // EOF
+    free(buffer);
+    if (fs_ctx->auto_close && !fs_ctx->closed) {
+      close(fs_ctx->fd);
+      fs_ctx->closed = true;
+    }
+    // Push null to end the stream
+    JSValue push_method = JS_GetPropertyStr(ctx, this_val, "push");
+    if (JS_IsFunction(ctx, push_method)) {
+      JSValue null_val = JS_NULL;
+      JSValue ret = JS_Call(ctx, push_method, this_val, 1, &null_val);
+      JS_FreeValue(ctx, ret);
+    }
+    JS_FreeValue(ctx, push_method);
+    return JS_UNDEFINED;
+  }
+
+  // Update position
+  fs_ctx->pos += bytes_read;
+  fs_ctx->bytes_read += bytes_read;
+  JS_SetPropertyStr(ctx, this_val, "bytesRead", JS_NewInt64(ctx, fs_ctx->bytes_read));
+
+  // Create buffer and push it
+  JSValue data = JS_NewArrayBufferCopy(ctx, buffer, bytes_read);
+  free(buffer);
+
+  JSValue push_method = JS_GetPropertyStr(ctx, this_val, "push");
+  if (JS_IsFunction(ctx, push_method)) {
+    JSValue ret = JS_Call(ctx, push_method, this_val, 1, &data);
+    // If push returned true (no backpressure), continue reading
+    if (JS_IsBool(ret) && JS_ToBool(ctx, ret)) {
+      JS_FreeValue(ctx, ret);
+      JS_FreeValue(ctx, push_method);
+      JS_FreeValue(ctx, data);
+      // Recursively call _read to get more data
+      // This will read the next chunk or hit EOF and push null
+      return js_fs_read_stream_underflow(ctx, this_val, argc, argv);
+    }
+    JS_FreeValue(ctx, ret);
+  }
+  JS_FreeValue(ctx, push_method);
+  JS_FreeValue(ctx, data);
+
+  return JS_UNDEFINED;
+}
+
+// Read method for ReadStream - reads data from file
 static JSValue js_fs_read_stream_read(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Get stream data
   JSStreamData* stream = js_stream_get_data(ctx, this_val, js_readable_class_id);
@@ -298,6 +436,7 @@ static JSValue js_fs_write_stream_end(JSContext* ctx, JSValueConst this_val, int
 
 // fs.createReadStream(path[, options])
 JSValue js_fs_create_read_stream(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  ensure_stream_classes_init(ctx);
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "createReadStream() requires a path");
   }
@@ -426,8 +565,8 @@ JSValue js_fs_create_read_stream(JSContext* ctx, JSValueConst this_val, int argc
   JS_SetOpaque(ctx_obj, fs_ctx);
   JS_SetPropertyStr(ctx, read_stream, "__fs_context", ctx_obj);
 
-  // Override read method
-  JS_SetPropertyStr(ctx, read_stream, "read", JS_NewCFunction(ctx, js_fs_read_stream_read, "read", 1));
+  // Set _read method (called by Readable stream to get more data)
+  JS_SetPropertyStr(ctx, read_stream, "_read", JS_NewCFunction(ctx, js_fs_read_stream_underflow, "_read", 1));
 
   // Set additional properties
   JS_SetPropertyStr(ctx, read_stream, "path", JS_NewString(ctx, path));
@@ -441,6 +580,7 @@ JSValue js_fs_create_read_stream(JSContext* ctx, JSValueConst this_val, int argc
 
 // fs.createWriteStream(path[, options])
 JSValue js_fs_create_write_stream(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  ensure_stream_classes_init(ctx);
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "createWriteStream() requires a path");
   }

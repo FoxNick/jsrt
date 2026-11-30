@@ -1,5 +1,6 @@
 #include <zlib.h>
 #include "../../util/macro.h"
+#include "../../util/jsutils.h"
 #include "zlib_internal.h"
 
 // Export zlib constants to JavaScript
@@ -74,24 +75,15 @@ static JSValue js_zlib_crc32(JSContext* ctx, JSValueConst this_val, int argc, JS
     return JS_ThrowTypeError(ctx, "crc32 requires at least 1 argument");
   }
 
-  // Get buffer data
-  size_t data_len;
-  uint8_t* data = NULL;
-
-  // Try to get as ArrayBuffer
-  data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, NULL, NULL);
-    if (!JS_IsException(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
+  // Get buffer data (TypedArray / DataView / ArrayBuffer). jsrt_typed_array_data
+  // honours byteOffset so subarray views are hashed correctly (the previous
+  // JS_GetTypedArrayBuffer(... NULL, NULL, NULL) lookup ignored byteOffset).
+  jsrt_str_t data_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
+    return JS_ThrowTypeError(ctx, "argument must be a Buffer, TypedArray, DataView, or ArrayBuffer");
   }
-
-  if (!data) {
-    return JS_ThrowTypeError(ctx, "argument must be a Buffer or Uint8Array");
-  }
+  const uint8_t* data = data_view.start;
+  size_t data_len = data_view.length;
 
   // Get initial value if provided
   uint32_t initial = 0;
@@ -113,24 +105,15 @@ static JSValue js_zlib_adler32(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_ThrowTypeError(ctx, "adler32 requires at least 1 argument");
   }
 
-  // Get buffer data
-  size_t data_len;
-  uint8_t* data = NULL;
-
-  // Try to get as ArrayBuffer
-  data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, NULL, NULL);
-    if (!JS_IsException(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
+  // Get buffer data (TypedArray / DataView / ArrayBuffer). jsrt_typed_array_data
+  // honours byteOffset so subarray views are hashed correctly (the previous
+  // JS_GetTypedArrayBuffer(... NULL, NULL, NULL) lookup ignored byteOffset).
+  jsrt_str_t data_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
+    return JS_ThrowTypeError(ctx, "argument must be a Buffer, TypedArray, DataView, or ArrayBuffer");
   }
-
-  if (!data) {
-    return JS_ThrowTypeError(ctx, "argument must be a Buffer or Uint8Array");
-  }
+  const uint8_t* data = data_view.start;
+  size_t data_len = data_view.length;
 
   // Get initial value if provided
   uint32_t initial = 1;  // adler32 starts with 1
@@ -154,4 +137,72 @@ static const JSCFunctionListEntry js_zlib_utils[] = {
 
 void zlib_export_utilities(JSContext* ctx, JSValue exports) {
   JS_SetPropertyFunctionList(ctx, exports, js_zlib_utils, countof(js_zlib_utils));
+}
+
+// ---------------------------------------------------------------------------
+// Brotli constants
+// ---------------------------------------------------------------------------
+
+// Node.js-specific constant (not defined in the brotli C headers).
+#ifndef BROTLI_DISABLE_FLUSH_ADAPTER
+#define BROTLI_DISABLE_FLUSH_ADAPTER 1
+#endif
+
+// Helper: set an integer constant both on the constants object and as a direct
+// property of the module exports (mirroring Node.js behaviour).
+static void brotli_set_const(JSContext* ctx, JSValue exports, JSValueConst constants, const char* name, int32_t value) {
+  JSValue v = JS_NewInt32(ctx, value);
+  JS_SetPropertyStr(ctx, (JSValue)constants, name, JS_DupValue(ctx, v));
+  JS_SetPropertyStr(ctx, exports, name, v);
+}
+
+// Export Brotli constants to JavaScript.
+// Adds them to the existing `constants` object (created by zlib_export_constants)
+// and also as direct properties on the module exports.
+void zlib_export_brotli_constants(JSContext* ctx, JSValue exports) {
+  // Fetch (or create) the constants object on exports.
+  JSValue constants = JS_GetPropertyStr(ctx, exports, "constants");
+  if (JS_IsUndefined(constants) || JS_IsNull(constants)) {
+    JS_FreeValue(ctx, constants);
+    constants = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, exports, "constants", constants);
+    constants = JS_GetPropertyStr(ctx, exports, "constants");
+  }
+
+  // Brotli encoder operations
+  brotli_set_const(ctx, exports, constants, "BROTLI_OPERATION_PROCESS", BROTLI_OPERATION_PROCESS);
+  brotli_set_const(ctx, exports, constants, "BROTLI_OPERATION_FLUSH", BROTLI_OPERATION_FLUSH);
+  brotli_set_const(ctx, exports, constants, "BROTLI_OPERATION_FINISH", BROTLI_OPERATION_FINISH);
+  brotli_set_const(ctx, exports, constants, "BROTLI_OPERATION_EMIT_METADATA", BROTLI_OPERATION_EMIT_METADATA);
+
+  // Brotli parameters
+  brotli_set_const(ctx, exports, constants, "BROTLI_PARAM_MODE", BROTLI_PARAM_MODE);
+  brotli_set_const(ctx, exports, constants, "BROTLI_PARAM_QUALITY", BROTLI_PARAM_QUALITY);
+  brotli_set_const(ctx, exports, constants, "BROTLI_PARAM_LGWIN", BROTLI_PARAM_LGWIN);
+  brotli_set_const(ctx, exports, constants, "BROTLI_PARAM_LGBLOCK", BROTLI_PARAM_LGBLOCK);
+
+  // Brotli compression modes
+  brotli_set_const(ctx, exports, constants, "BROTLI_MODE_GENERIC", BROTLI_MODE_GENERIC);
+  brotli_set_const(ctx, exports, constants, "BROTLI_MODE_TEXT", BROTLI_MODE_TEXT);
+  brotli_set_const(ctx, exports, constants, "BROTLI_MODE_FONT", BROTLI_MODE_FONT);
+
+  // Brotli quality range
+  brotli_set_const(ctx, exports, constants, "BROTLI_MIN_QUALITY", BROTLI_MIN_QUALITY);
+  brotli_set_const(ctx, exports, constants, "BROTLI_MAX_QUALITY", BROTLI_MAX_QUALITY);
+  brotli_set_const(ctx, exports, constants, "BROTLI_DEFAULT_QUALITY", BROTLI_DEFAULT_QUALITY);
+
+  // Brotli window bits range
+  brotli_set_const(ctx, exports, constants, "BROTLI_MIN_WINDOW_BITS", BROTLI_MIN_WINDOW_BITS);
+  brotli_set_const(ctx, exports, constants, "BROTLI_MAX_WINDOW_BITS", BROTLI_MAX_WINDOW_BITS);
+  brotli_set_const(ctx, exports, constants, "BROTLI_LARGE_MAX_WINDOW_BITS", BROTLI_LARGE_MAX_WINDOW_BITS);
+  brotli_set_const(ctx, exports, constants, "BROTLI_DEFAULT_WINDOW", BROTLI_DEFAULT_WINDOW);
+
+  // Brotli input block bits range
+  brotli_set_const(ctx, exports, constants, "BROTLI_MIN_INPUT_BLOCK_BITS", BROTLI_MIN_INPUT_BLOCK_BITS);
+  brotli_set_const(ctx, exports, constants, "BROTLI_MAX_INPUT_BLOCK_BITS", BROTLI_MAX_INPUT_BLOCK_BITS);
+
+  // Node.js-specific
+  brotli_set_const(ctx, exports, constants, "BROTLI_DISABLE_FLUSH_ADAPTER", BROTLI_DISABLE_FLUSH_ADAPTER);
+
+  JS_FreeValue(ctx, constants);
 }

@@ -84,6 +84,12 @@ jsrt_http_error_t jsrt_buffer_append(jsrt_buffer_t* buffer, const char* data, si
 
 JSValue jsrt_http_message_to_js(JSContext* ctx, jsrt_http_message_t* message);
 
+// Install the standard Response body methods (text, json, arrayBuffer, blob,
+// clone) and the read-only `bodyUsed` getter on a Response-like JS object.
+// The object is expected to already have `_body_buffer` (ArrayBuffer),
+// `_bodyUsed` (bool) and `headers` properties set.
+void jsrt_response_install_methods(JSContext* ctx, JSValue obj);
+
 #ifdef __cplusplus
 }
 #endif

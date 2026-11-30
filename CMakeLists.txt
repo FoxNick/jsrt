@@ -4,6 +4,14 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_FLAGS "-Wall -Wextra")
 set(CMAKE_CFLAGS "-Wall -Wextra")
 
+# On ARM32, the NDK forces Thumb mode which causes linker relocation errors
+# with string literals in crypto modules. Add linker flag to suppress the error.
+if(ANDROID AND ANDROID_ABI STREQUAL "armeabi-v7a")
+    # Use -Wl,--no-fatal-warnings to allow the R_ARM_CALL relocations to proceed
+    # The relocations are benign - they're just string literal address loads
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-fatal-warnings")
+endif()
+
 # Feature test macros for POSIX extensions (preadv/pwritev, LLONG_MAX, etc.)
 # Note: Android/Bionic requires _GNU_SOURCE for preadv/pwritev
 add_definitions(-D_GNU_SOURCE -D_DEFAULT_SOURCE)
@@ -18,9 +26,6 @@ endif()
 if(NOT EXISTS "${CMAKE_SOURCE_DIR}/deps/llhttp/package.json")
     message(FATAL_ERROR "Git submodules are not initialized. Please run: git submodule update --init --recursive")
 endif()
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/deps/wamr/CMakeLists.txt")
-    message(FATAL_ERROR "Git submodules are not initialized. Please run: git submodule update --init --recursive")
-endif()
 if(NOT EXISTS "${CMAKE_SOURCE_DIR}/deps/zlib/zlib.h")
     message(FATAL_ERROR "Git submodules are not initialized. Please run: git submodule update --init --recursive")
 endif()
@@ -29,6 +34,39 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     # Note: -s flag is obsolete in modern linkers, use strip command instead if needed
     # set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -s")
+endif()
+
+# Android optimization: -O2 + ThinLTO + static linking + aggressive size reduction
+# Enabled for Release builds when targeting Android (NDK r24+, API 21+)
+# Applies globally to all targets (quickjs, zlib, brotli, llhttp, wasm3, libuv, jsrt)
+# User-requested flags: -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--strip-all
+#   -Wl,-z,max-page-size=16384 -flto=thin -O2
+# -ffunction-sections/-fdata-sections enable --gc-sections to discard unused code.
+# -Wl,--exclude-libs,ALL hides all symbols from static deps (only jsrt exports remain).
+# -Wl,--strip-all removes all symbols/relinfo for minimal binary size.
+# -Wl,-z,max-page-size=16384 aligns to 16KB pages (Android 15+ requirement).
+if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    # -fsigned-char: AArch64 (AAPCS64) defaults to unsigned char while x86 uses
+    # signed char. QuickJS/libuv string & byte paths assume signed char on some
+    # platforms; force signed char to keep arm64 behavior byte-identical to x86.
+    # -fno-omit-frame-pointer: keep x29(FP)/x30(LR) chain so the async-signal-safe
+    # crash handler can walk frames without relying on the (often corrupted on
+    # Scudo/MTE aborts) .eh_frame_hdr unwind tables. Negligible (<2%) cost, kept
+    # as a stability/crash-diagnosis safety net.
+    # NOTE: -fno-inline was removed for the optimized release build. It was only
+    # needed while diagnosing crashes (so return-address stacks stayed stable).
+    # Inlining is now enabled so -O2 delivers normal release performance.
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -fsigned-char -fno-omit-frame-pointer -fPIC -ffunction-sections -fdata-sections")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -fsigned-char -fno-omit-frame-pointer -fPIC -ffunction-sections -fdata-sections")
+    # Keep the symbol table (--strip-debug only drops debug info, not .symtab)
+    # so backtrace_symbols_fd() in the crash handler can print function names
+    # on-device. --strip-all previously removed everything, leaving only bare
+    # addresses and making Android crashes impossible to diagnose.
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=lld -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=lld -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384")
+    message(STATUS "Android Release build (optimized): -O2 + inlining -fsigned-char + size opt + crash backtrace symbols (NDK r26, API 24+)")
+    message(STATUS "  CFLAGS: ${CMAKE_C_FLAGS}")
+    message(STATUS "  EXE LDFLAGS: ${CMAKE_EXE_LINKER_FLAGS}")
 endif()
 
 # debug flags
@@ -49,15 +87,24 @@ if(ENABLE_COVERAGE)
 endif()
 
 # Find libffi for enhanced FFI support
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-    pkg_check_modules(LIBFFI QUIET libffi)
+# Skip libffi detection when cross-compiling for Android (no libffi available in NDK)
+if(NOT ANDROID)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBFFI QUIET libffi)
+    endif()
 endif()
 
 # Optional: Enable libffi integration
 # Note: On macOS, libffi will be dynamically linked even in static builds since static libffi is not available
 # On Linux, static libffi is available through libffi-dev/libffi-devel packages
-option(ENABLE_LIBFFI "Enable libffi integration for robust FFI calling conventions" ${LIBFFI_FOUND})
+# Disabled for Android cross-compilation (libffi not available in NDK)
+if(ANDROID)
+    set(ENABLE_LIBFFI OFF CACHE BOOL "libffi disabled for Android" FORCE)
+    set(LIBFFI_FOUND FALSE)
+else()
+    option(ENABLE_LIBFFI "Enable libffi integration for robust FFI calling conventions" ${LIBFFI_FOUND})
+endif()
 
 if(JSRT_STATIC_OPENSSL AND ENABLE_LIBFFI AND LIBFFI_FOUND)
     if(APPLE)
@@ -77,7 +124,7 @@ else()
     set(FFI_LIBRARIES "")
 endif()
 
-include_directories(src deps/quickjs deps/libuv/include deps/libuv/src deps/readline deps/llhttp/build deps/wamr/core/iwasm/include deps/zlib)
+include_directories(src deps/quickjs deps/libuv/include deps/libuv/src deps/readline deps/llhttp/build deps/wasm3 deps/zlib)
 
 # Read jsrt version from VERSION file
 file(STRINGS VERSION JSRT_VERSION)
@@ -95,7 +142,9 @@ add_library(quickjs STATIC ${QUICKJS_LIB_FILES})
 file(STRINGS deps/quickjs/VERSION QUICKJS_VERSION_RAW)
 string(STRIP "${QUICKJS_VERSION_RAW}" QUICKJS_VERSION)
 message(STATUS "QUICKJS_VERSION: '${QUICKJS_VERSION}'")
-target_compile_definitions(quickjs PRIVATE CONFIG_VERSION="${QUICKJS_VERSION}" _GNU_SOURCE)
+# QJS_NO_EXT: 纯 QuickJS 核心模式——不链接 qjs_final 的 ext 扩展模块
+# (boringssl/lexbor/sqlite3/wasm3/zlib/intl/temporal)，ext 注册走空桩。
+target_compile_definitions(quickjs PRIVATE CONFIG_VERSION="${QUICKJS_VERSION}" _GNU_SOURCE QJS_NO_EXT)
 
 # In debug builds, disable the strict GC assertion that can fail with complex runtime environments
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -127,6 +176,48 @@ target_include_directories(zlib_static PUBLIC deps/zlib)
 # The zlib zconf.h checks "#if HAVE_UNISTD_H-0" so we need to set it to 1, not just define it
 target_compile_definitions(zlib_static PRIVATE _GNU_SOURCE HAVE_UNISTD_H=1)
 message(STATUS "zlib static library configured")
+
+# build brotli as static library (for Brotli compression/decompression in fetch & zlib module)
+set(BROTLI_LIB_FILES
+    deps/brotli/c/common/constants.c
+    deps/brotli/c/common/context.c
+    deps/brotli/c/common/dictionary.c
+    deps/brotli/c/common/platform.c
+    deps/brotli/c/common/shared_dictionary.c
+    deps/brotli/c/common/transform.c
+    deps/brotli/c/dec/bit_reader.c
+    deps/brotli/c/dec/decode.c
+    deps/brotli/c/dec/huffman.c
+    deps/brotli/c/dec/prefix.c
+    deps/brotli/c/dec/state.c
+    deps/brotli/c/dec/static_init.c
+    deps/brotli/c/enc/backward_references.c
+    deps/brotli/c/enc/backward_references_hq.c
+    deps/brotli/c/enc/bit_cost.c
+    deps/brotli/c/enc/block_splitter.c
+    deps/brotli/c/enc/brotli_bit_stream.c
+    deps/brotli/c/enc/cluster.c
+    deps/brotli/c/enc/command.c
+    deps/brotli/c/enc/compound_dictionary.c
+    deps/brotli/c/enc/compress_fragment.c
+    deps/brotli/c/enc/compress_fragment_two_pass.c
+    deps/brotli/c/enc/dictionary_hash.c
+    deps/brotli/c/enc/encode.c
+    deps/brotli/c/enc/encoder_dict.c
+    deps/brotli/c/enc/entropy_encode.c
+    deps/brotli/c/enc/fast_log.c
+    deps/brotli/c/enc/histogram.c
+    deps/brotli/c/enc/literal_cost.c
+    deps/brotli/c/enc/memory.c
+    deps/brotli/c/enc/metablock.c
+    deps/brotli/c/enc/static_dict.c
+    deps/brotli/c/enc/static_dict_lut.c
+    deps/brotli/c/enc/static_init.c
+    deps/brotli/c/enc/utf8_util.c
+)
+add_library(brotli_static STATIC ${BROTLI_LIB_FILES})
+target_include_directories(brotli_static PUBLIC deps/brotli/c/include)
+message(STATUS "brotli static library configured")
 
 # build qjs and qjsc, use flag -DBUILD_QJS=ON to enable
 option(BUILD_QJS "Build qjs and qjsc executable" OFF)
@@ -190,12 +281,32 @@ if(WIN32)
     include(scripts/fix-libuv-windows.cmake)
 endif()
 
-add_subdirectory(deps/libuv)
+# Build libuv
+# For Android: use the custom libuv.cmake (libuv 1.43.0 from uv.zip) which
+# includes android-ifaddrs.c and Android-specific -O2 -flto=thin optimizations.
+# For other platforms: use libuv's own CMakeLists.txt via add_subdirectory.
+if(ANDROID)
+    include(deps/libuv.cmake)
+    # The custom libuv.cmake creates target "uv" (not "uv_a")
+    if(TARGET uv)
+        message(STATUS "libuv 1.43.0 (uv.zip) configured for Android with -O2 -flto=thin")
+    endif()
+else()
+    # Disable libuv shared library for non-Android static builds
+    set(LIBUV_BUILD_SHARED OFF CACHE BOOL "Disable libuv shared" FORCE)
+    # libuv 1.43.0 uses cmake_minimum_required < 3.5; allow it with policy override
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+    add_subdirectory(deps/libuv)
+    unset(CMAKE_POLICY_VERSION_MINIMUM)
+endif()
 
 # Fix Android-specific issues: libuv needs LLONG_MAX from limits.h
 if(ANDROID)
+    if(TARGET uv)
+        target_compile_definitions(uv PRIVATE -DLLONG_MAX=9223372036854775807LL)
+    endif()
+else()
     target_compile_definitions(uv_a PRIVATE -DLLONG_MAX=9223372036854775807LL)
-    target_compile_definitions(uv PRIVATE -DLLONG_MAX=9223372036854775807LL)
 endif()
 
 # Verify and fix libuv build after configuration
@@ -216,75 +327,26 @@ if(WIN32)
     endif()
 endif()
 
-# build WAMR
-# Configure WAMR for minimal interpreter-only build
-# Let WAMR auto-detect platform (will use CMAKE_HOST_SYSTEM_NAME)
-set(WAMR_BUILD_INTERP 1)           # Enable interpreter
-set(WAMR_BUILD_AOT 0)              # Disable AOT for minimal build
-set(WAMR_BUILD_JIT 0)              # Disable JIT for minimal build
-set(WAMR_BUILD_FAST_JIT 0)         # Disable Fast JIT
-set(WAMR_BUILD_LIBC_BUILTIN 1)    # Use built-in libc subset
-set(WAMR_BUILD_LIBC_WASI 0)       # Disable WASI initially
-set(WAMR_BUILD_MINI_LOADER 1)     # Enable mini loader for smaller size
-set(WAMR_BUILD_BULK_MEMORY 1)     # Enable bulk memory operations
-set(WAMR_BUILD_MEMORY64 0)        # Disable 64-bit memory for simplicity
-set(WAMR_BUILD_MULTI_MODULE 0)    # Disable multi-module for simplicity
-set(WAMR_BUILD_SHARED_MEMORY 0)   # Disable shared memory for now
-set(WAMR_BUILD_SIMD 0)            # Disable SIMD to ensure correct assembly file selection
-set(WAMR_BUILD_INVOKE_NATIVE_GENERAL 1)  # Use C implementation instead of assembly for MinGW compatibility
-
-# Windows specific configuration for WAMR
-if(WIN32)
-    # Explicitly set WAMR platform for Windows to ensure correct assembly file selection
-    # Use CACHE FORCE to ensure this variable is available in subdirectories
-    set(WAMR_BUILD_PLATFORM "windows" CACHE STRING "WAMR build platform" FORCE)
-    message(STATUS "Windows detected: Setting WAMR_BUILD_PLATFORM to 'windows'")
-    
-    # Explicitly set WAMR target architecture for correct invokeNative selection
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-        set(WAMR_BUILD_TARGET "X86_64" CACHE STRING "WAMR build target" FORCE)
-        message(STATUS "64-bit Windows: Setting WAMR_BUILD_TARGET to 'X86_64'")
-    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
-        set(WAMR_BUILD_TARGET "X86_32" CACHE STRING "WAMR build target" FORCE)
-        message(STATUS "32-bit Windows: Setting WAMR_BUILD_TARGET to 'X86_32'")
-    endif()
-    
-    # Ensure MINGW variable is set for MinGW builds
-    # WAMR relies on this variable to select the correct assembly files
-    # Use CACHE FORCE to ensure this propagates to subdirectories
-    if(NOT MSVC AND (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES ".*[Mm]ingw.*"))
-        set(MINGW TRUE CACHE BOOL "MinGW build detected" FORCE)
-        message(STATUS "MinGW detected: Setting MINGW variable for WAMR assembly file selection")
-    endif()
-    
-    if(NOT MSVC)
-        # For MinGW builds, disable hardware bound checking to avoid MSVC-specific __try/__except
-        # MinGW doesn't support structured exception handling, only MSVC does
-        set(WAMR_DISABLE_HW_BOUND_CHECK 1)
-        message(STATUS "MinGW detected: Disabling WAMR hardware bound checking to avoid MSVC-specific SEH")
-    endif()
-
-    add_subdirectory(deps/wamr)
-endif()
-
-# For non-Windows platforms, add WAMR with default settings
-if(NOT WIN32)
-    add_subdirectory(deps/wamr)
-endif()
-
-# Fix WAMR link libraries for Windows
-# WAMR unconditionally links -ldl which doesn't exist on Windows
-if(WIN32)
-    # Get current link libraries from vmlib target
-    get_target_property(WAMR_LINK_LIBS vmlib INTERFACE_LINK_LIBRARIES)
-    if(WAMR_LINK_LIBS)
-        # Remove -ldl from the list
-        list(REMOVE_ITEM WAMR_LINK_LIBS "-ldl")
-        # Set the cleaned link libraries back
-        set_target_properties(vmlib PROPERTIES INTERFACE_LINK_LIBRARIES "${WAMR_LINK_LIBS}")
-    endif()
-    message(STATUS "Windows detected: Removed -ldl from WAMR link libraries")
-endif()
+# build wasm3
+# wasm3 is a high-performance WebAssembly interpreter (replaces WAMR)
+set(WASM3_LIB_FILES
+    deps/wasm3/m3_core.c
+    deps/wasm3/m3_env.c
+    deps/wasm3/m3_parse.c
+    deps/wasm3/m3_compile.c
+    deps/wasm3/m3_exec.c
+    deps/wasm3/m3_function.c
+    deps/wasm3/m3_module.c
+    deps/wasm3/m3_bind.c
+    deps/wasm3/m3_code.c
+    deps/wasm3/m3_info.c
+    deps/wasm3/m3_api_libc.c
+)
+add_library(wasm3 STATIC ${WASM3_LIB_FILES})
+target_include_directories(wasm3 PUBLIC deps/wasm3)
+# wasm3 needs this define for proper platform detection
+target_compile_definitions(wasm3 PRIVATE _GNU_SOURCE)
+message(STATUS "wasm3 static library configured")
 
 # build llhttp (minimal implementation)
 # Check if llhttp generated files exist, if not, build them
@@ -470,8 +532,9 @@ target_compile_definitions(llhttp PRIVATE _GNU_SOURCE)
 # Add option for Node.js compatibility
 option(JSRT_NODE_COMPAT "Enable Node.js compatibility layer" ON)
 
-# Add option for static OpenSSL linking
-option(JSRT_STATIC_OPENSSL "Enable static OpenSSL linking instead of runtime loading" OFF)
+# Static OpenSSL linking is always enabled — no runtime dlopen/dlsym.
+option(JSRT_STATIC_OPENSSL "Enable static OpenSSL linking instead of runtime loading" ON)
+set(JSRT_STATIC_OPENSSL ON CACHE BOOL "Static OpenSSL (always on)" FORCE)
 
 # Find OpenSSL for static linking when enabled
 set(OPENSSL_LIBRARIES "")
@@ -527,19 +590,38 @@ if(JSRT_STATIC_OPENSSL)
             message(STATUS "  Crypto: ${OPENSSL_CRYPTO_STATIC}")
             message(STATUS "  Include: ${OPENSSL_INCLUDE_DIR}")
         else()
-            message(STATUS "OpenSSL static libraries not found on Windows, trying fallback...")
+            message(WARNING "OpenSSL static libraries not found on Windows, trying fallback...")
             find_package(OpenSSL QUIET)
             if(OpenSSL_FOUND)
                 message(STATUS "Using OpenSSL dynamic libraries as fallback")
                 set(OPENSSL_LIBRARIES OpenSSL::Crypto OpenSSL::SSL)
                 set(OPENSSL_INCLUDE_DIRS ${OPENSSL_INCLUDE_DIR})
             else()
-                message(WARNING "JSRT_STATIC_OPENSSL enabled but OpenSSL not found - falling back to dynamic loading")
-                set(JSRT_STATIC_OPENSSL OFF)
+                message(FATAL_ERROR "JSRT_STATIC_OPENSSL enabled but OpenSSL not found")
             endif()
         endif()
     else()
-        # Unix/Linux/macOS static linking (existing logic)
+        # Unix/Linux/macOS/Android static linking
+        # For Android cross-compilation, use BoringSSL (Google's OpenSSL fork)
+        # which is optimized for Android and smaller than OpenSSL.
+        # BoringSSL is built separately with -O2 -flto=thin for Android arm64.
+        if(ANDROID)
+            # Default to BoringSSL install directory if not specified
+            if(NOT OPENSSL_ROOT_DIR)
+                set(OPENSSL_ROOT_DIR "/data/user/work/boringssl-android" CACHE PATH "BoringSSL root directory")
+            endif()
+            # Use direct path checks instead of find_library for cross-compilation
+            if(EXISTS "${OPENSSL_ROOT_DIR}/lib/libssl.a" AND EXISTS "${OPENSSL_ROOT_DIR}/lib/libcrypto.a" AND EXISTS "${OPENSSL_ROOT_DIR}/include/openssl/ssl.h")
+                set(OPENSSL_LIBRARIES "${OPENSSL_ROOT_DIR}/lib/libssl.a" "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
+                set(OPENSSL_INCLUDE_DIRS "${OPENSSL_ROOT_DIR}/include")
+                message(STATUS "Using BoringSSL (static) for Android:")
+                message(STATUS "  SSL: ${OPENSSL_ROOT_DIR}/lib/libssl.a")
+                message(STATUS "  Crypto: ${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
+                message(STATUS "  Include: ${OPENSSL_ROOT_DIR}/include")
+            else()
+                message(FATAL_ERROR "BoringSSL/OpenSSL not found in OPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}. Build BoringSSL first.")
+            endif()
+        else()
         find_package(OpenSSL QUIET)
         if(OpenSSL_FOUND)
             message(STATUS "OpenSSL found for static linking: ${OPENSSL_VERSION}")
@@ -579,15 +661,15 @@ if(JSRT_STATIC_OPENSSL)
                 pkg_check_modules(OPENSSL_PKG QUIET openssl)
                 if(OPENSSL_PKG_FOUND)
                     message(STATUS "OpenSSL found via pkg-config for static linking")
-                    set(OPENSSL_LIBRARIES ${OPENSSL_PKG_LIBRARIES})
+                    set(OPENSSL_LIBRARIES ${OPENSSL_PKG_LDFLAGS})
                     set(OPENSSL_INCLUDE_DIRS ${OPENSSL_PKG_INCLUDE_DIRS})
                 endif()
             endif()
             
             if(NOT OPENSSL_LIBRARIES)
-                message(WARNING "JSRT_STATIC_OPENSSL enabled but OpenSSL not found - falling back to dynamic loading")
-                set(JSRT_STATIC_OPENSSL OFF)
+                message(FATAL_ERROR "JSRT_STATIC_OPENSSL enabled but OpenSSL not found")
             endif()
+        endif()
         endif()
     endif()
 endif()
@@ -690,8 +772,10 @@ elseif(APPLE)
     # libuv already handles pthread linking on Unix systems
     set(JSRT_PLATFORM_LIBS "")
 elseif(ANDROID)
-    # Android needs log library for WAMR and semaphore library for POSIX semaphores
-    set(JSRT_PLATFORM_LIBS dl m log android android-posix-semaphore)
+    # Android needs log library for logging; dl and m for dynamic linking and math
+    # Note: android-posix-semaphore is not a real NDK library; POSIX semaphores
+    # are provided by Bionic libc. libandroid is for JNI/Activity, not needed for standalone.
+    set(JSRT_PLATFORM_LIBS dl m log)
 else()
     # Linux and other Unix systems may need explicit dl and m linking
     # Note: libuv already links pthread on Unix systems, so we only add dl and m to avoid duplicates
@@ -709,36 +793,19 @@ file(GLOB_RECURSE JSRT_MODULE_FILES "src/module/*.c" "src/module/**/*.c")
 
 # URL implementation now uses modular src/url/ directory structure
 
-# For static OpenSSL builds, exclude modules that need runtime loading
-if(JSRT_STATIC_OPENSSL AND OPENSSL_LIBRARIES)
-    list(REMOVE_ITEM JSRT_CRYPTO_FILES 
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_digest.c"
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_hmac.c" 
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_kdf.c"
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_rsa.c"
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_subtle.c"
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_symmetric.c"
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_ec.c"
-        )
-    list(REMOVE_ITEM JSRT_HTTP_FILES 
-        "${CMAKE_SOURCE_DIR}/src/http/fetch.c")
-    list(REMOVE_ITEM JSRT_UTIL_FILES 
-        "${CMAKE_SOURCE_DIR}/src/util/http_client.c")
-    # Add full static implementations with unified core
-    list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_unified.c")
-    list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_setup.c")
-    list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_subtle_static.c")
-    list(APPEND JSRT_HTTP_FILES "${CMAKE_SOURCE_DIR}/src/http/fetch_static.c")
-    list(APPEND JSRT_UTIL_FILES "${CMAKE_SOURCE_DIR}/src/util/http_client_static.c")
-    message(STATUS "Static OpenSSL: Using full static implementations")
-else()
-    # For dynamic builds, exclude static-only files and add dynamic implementations
-    list(REMOVE_ITEM JSRT_CRYPTO_FILES 
-        "${CMAKE_SOURCE_DIR}/src/crypto/crypto_subtle_static.c")
-    list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_unified.c")
-    list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_setup.c")
-    message(STATUS "Dynamic OpenSSL: Using runtime loading with unified backend")
-endif()
+# Always use static OpenSSL implementations (no runtime loading)
+list(REMOVE_ITEM JSRT_CRYPTO_FILES
+    "${CMAKE_SOURCE_DIR}/src/crypto/crypto_subtle_static.c")
+list(REMOVE_ITEM JSRT_HTTP_FILES 
+    "${CMAKE_SOURCE_DIR}/src/http/fetch.c")
+list(REMOVE_ITEM JSRT_UTIL_FILES 
+    "${CMAKE_SOURCE_DIR}/src/util/http_client.c")
+# Add unified core and static HTTP implementations
+list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_unified.c")
+list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_setup.c")
+list(APPEND JSRT_HTTP_FILES "${CMAKE_SOURCE_DIR}/src/http/fetch_static.c")
+list(APPEND JSRT_UTIL_FILES "${CMAKE_SOURCE_DIR}/src/util/http_client_static.c")
+message(STATUS "Static OpenSSL: Using full static implementations")
 
 # Add Node.js compatibility sources
 set(NODE_SOURCES "")
@@ -758,16 +825,51 @@ set(JSRT_LIB_FILES
     src/jsrt.c
     src/repl.c
     src/runtime.c)
+
+# Android: libuv 1.43.0 (from uv.zip) includes android-ifaddrs.c (getifaddrs)
+# and linux-syscalls.c (uv__preadv/uv__pwritev via syscall). However,
+# fs_sync_fd.c calls preadv/pwritev directly (not through libuv), so we
+# provide weak stubs that fall back to syscall on API 21.
+if(ANDROID)
+    list(APPEND JSRT_LIB_FILES "${CMAKE_SOURCE_DIR}/src/android_ifaddrs_stub.c")
+    message(STATUS "Android: adding preadv/pwritev weak stubs for API 21")
+endif()
+
 set(JSRT_LINK_LIBS
     jsrtcore
     quickjs
     zlib_static
-    uv_a
+    brotli_static
+    )
+
+# libuv target name differs: "uv" (Android, from libuv.cmake) vs "uv_a" (other platforms)
+if(ANDROID)
+    list(APPEND JSRT_LINK_LIBS uv)
+else()
+    list(APPEND JSRT_LINK_LIBS uv_a)
+endif()
+
+list(APPEND JSRT_LINK_LIBS
     llhttp
-    vmlib
+    wasm3
     ${JSRT_PLATFORM_LIBS}
     ${FFI_LIBRARIES}
     ${OPENSSL_LIBRARIES})
+
+# BoringSSL is C++ (ssl/*.cc, crypto/*.cc); the jsrt project is C-only, so the
+# NDK toolchain does not auto-link the C++ runtime. Add libc++_static + libc++abi
+# (placed AFTER BoringSSL so the linker resolves C++ typeinfo/vtable/RTTI and
+# __cxxabiv1 base-class typeinfo symbols referenced by BoringSSL). Must come
+# after --exclude-libs,ALL still allows internal resolution (hidden != undefined).
+if(ANDROID)
+    list(APPEND JSRT_LINK_LIBS
+        ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/libc++_static.a
+        ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/libc++abi.a)
+    message(STATUS "Android: linking C++ static runtime (libc++_static + libc++abi) for BoringSSL")
+else()
+    list(APPEND JSRT_LINK_LIBS stdc++)
+    message(STATUS "Native: linking C++ runtime (libstdc++) for BoringSSL")
+endif()
 
 # Add readline libraries separately to ensure they're linked
 if(READLINE_WORKING)
@@ -784,14 +886,20 @@ target_compile_definitions(jsrtcore PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICK
 if(JSRT_NODE_COMPAT)
     target_compile_definitions(jsrtcore PRIVATE JSRT_NODE_COMPAT)
 endif()
-if(JSRT_STATIC_OPENSSL AND OPENSSL_LIBRARIES)
-    target_compile_definitions(jsrtcore PRIVATE JSRT_STATIC_OPENSSL)
-    target_include_directories(jsrtcore PRIVATE ${OPENSSL_INCLUDE_DIRS})
-endif()
-target_link_libraries(jsrtcore PRIVATE readline)
-add_executable(jsrt src/main.c src/build.c)
+# Always define JSRT_STATIC_OPENSSL and include OpenSSL headers
+target_compile_definitions(jsrtcore PRIVATE JSRT_STATIC_OPENSSL)
+target_include_directories(jsrtcore PRIVATE ${OPENSSL_INCLUDE_DIRS})
+# Link brotli/zlib statically so their PUBLIC include directories
+# (deps/brotli/c/include) are visible when compiling jsrtcore sources
+# (parser.c, zlib_*.c) that #include <brotli/decode.h> / <zlib.h>.
+target_link_libraries(jsrtcore PRIVATE readline brotli_static zlib_static)
+add_executable(jsrt src/main.c src/build.c free_guard.c)
 target_compile_definitions(jsrt PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
 target_link_libraries(jsrt ${JSRT_LINK_LIBS})
+if(ANDROID)
+    target_link_options(jsrt PRIVATE -Wl,--wrap=free -Wl,--wrap=realloc)
+    message(STATUS "free_guard: --wrap=free --wrap=realloc enabled")
+endif()
 
 # build jsrt tests using individual jsrt runs
 enable_testing()

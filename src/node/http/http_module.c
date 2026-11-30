@@ -23,8 +23,13 @@ void setup_event_emitter_inheritance(JSContext* ctx, JSValue obj) {
         // Set up proper prototype chain
         JS_SetPrototype(ctx, obj, prototype);
 
-        // Copy EventEmitter methods
-        const char* methods[] = {"on", "emit", "once", "removeListener", "removeAllListeners", "listenerCount", NULL};
+        // Copy ALL EventEmitter methods (must match EventEmitter.prototype in node_events.c)
+        const char* methods[] = {
+          "on", "addListener", "emit", "once", "removeListener", "off",
+          "removeAllListeners", "listenerCount", "prependListener",
+          "prependOnceListener", "eventNames", "listeners", "rawListeners",
+          "setMaxListeners", "getMaxListeners", NULL
+        };
         for (int i = 0; methods[i]; i++) {
           JSValue method = JS_GetPropertyStr(ctx, prototype, methods[i]);
           if (JS_IsFunction(ctx, method)) {
@@ -163,16 +168,36 @@ static JSValue http_client_socket_data_handler(JSContext* ctx, JSValueConst this
   JSRT_Debug_Truncated("[debug] client handler req=%p argc=%d\n", client_req, argc);
 
   // Parse received data with llhttp
+  // Handle ArrayBuffer (primary - socket emits ArrayBuffer for binary-safe transfer)
   size_t data_len;
   uint8_t* data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
   if (data) {
     llhttp_execute(&client_req->parser, (const char*)data, data_len);
   } else {
-    // Try to get string data
-    const char* str_data = JS_ToCString(ctx, argv[0]);
-    if (str_data) {
-      llhttp_execute(&client_req->parser, str_data, strlen(str_data));
-      JS_FreeCString(ctx, str_data);
+    // Try TypedArray/Buffer (.buffer property)
+    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
+    if (!JS_IsUndefined(buf_val)) {
+      data = JS_GetArrayBuffer(ctx, &data_len, buf_val);
+      if (data) {
+        JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
+        JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
+        int32_t offset = 0, length = data_len;
+        JS_ToInt32(ctx, &offset, byte_offset);
+        JS_ToInt32(ctx, &length, byte_length);
+        llhttp_execute(&client_req->parser, (const char*)(data + offset), length);
+        JS_FreeValue(ctx, byte_offset);
+        JS_FreeValue(ctx, byte_length);
+      }
+      JS_FreeValue(ctx, buf_val);
+    }
+
+    if (!data) {
+      // Fall back to string conversion (use JS_ToCStringLen for binary safety)
+      const char* str_data = JS_ToCStringLen(ctx, &data_len, argv[0]);
+      if (str_data) {
+        llhttp_execute(&client_req->parser, str_data, data_len);
+        JS_FreeCString(ctx, str_data);
+      }
     }
   }
 
@@ -493,7 +518,20 @@ JSValue js_http_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueCons
 
 // HTTP Agent constructor for connection pooling
 JSValue js_http_agent_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
-  JSValue agent = JS_NewObject(ctx);
+  JSValue agent;
+
+  // For ES6 class inheritance: use new_target's prototype
+  if (JS_IsObject(new_target)) {
+    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    if (JS_IsObject(proto)) {
+      agent = JS_NewObjectProto(ctx, proto);
+    } else {
+      agent = JS_NewObject(ctx);
+    }
+    JS_FreeValue(ctx, proto);
+  } else {
+    agent = JS_NewObject(ctx);
+  }
 
   // Set default properties
   JS_SetPropertyStr(ctx, agent, "maxSockets", JS_NewInt32(ctx, 5));
@@ -574,8 +612,10 @@ JSValue JSRT_InitNodeHttp(JSContext* ctx) {
   JS_SetPropertyStr(ctx, http_module, "get", JS_NewCFunction(ctx, js_http_get, "get", 3));
 
   // HTTP Agent class with connection pooling
-  JS_SetPropertyStr(ctx, http_module, "Agent",
-                    JS_NewCFunction2(ctx, js_http_agent_constructor, "Agent", 1, JS_CFUNC_constructor, 0));
+  JSValue agent_ctor = JS_NewCFunction2(ctx, js_http_agent_constructor, "Agent", 1, JS_CFUNC_constructor, 0);
+  JSValue agent_proto = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, agent_ctor, "prototype", agent_proto);
+  JS_SetPropertyStr(ctx, http_module, "Agent", agent_ctor);
 
   // Create prototypes for constructors (required for Object.create() and inheritance)
   JSValue server_proto = JS_NewObject(ctx);

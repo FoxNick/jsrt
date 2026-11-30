@@ -469,22 +469,38 @@ int is_relative_url(const char* cleaned_url, const char* base) {
   }
 
   // Check if URL has a valid scheme and authority (://) - these are absolute
-  char* authority_pattern = strstr(cleaned_url, "://");
-  if (authority_pattern) {
-    // Check if there's a valid scheme before the "://"
-    // A valid scheme must start with a letter and be at the beginning of the URL
-    if (authority_pattern > cleaned_url &&
-        ((cleaned_url[0] >= 'a' && cleaned_url[0] <= 'z') || (cleaned_url[0] >= 'A' && cleaned_url[0] <= 'Z'))) {
-      // Valid scheme found before "://", treat as absolute
+  // WHATWG URL spec: a scheme is the part before the first ':'. It must start
+  // with an ASCII letter, followed by ASCII letters/digits/+/-/. only.
+  // If the part before ':' contains other characters (e.g. '|', Chinese, '/'),
+  // it is NOT a scheme and the URL must be treated as relative (path).
+  // Bug fix: previously we used strstr(cleaned_url, "://") and only checked the
+  // first character. This caused URLs like "电视剧||标题||https://tv.cctv/123"
+  // to be misclassified as absolute (because strstr found "://" inside "https://"
+  // and cleaned_url[0] was not '<'), leading to Invalid URL. The correct approach
+  // is to find the first ':' and validate the entire prefix as a scheme.
+  char* first_colon = strchr(cleaned_url, ':');
+  if (first_colon) {
+    // Validate the prefix before the first ':' as a scheme
+    size_t prefix_len = first_colon - cleaned_url;
+    int is_valid_scheme = (prefix_len > 0 &&
+        ((cleaned_url[0] >= 'a' && cleaned_url[0] <= 'z') ||
+         (cleaned_url[0] >= 'A' && cleaned_url[0] <= 'Z')));
+    if (is_valid_scheme) {
+      for (size_t i = 1; i < prefix_len; i++) {
+        char c = cleaned_url[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) {
+          is_valid_scheme = 0;
+          break;
+        }
+      }
+    }
+    if (is_valid_scheme) {
+      // Valid scheme found before ':', treat as absolute
       return 0;
     }
-    // "://" found but no valid scheme - this is still likely an absolute URL attempt
-    // that should be parsed as absolute (and will fail during hostname validation)
-    // Only treat as relative if it clearly doesn't look like a malformed absolute URL
-    if (cleaned_url[0] != '<') {
-      return 0;  // Treat as absolute (likely malformed, will fail validation)
-    }
-    // URLs starting with '<' followed by "://" are treated as relative
+    // No valid scheme before first ':' - fall through to relative URL checks.
+    // This handles paths containing ':' (e.g. "a||b:c", "电视剧||...||https://...").
   }
 
   // If we have a base URL, check for special relative URL patterns
@@ -511,8 +527,29 @@ int is_relative_url(const char* cleaned_url, const char* base) {
         ((cleaned_url[0] >= 'a' && cleaned_url[0] <= 'z') || (cleaned_url[0] >= 'A' && cleaned_url[0] <= 'Z'))) {
       for (const char* p = cleaned_url; *p; p++) {
         if (*p == ':') {
-          // Found a scheme, extract it to check if it's special
+          // Found a ':', extract the prefix to check if it's a valid scheme.
+          // WHATWG URL spec: scheme must start with ASCII letter, followed by
+          // ASCII letters/digits/+/-/. only. If the prefix contains any other
+          // character (e.g. '|', '/', space, Chinese), it is NOT a scheme and
+          // the URL must be treated as relative (path containing ':').
+          // Bug fix: previously this code unconditionally treated any prefix
+          // before ':' as a scheme, causing URLs like "a||b:c" or
+          // "x||https://..." to be misclassified as absolute URLs and fail.
           size_t scheme_len = p - cleaned_url;
+          int scheme_is_valid = 1;
+          for (size_t i = 1; i < scheme_len; i++) {
+            char c = cleaned_url[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) {
+              scheme_is_valid = 0;
+              break;
+            }
+          }
+          if (!scheme_is_valid) {
+            // The prefix before ':' is not a valid scheme (contains '|', etc.).
+            // Treat the URL as relative (path) - fall through to relative handling.
+            break;
+          }
           char* scheme = malloc(scheme_len + 2);  // +1 for ':', +1 for '\0'
           strncpy(scheme, cleaned_url, scheme_len);
           scheme[scheme_len] = ':';

@@ -2,7 +2,6 @@
 #include <quickjs.h>
 
 // Only compile static OpenSSL implementation when OpenSSL is available
-#ifdef JSRT_STATIC_OPENSSL
 #include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -3929,88 +3928,3 @@ void JSRT_SetupSubtleCrypto(JSRT_Runtime* rt) {
   // No additional setup needed for static mode
   JSRT_Debug("JSRT_SetupSubtleCrypto: static OpenSSL mode initialized");
 }
-
-#else  // !JSRT_STATIC_OPENSSL
-
-// Fallback implementations when OpenSSL is not available
-#include "../util/debug.h"
-#include "crypto_subtle.h"
-
-// Forward declarations for stub implementations
-static JSValue jsrt_crypto_getRandomValues_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-static JSValue jsrt_crypto_randomUUID_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-
-// Stub implementations for when OpenSSL is not available
-JSValue jsrt_subtle_digest(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.digest not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.encrypt not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.decrypt not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.sign not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.verify not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_generateKey(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.generateKey not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_importKey(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.importKey not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_exportKey(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.exportKey not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_deriveKey(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.deriveKey not available (OpenSSL not found)");
-}
-
-JSValue jsrt_subtle_deriveBits(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.subtle.deriveBits not available (OpenSSL not found)");
-}
-
-// Create SubtleCrypto object (stub version)
-JSValue JSRT_CreateSubtleCrypto(JSContext* ctx) {
-  JSValue subtle = JS_NewObject(ctx);
-
-  // Add methods (all will throw errors)
-  JS_SetPropertyStr(ctx, subtle, "digest", JS_NewCFunction(ctx, jsrt_subtle_digest, "digest", 2));
-  JS_SetPropertyStr(ctx, subtle, "encrypt", JS_NewCFunction(ctx, jsrt_subtle_encrypt, "encrypt", 3));
-  JS_SetPropertyStr(ctx, subtle, "decrypt", JS_NewCFunction(ctx, jsrt_subtle_decrypt, "decrypt", 3));
-  JS_SetPropertyStr(ctx, subtle, "sign", JS_NewCFunction(ctx, jsrt_subtle_sign, "sign", 3));
-  JS_SetPropertyStr(ctx, subtle, "verify", JS_NewCFunction(ctx, jsrt_subtle_verify, "verify", 4));
-  JS_SetPropertyStr(ctx, subtle, "generateKey", JS_NewCFunction(ctx, jsrt_subtle_generateKey, "generateKey", 3));
-  JS_SetPropertyStr(ctx, subtle, "importKey", JS_NewCFunction(ctx, jsrt_subtle_importKey, "importKey", 5));
-  JS_SetPropertyStr(ctx, subtle, "exportKey", JS_NewCFunction(ctx, jsrt_subtle_exportKey, "exportKey", 2));
-  JS_SetPropertyStr(ctx, subtle, "deriveKey", JS_NewCFunction(ctx, jsrt_subtle_deriveKey, "deriveKey", 5));
-  JS_SetPropertyStr(ctx, subtle, "deriveBits", JS_NewCFunction(ctx, jsrt_subtle_deriveBits, "deriveBits", 3));
-
-  return subtle;
-}
-
-void JSRT_SetupSubtleCrypto(JSRT_Runtime* rt) {
-  JSRT_Debug("JSRT_SetupSubtleCrypto: OpenSSL not available - crypto functions disabled");
-}
-
-// Stub implementations for crypto functions
-static JSValue jsrt_crypto_getRandomValues_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.getRandomValues not available (OpenSSL not found)");
-}
-
-static JSValue jsrt_crypto_randomUUID_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "crypto.randomUUID not available (OpenSSL not found)");
-}
-
-#endif  // JSRT_STATIC_OPENSSL

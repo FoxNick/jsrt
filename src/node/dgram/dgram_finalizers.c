@@ -28,10 +28,14 @@ void dgram_socket_close_callback(uv_handle_t* handle) {
       socket->multicast_interface = NULL;
     }
 
-    // Free the socket object reference
+    // Clear the JS object's opaque BEFORE freeing the socket and before
+    // dropping our reference. Otherwise a still-live JS Socket object keeps
+    // a dangling opaque pointer; a later GC finalizer would dereference it.
     if (!JS_IsUndefined(socket->socket_obj)) {
-      JS_FreeValue(socket->ctx, socket->socket_obj);
+      JS_SetOpaque(socket->socket_obj, NULL);
+      JSValue obj = socket->socket_obj;
       socket->socket_obj = JS_UNDEFINED;
+      JS_FreeValue(socket->ctx, obj);
     }
 
     // Free the socket structure itself

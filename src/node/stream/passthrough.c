@@ -40,7 +40,7 @@ JSValue js_passthrough_constructor(JSContext* ctx, JSValueConst new_target, int 
   return obj;
 }
 
-// PassThrough.prototype.write (pass data through)
+// PassThrough.prototype.write (pass data through to readable side)
 static JSValue js_passthrough_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSStreamData* stream = js_stream_get_data(ctx, this_val, js_passthrough_class_id);
   if (!stream) {
@@ -51,21 +51,29 @@ static JSValue js_passthrough_write(JSContext* ctx, JSValueConst this_val, int a
     return JS_NewBool(ctx, false);
   }
 
-  if (!stream->writable) {
-    return JS_ThrowTypeError(ctx, "Cannot write to stream");
+  if (stream->writable_ended) {
+    return JS_ThrowTypeError(ctx, "write after end");
   }
 
-  // In PassThrough, written data becomes readable
-  JSValue chunk = argv[0];
-
-  // Add to buffer
-  if (stream->buffer_size >= stream->buffer_capacity) {
-    stream->buffer_capacity *= 2;
-    stream->buffered_data = realloc(stream->buffered_data, sizeof(JSValue) * stream->buffer_capacity);
+  // In PassThrough, written data should be pushed to the readable side
+  // Use the push() method from the prototype chain (Readable.push)
+  // This will handle flowing mode and emit 'data' events
+  JSValue push_method = JS_GetPropertyStr(ctx, this_val, "push");
+  if (JS_IsFunction(ctx, push_method)) {
+    JSValue ret = JS_Call(ctx, push_method, this_val, argc, argv);
+    JS_FreeValue(ctx, ret);
+  } else {
+    // Fallback: directly buffer if push not available
+    JSValue chunk = argv[0];
+    if (stream->buffer_size >= stream->buffer_capacity) {
+      stream->buffer_capacity *= 2;
+      stream->buffered_data = realloc(stream->buffered_data, sizeof(JSValue) * stream->buffer_capacity);
+    }
+    stream->buffered_data[stream->buffer_size++] = JS_DupValue(ctx, chunk);
   }
+  JS_FreeValue(ctx, push_method);
 
-  stream->buffered_data[stream->buffer_size++] = JS_DupValue(ctx, chunk);
-
+  // Emit 'drain' if needed
   return JS_NewBool(ctx, true);
 }
 
@@ -123,7 +131,7 @@ static JSValue js_passthrough_push(JSContext* ctx, JSValueConst this_val, int ar
 // Initialize PassThrough prototype with all methods
 void js_passthrough_init_prototype(JSContext* ctx, JSValue passthrough_proto) {
   JS_SetPropertyStr(ctx, passthrough_proto, "read", JS_NewCFunction(ctx, js_passthrough_read, "read", 0));
-  JS_SetPropertyStr(ctx, passthrough_proto, "push", JS_NewCFunction(ctx, js_passthrough_push, "push", 1));
+  // Don't override push - inherit from Readable prototype
   JS_SetPropertyStr(ctx, passthrough_proto, "write", JS_NewCFunction(ctx, js_passthrough_write, "write", 1));
   // Note: end() is shared with Writable, added in stream.c
 }

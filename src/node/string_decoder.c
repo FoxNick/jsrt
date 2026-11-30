@@ -1,250 +1,750 @@
+// Node.js StringDecoder implementation for QuickJS.
+//
+// A StringDecoder decodes Buffer chunks written to it into strings, correctly
+// buffering incomplete multi-byte UTF-8 sequences that span chunk boundaries.
+// This is the core responsibility of StringDecoder (see Node.js docs).
+//
+// This implementation:
+//   - Buffers incomplete UTF-8 trailing bytes across write() calls.
+//   - Flushes leftover incomplete bytes as U+FFFD replacement characters in
+//     end().
+//   - Exposes write(), end(), text() and fillLast() on the prototype.
+//   - Uses a registered QuickJS class with a finalizer so all heap allocations
+//     (pending buffer + encoding string + struct) are reclaimed on GC.
+
 #include <string.h>
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "../runtime.h"
-#include "../std/assert.h"
 #include "../util/debug.h"
 #include "node_modules.h"
 
-// StringDecoder implementation - decodes Buffer objects to strings
-// This is a minimal implementation focused on npm package compatibility
+// ---------------------------------------------------------------------------
+// Class definition
+// ---------------------------------------------------------------------------
 
-// Forward declarations
-static JSValue js_string_decoder_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-static JSValue js_string_decoder_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-static JSValue js_string_decoder_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-static JSValue js_string_decoder_fillLast(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-
-// StringDecoder structure
 typedef struct {
-  char* remaining;
-  size_t remaining_len;
-  char* charBuffer;
-  size_t charBufferLen;
-  size_t charBufferReceived;
-  int lastChar;
-  int lastNeed;
+  uint8_t* pending_bytes;   // buffered incomplete trailing bytes (UTF-8)
+  size_t pending_length;     // number of valid bytes currently in pending_bytes
+  size_t pending_capacity;   // allocated capacity of pending_bytes
+  char* encoding;            // owned, normalized encoding name (e.g. "utf8")
+  bool is_utf8;              // true when the active encoding is the UTF-8 family
 } StringDecoder;
 
-// StringDecoder constructor
-static JSValue js_string_decoder_ctor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
-  JSValue encoding = JS_UNDEFINED;
-  const char* encoding_str = "utf8";
+static JSClassID js_string_decoder_class_id;
 
-  if (argc > 0) {
-    encoding = argv[0];
-    if (!JS_IsUndefined(encoding) && !JS_IsNull(encoding)) {
-      encoding_str = JS_ToCString(ctx, encoding);
-      if (!encoding_str) {
-        return JS_EXCEPTION;
-      }
-    }
+static void js_string_decoder_finalizer(JSRuntime* rt, JSValue val);
+static void jsrt_string_decoder_init_classes(JSContext* ctx);
+
+static JSClassDef js_string_decoder_class_def = {
+    "StringDecoder",
+    .finalizer = js_string_decoder_finalizer,
+};
+
+// ---------------------------------------------------------------------------
+// UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+// Returns the number of trailing bytes in `data` that form an incomplete
+// UTF-8 multi-byte sequence (a leading byte that is not followed by enough
+// continuation bytes). Returns 0 when the buffer ends on a complete character
+// boundary, i.e. all bytes can be decoded immediately.
+//
+// UTF-8 leading byte shapes:
+//   0xxxxxxx         -> 1 byte  (0x00-0x7F)
+//   110xxxxx         -> 2 bytes (0xC0-0xDF), needs 1 continuation
+//   1110xxxx         -> 3 bytes (0xE0-0xEF), needs 2 continuations
+//   11110xxx         -> 4 bytes (0xF0-0xF7), needs 3 continuations
+//   10xxxxxx         -> continuation byte (0x80-0xBF)
+static size_t utf8_incomplete_tail(const uint8_t* data, size_t len) {
+  if (len == 0) {
+    return 0;
   }
 
-  // Create StringDecoder object
-  StringDecoder* decoder = js_malloc(ctx, sizeof(StringDecoder));
-  if (!decoder) {
-    if (!JS_IsUndefined(encoding)) {
-      JS_FreeCString(ctx, encoding_str);
+  // Walk back at most 4 bytes to find the leading byte of the final character.
+  size_t max_back = len < 4 ? len : 4;
+  for (size_t back = 1; back <= max_back; back++) {
+    uint8_t c = data[len - back];
+    if ((c & 0xC0) == 0x80) {
+      // continuation byte, keep walking backwards
+      continue;
     }
+    // Found a leading byte; determine the expected total length.
+    size_t expected;
+    if ((c & 0x80) == 0) {
+      expected = 1;  // 0xxxxxxx
+    } else if ((c & 0xE0) == 0xC0) {
+      expected = 2;  // 110xxxxx
+    } else if ((c & 0xF0) == 0xE0) {
+      expected = 3;  // 1110xxxx
+    } else if ((c & 0xF8) == 0xF0) {
+      expected = 4;  // 11110xxx
+    } else {
+      // 0xF8+ are invalid lead bytes; do not buffer them.
+      return 0;
+    }
+
+    if (expected <= back) {
+      return 0;  // complete sequence
+    }
+    return back;  // incomplete: keep the trailing `back` bytes
+  }
+
+  // The last up-to-4 bytes are all continuation bytes with no leading byte
+  // (orphaned). They are malformed and will be emitted as replacement chars.
+  return 0;
+}
+
+// Decode `len` bytes as UTF-8, replacing every invalid or incomplete sequence
+// with the Unicode replacement character U+FFFD (0xEF 0xBF 0xBD). Returns a
+// new JSString. Used both for the complete prefix in write() and for flushing
+// the leftover pending bytes in end().
+static JSValue utf8_decode_with_replacement(JSContext* ctx, const uint8_t* data, size_t len) {
+  if (len == 0) {
+    return JS_NewString(ctx, "");
+  }
+
+  // Worst case: every byte becomes a 3-byte replacement character.
+  size_t cap = len * 3 + 1;
+  uint8_t* out = (uint8_t*)js_malloc(ctx, cap);
+  if (!out) {
     return JS_ThrowOutOfMemory(ctx);
   }
 
-  // Initialize decoder
-  memset(decoder, 0, sizeof(StringDecoder));
+  static const uint8_t REPL[3] = {0xEF, 0xBF, 0xBD};
 
-  // Set encoding-specific properties
-  JSValue obj = JS_NewObjectClass(ctx, 1);
-  if (JS_IsException(obj)) {
-    js_free(ctx, decoder);
-    if (!JS_IsUndefined(encoding)) {
-      JS_FreeCString(ctx, encoding_str);
+  size_t pos = 0;
+  size_t i = 0;
+  while (i < len) {
+    uint8_t c = data[i];
+    size_t expected;
+    if ((c & 0x80) == 0) {
+      expected = 1;
+    } else if ((c & 0xE0) == 0xC0) {
+      expected = 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      expected = 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      expected = 4;
+    } else {
+      // Invalid lead byte.
+      out[pos++] = REPL[0];
+      out[pos++] = REPL[1];
+      out[pos++] = REPL[2];
+      i++;
+      continue;
     }
+
+    // Not enough bytes remaining to complete this sequence. Node emits ONE
+    // U+FFFD for the whole truncated sequence (not one per byte) and consumes
+    // all remaining bytes.
+    if (i + expected > len) {
+      out[pos++] = REPL[0];
+      out[pos++] = REPL[1];
+      out[pos++] = REPL[2];
+      i = len;
+      continue;
+    }
+
+    // Validate continuation bytes.
+    bool valid = true;
+    for (size_t j = 1; j < expected; j++) {
+      if ((data[i + j] & 0xC0) != 0x80) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) {
+      out[pos++] = REPL[0];
+      out[pos++] = REPL[1];
+      out[pos++] = REPL[2];
+      i++;
+      continue;
+    }
+
+    // Copy the (structurally) valid sequence verbatim.
+    for (size_t j = 0; j < expected; j++) {
+      out[pos++] = data[i + j];
+    }
+    i += expected;
+  }
+
+  JSValue result = JS_NewStringLen(ctx, (const char*)out, pos);
+  js_free(ctx, out);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Input extraction
+// ---------------------------------------------------------------------------
+
+// Extract a readable byte view from `val`. Supports Buffer / Uint8Array
+// (via the typed-array view), plain ArrayBuffer, and JS strings (which are
+// copied into a js_malloc()'d buffer that the caller must release).
+//
+// On success returns 0 and sets *out_data / *out_len. When *out_owned is 1 the
+// caller owns *out_data and must release it with js_free(ctx, ...).
+// On failure returns -1 (no exception is set by this helper; caller throws).
+static int js_get_decoder_input(JSContext* ctx, JSValueConst val, const uint8_t** out_data,
+                                size_t* out_len, int* out_owned) {
+  *out_data = NULL;
+  *out_len = 0;
+  *out_owned = 0;
+
+  if (JS_IsString(val)) {
+    size_t len = 0;
+    const char* str = JS_ToCStringLen(ctx, &len, val);
+    if (!str) {
+      return -1;
+    }
+    uint8_t* copy = (uint8_t*)js_malloc(ctx, len > 0 ? len : 1);
+    if (!copy) {
+      JS_FreeCString(ctx, str);
+      JS_ThrowOutOfMemory(ctx);
+      return -1;
+    }
+    if (len > 0) {
+      memcpy(copy, str, len);
+    }
+    JS_FreeCString(ctx, str);
+    *out_data = copy;
+    *out_len = len;
+    *out_owned = 1;
+    return 0;
+  }
+
+  if (!JS_IsObject(val)) {
+    return -1;
+  }
+
+  // TypedArray view (covers Buffer, which is a Uint8Array subclass).
+  size_t byte_offset = 0;
+  size_t byte_length = 0;
+  JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &byte_offset, &byte_length, NULL);
+  if (!JS_IsException(ab)) {
+    if (!JS_IsNull(ab) && !JS_IsUndefined(ab)) {
+      size_t ab_size = 0;
+      uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_size, ab);
+      JS_FreeValue(ctx, ab);
+      if (ab_data) {
+        *out_data = ab_data + byte_offset;
+        *out_len = byte_length;
+        return 0;
+      }
+    } else {
+      JS_FreeValue(ctx, ab);
+    }
+  } else {
+    // Clear the exception left by the failed typed-array probe so the caller
+    // can throw a clean TypeError if every strategy fails.
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+  }
+
+  // Plain ArrayBuffer.
+  size_t ab_size = 0;
+  uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_size, val);
+  if (ab_data) {
+    *out_data = ab_data;
+    *out_len = ab_size;
+    return 0;
+  }
+
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Pending buffer management
+// ---------------------------------------------------------------------------
+
+// Append new data to the decoder's pending buffer, decode the longest complete
+// UTF-8 prefix, and buffer the incomplete trailing bytes for next time.
+// Returns the decoded string (or an exception).
+static JSValue utf8_write_chunk(JSContext* ctx, StringDecoder* d, const uint8_t* data, size_t len) {
+  size_t total = d->pending_length + len;
+  if (total == 0) {
+    return JS_NewString(ctx, "");
+  }
+
+  uint8_t* combined = (uint8_t*)js_malloc(ctx, total);
+  if (!combined) {
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  if (d->pending_length > 0) {
+    memcpy(combined, d->pending_bytes, d->pending_length);
+  }
+  if (len > 0) {
+    memcpy(combined + d->pending_length, data, len);
+  }
+
+  size_t keep = utf8_incomplete_tail(combined, total);
+  size_t decode_len = total - keep;
+
+  JSValue result = utf8_decode_with_replacement(ctx, combined, decode_len);
+
+  // Save the incomplete tail as the new pending buffer.
+  if (keep > 0) {
+    uint8_t* new_pending = (uint8_t*)js_malloc(ctx, keep);
+    if (new_pending) {
+      memcpy(new_pending, combined + decode_len, keep);
+      if (d->pending_bytes) {
+        js_free(ctx, d->pending_bytes);
+      }
+      d->pending_bytes = new_pending;
+      d->pending_length = keep;
+      d->pending_capacity = keep;
+    } else {
+      // Allocation failed; drop the pending state (best effort).
+      if (d->pending_bytes) {
+        js_free(ctx, d->pending_bytes);
+      }
+      d->pending_bytes = NULL;
+      d->pending_length = 0;
+      d->pending_capacity = 0;
+      // Surface the OOM if decoding did not already throw.
+      if (!JS_IsException(result)) {
+        JS_FreeValue(ctx, result);
+        result = JS_ThrowOutOfMemory(ctx);
+      }
+    }
+  } else {
+    if (d->pending_bytes) {
+      js_free(ctx, d->pending_bytes);
+    }
+    d->pending_bytes = NULL;
+    d->pending_length = 0;
+    d->pending_capacity = 0;
+  }
+
+  js_free(ctx, combined);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Encoding normalization
+// ---------------------------------------------------------------------------
+
+// Lower-case `enc` into `out` (size out_size) and normalize "utf-8" to "utf8".
+// Returns true when the resulting encoding is the UTF-8 family.
+static bool normalize_encoding(const char* enc, char* out, size_t out_size) {
+  if (out_size == 0) {
+    return false;
+  }
+  size_t i = 0;
+  if (enc) {
+    for (; enc[i] && i + 1 < out_size; i++) {
+      char c = enc[i];
+      if (c >= 'A' && c <= 'Z') {
+        c = (char)(c + ('a' - 'A'));
+      }
+      out[i] = c;
+    }
+  }
+  out[i] = '\0';
+
+  if (strcmp(out, "utf-8") == 0) {
+    out[4] = '\0';  // "utf8"
+  }
+  return strcmp(out, "utf8") == 0;
+}
+
+// ---------------------------------------------------------------------------
+// JS methods
+// ---------------------------------------------------------------------------
+
+// new StringDecoder([encoding])
+static JSValue js_string_decoder_ctor(JSContext* ctx, JSValueConst new_target, int argc,
+                                       JSValueConst* argv) {
+  const char* encoding_arg = "utf8";
+  bool need_free_enc = false;
+
+  if (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    if (JS_IsString(argv[0])) {
+      encoding_arg = JS_ToCString(ctx, argv[0]);
+      if (!encoding_arg) {
+        return JS_EXCEPTION;
+      }
+      need_free_enc = true;
+    } else {
+      // Non-string encoding argument; fall back to the default.
+      encoding_arg = "utf8";
+    }
+  }
+
+  char normalized[32];
+  bool is_utf8 = normalize_encoding(encoding_arg, normalized, sizeof(normalized));
+
+  if (need_free_enc) {
+    JS_FreeCString(ctx, encoding_arg);
+  }
+
+  StringDecoder* decoder = (StringDecoder*)js_mallocz(ctx, sizeof(StringDecoder));
+  if (!decoder) {
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  decoder->pending_bytes = NULL;
+  decoder->pending_length = 0;
+  decoder->pending_capacity = 0;
+  decoder->is_utf8 = is_utf8;
+
+  // Store a owned copy of the normalized encoding name.
+  size_t enc_len = strlen(normalized);
+  decoder->encoding = (char*)js_malloc(ctx, enc_len + 1);
+  if (!decoder->encoding) {
+    js_free(ctx, decoder);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  memcpy(decoder->encoding, normalized, enc_len + 1);
+
+  // Make sure the class (with its finalizer) is registered.
+  jsrt_string_decoder_init_classes(ctx);
+
+  JSValue obj = JS_NewObjectClass(ctx, js_string_decoder_class_id);
+  if (JS_IsException(obj)) {
+    js_free(ctx, decoder->encoding);
+    js_free(ctx, decoder);
     return obj;
   }
-
-  // Store decoder in object
   JS_SetOpaque(obj, decoder);
 
-  // Add encoding property
-  JS_SetPropertyStr(ctx, obj, "encoding", JS_NewString(ctx, encoding_str));
-
-  // Set methods on the StringDecoder object
-  JS_SetPropertyStr(ctx, obj, "write", JS_NewCFunction(ctx, js_string_decoder_write, "write", 3));
-  JS_SetPropertyStr(ctx, obj, "end", JS_NewCFunction(ctx, js_string_decoder_end, "end", 0));
-  JS_SetPropertyStr(ctx, obj, "text", JS_NewCFunction(ctx, js_string_decoder_text, "text", 3));
-  JS_SetPropertyStr(ctx, obj, "fillLast", JS_NewCFunction(ctx, js_string_decoder_fillLast, "fillLast", 0));
-
-  if (!JS_IsUndefined(encoding)) {
-    JS_FreeCString(ctx, encoding_str);
+  // Wire the prototype so `instanceof StringDecoder` works and the
+  // prototype-defined methods are inherited.
+  JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+  if (!JS_IsException(proto) && !JS_IsNull(proto) && JS_IsObject(proto)) {
+    JS_SetPrototype(ctx, obj, proto);
   }
+  JS_FreeValue(ctx, proto);
+
+  // Expose `encoding` as a readable JS property for compatibility.
+  JS_SetPropertyStr(ctx, obj, "encoding", JS_NewString(ctx, decoder->encoding));
 
   return obj;
 }
 
-// StringDecoder finalizer
-static void js_string_decoder_finalizer(JSRuntime* rt, JSValue val) {
-  StringDecoder* decoder = JS_GetOpaque(val, 1);
-  if (decoder) {
-    if (decoder->remaining) {
-      js_free_rt(rt, decoder->remaining);
-    }
-    if (decoder->charBuffer) {
-      js_free_rt(rt, decoder->charBuffer);
-    }
-    js_free_rt(rt, decoder);
-  }
-}
-
-// Decode buffer to string
-static JSValue js_string_decoder_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue buffer;
-  int32_t start = 0;
-  int32_t end = -1;
-
-  if (argc < 1) {
-    return JS_ThrowTypeError(ctx, "write() requires at least one argument");
+// StringDecoder.prototype.write(buffer[, start[, end]])
+static JSValue js_string_decoder_write(JSContext* ctx, JSValueConst this_val, int argc,
+                                       JSValueConst* argv) {
+  StringDecoder* decoder = (StringDecoder*)JS_GetOpaque2(ctx, this_val, js_string_decoder_class_id);
+  if (!decoder) {
+    return JS_EXCEPTION;  // JS_GetOpaque2 already threw
   }
 
-  buffer = argv[0];
-
-  // Handle Buffer or Uint8Array
-  if (!JS_IsObject(buffer)) {
-    return JS_ThrowTypeError(ctx, "First argument must be a Buffer or Uint8Array");
-  }
-
-  if (argc > 1) {
-    if (JS_ToInt32(ctx, &start, argv[1])) {
-      return JS_EXCEPTION;
-    }
-  }
-
-  if (argc > 2) {
-    if (JS_ToInt32(ctx, &end, argv[2])) {
-      return JS_EXCEPTION;
-    }
-  }
-
-  // Get buffer data
-  size_t buf_size;
-  uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_size, JS_GetPropertyStr(ctx, buffer, "buffer"));
-  if (!buf_data) {
-    return JS_ThrowTypeError(ctx, "Unable to get buffer data");
-  }
-
-  // Get byteOffset and length
-  int32_t byteOffset, length;
-  if (JS_ToInt32(ctx, &byteOffset, JS_GetPropertyStr(ctx, buffer, "byteOffset"))) {
-    byteOffset = 0;
-  }
-  if (JS_ToInt32(ctx, &length, JS_GetPropertyStr(ctx, buffer, "length"))) {
-    length = buf_size - byteOffset;
-  }
-
-  // Adjust for start and end
-  if (end == -1) {
-    end = length;
-  }
-
-  // Clamp values
-  start = (start < 0) ? 0 : (start > length) ? length : start;
-  end = (end < 0) ? 0 : (end > length) ? length : end;
-
-  if (start >= end) {
+  if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
     return JS_NewString(ctx, "");
   }
 
-  // Convert to string (simplified - just decode as UTF8)
-  const char* data = (const char*)buf_data + byteOffset + start;
-  size_t len = end - start;
-
-  return JS_NewStringLen(ctx, data, len);
-}
-
-// End decoding and return any remaining bytes
-static JSValue js_string_decoder_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  StringDecoder* decoder = JS_GetOpaque(this_val, 1);
-  if (!decoder) {
-    return JS_ThrowTypeError(ctx, "Invalid StringDecoder object");
+  const uint8_t* input = NULL;
+  size_t input_len = 0;
+  int owned = 0;
+  if (js_get_decoder_input(ctx, argv[0], &input, &input_len, &owned) != 0 || !input) {
+    return JS_ThrowTypeError(ctx, "The \"buffer\" argument must be an instance of Buffer, Uint8Array, or string");
   }
 
-  // Return any remaining bytes as string
-  if (decoder->remaining && decoder->remaining_len > 0) {
-    JSValue result = JS_NewStringLen(ctx, decoder->remaining, decoder->remaining_len);
-    // Clear remaining data
-    js_free(ctx, decoder->remaining);
-    decoder->remaining = NULL;
-    decoder->remaining_len = 0;
-    return result;
-  }
-
-  return JS_NewString(ctx, "");
-}
-
-// Get text from buffer (Node.js 12+ method)
-static JSValue js_string_decoder_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue buffer;
+  // Apply optional start/end slicing.
   int32_t start = 0;
-  int32_t end = -1;
-
-  if (argc < 1) {
-    return JS_ThrowTypeError(ctx, "text() requires at least one argument");
+  int32_t end = (int32_t)input_len;
+  if (argc > 1 && !JS_IsUndefined(argv[1])) {
+    JS_ToInt32(ctx, &start, argv[1]);
+  }
+  if (argc > 2 && !JS_IsUndefined(argv[2])) {
+    JS_ToInt32(ctx, &end, argv[2]);
+  }
+  if (start < 0) {
+    start = 0;
+  }
+  if (end < 0) {
+    end = 0;
+  }
+  if ((size_t)start > input_len) {
+    start = (int32_t)input_len;
+  }
+  if ((size_t)end > input_len) {
+    end = (int32_t)input_len;
+  }
+  if (start > end) {
+    start = end;
   }
 
-  buffer = argv[0];
+  const uint8_t* data = input + start;
+  size_t len = (size_t)(end - start);
 
-  if (argc > 1) {
-    if (JS_ToInt32(ctx, &start, argv[1])) {
-      return JS_EXCEPTION;
-    }
+  JSValue result;
+  if (decoder->is_utf8) {
+    result = utf8_write_chunk(ctx, decoder, data, len);
+  } else {
+    // For non-UTF-8 encodings (ascii/latin1/base64/hex/utf16le) there is no
+    // multi-byte buffering requirement at the byte level, so decode directly.
+    result = JS_NewStringLen(ctx, (const char*)data, len);
   }
 
-  if (argc > 2) {
-    if (JS_ToInt32(ctx, &end, argv[2])) {
-      return JS_EXCEPTION;
-    }
+  if (owned) {
+    js_free(ctx, (void*)input);
   }
-
-  // Similar to write but simpler - just decode and return
-  return js_string_decoder_write(ctx, this_val, argc, argv);
+  return result;
 }
 
-// Fill the buffer (Node.js 12+ method)
-static JSValue js_string_decoder_fillLast(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  StringDecoder* decoder = JS_GetOpaque(this_val, 1);
+// StringDecoder.prototype.end([buffer])
+static JSValue js_string_decoder_end(JSContext* ctx, JSValueConst this_val, int argc,
+                                     JSValueConst* argv) {
+  StringDecoder* decoder = (StringDecoder*)JS_GetOpaque2(ctx, this_val, js_string_decoder_class_id);
   if (!decoder) {
-    return JS_ThrowTypeError(ctx, "Invalid StringDecoder object");
+    return JS_EXCEPTION;
   }
 
-  // This is a no-op in this simplified implementation
-  return JS_UNDEFINED;
+  // If a buffer is supplied, decode it (with normal buffering) first.
+  if (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    JSValue written = js_string_decoder_write(ctx, this_val, argc, argv);
+    if (JS_IsException(written)) {
+      return written;
+    }
+    JS_FreeValue(ctx, written);
+    // After write(), decoder->pending may still hold an incomplete sequence.
+  }
+
+  // Flush any remaining incomplete bytes as replacement characters.
+  JSValue result;
+  if (decoder->is_utf8) {
+    result = utf8_decode_with_replacement(ctx, decoder->pending_bytes, decoder->pending_length);
+  } else if (decoder->pending_bytes && decoder->pending_length > 0) {
+    result = JS_NewStringLen(ctx, (const char*)decoder->pending_bytes, decoder->pending_length);
+  } else {
+    result = JS_NewString(ctx, "");
+  }
+
+  // Clear the pending buffer.
+  if (decoder->pending_bytes) {
+    js_free(ctx, decoder->pending_bytes);
+  }
+  decoder->pending_bytes = NULL;
+  decoder->pending_length = 0;
+  decoder->pending_capacity = 0;
+
+  return result;
 }
 
-// StringDecoder module initialization (CommonJS)
+// StringDecoder.prototype.text([buffer[, start[, end]]])
+//
+// Non-destructively returns the decoded text of the current pending bytes
+// combined with `buffer` (when provided). Unlike write()/end() this does not
+// modify the pending state.
+static JSValue js_string_decoder_text(JSContext* ctx, JSValueConst this_val, int argc,
+                                      JSValueConst* argv) {
+  StringDecoder* decoder = (StringDecoder*)JS_GetOpaque2(ctx, this_val, js_string_decoder_class_id);
+  if (!decoder) {
+    return JS_EXCEPTION;
+  }
+
+  // No buffer argument: return the decoded pending content (non-destructive).
+  if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
+    if (decoder->is_utf8) {
+      return utf8_decode_with_replacement(ctx, decoder->pending_bytes, decoder->pending_length);
+    }
+    if (decoder->pending_bytes && decoder->pending_length > 0) {
+      return JS_NewStringLen(ctx, (const char*)decoder->pending_bytes, decoder->pending_length);
+    }
+    return JS_NewString(ctx, "");
+  }
+
+  const uint8_t* input = NULL;
+  size_t input_len = 0;
+  int owned = 0;
+  if (js_get_decoder_input(ctx, argv[0], &input, &input_len, &owned) != 0 || !input) {
+    return JS_ThrowTypeError(ctx, "The \"buffer\" argument must be an instance of Buffer, Uint8Array, or string");
+  }
+
+  int32_t start = 0;
+  int32_t end = (int32_t)input_len;
+  if (argc > 1 && !JS_IsUndefined(argv[1])) {
+    JS_ToInt32(ctx, &start, argv[1]);
+  }
+  if (argc > 2 && !JS_IsUndefined(argv[2])) {
+    JS_ToInt32(ctx, &end, argv[2]);
+  }
+  if (start < 0) {
+    start = 0;
+  }
+  if (end < 0) {
+    end = 0;
+  }
+  if ((size_t)start > input_len) {
+    start = (int32_t)input_len;
+  }
+  if ((size_t)end > input_len) {
+    end = (int32_t)input_len;
+  }
+  if (start > end) {
+    start = end;
+  }
+
+  const uint8_t* data = input + start;
+  size_t len = (size_t)(end - start);
+
+  JSValue result;
+  size_t total = decoder->pending_length + len;
+  if (total == 0) {
+    result = JS_NewString(ctx, "");
+  } else {
+    uint8_t* combined = (uint8_t*)js_malloc(ctx, total);
+    if (!combined) {
+      if (owned) {
+        js_free(ctx, (void*)input);
+      }
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    if (decoder->pending_length > 0) {
+      memcpy(combined, decoder->pending_bytes, decoder->pending_length);
+    }
+    if (len > 0) {
+      memcpy(combined + decoder->pending_length, data, len);
+    }
+    if (decoder->is_utf8) {
+      result = utf8_decode_with_replacement(ctx, combined, total);
+    } else {
+      result = JS_NewStringLen(ctx, (const char*)combined, total);
+    }
+    js_free(ctx, combined);
+  }
+
+  if (owned) {
+    js_free(ctx, (void*)input);
+  }
+  return result;
+}
+
+// StringDecoder.prototype.fillLast(buffer)
+//
+// Treats `buffer` as the final chunk: combines it with any pending bytes and
+// returns the fully decoded text (with replacement chars for incomplete
+// sequences), clearing the pending state. This mirrors Node.js semantics where
+// fillLast() is used to complete the trailing partial character.
+static JSValue js_string_decoder_fillLast(JSContext* ctx, JSValueConst this_val, int argc,
+                                           JSValueConst* argv) {
+  StringDecoder* decoder = (StringDecoder*)JS_GetOpaque2(ctx, this_val, js_string_decoder_class_id);
+  if (!decoder) {
+    return JS_EXCEPTION;
+  }
+
+  const uint8_t* input = NULL;
+  size_t input_len = 0;
+  int owned = 0;
+
+  if (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    if (js_get_decoder_input(ctx, argv[0], &input, &input_len, &owned) != 0 || !input) {
+      return JS_ThrowTypeError(ctx, "The \"buffer\" argument must be an instance of Buffer, Uint8Array, or string");
+    }
+  }
+
+  size_t total = decoder->pending_length + input_len;
+  JSValue result;
+  if (total == 0) {
+    result = JS_NewString(ctx, "");
+  } else {
+    uint8_t* combined = (uint8_t*)js_malloc(ctx, total);
+    if (!combined) {
+      if (owned) {
+        js_free(ctx, (void*)input);
+      }
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    if (decoder->pending_length > 0) {
+      memcpy(combined, decoder->pending_bytes, decoder->pending_length);
+    }
+    if (input_len > 0) {
+      memcpy(combined + decoder->pending_length, input, input_len);
+    }
+    if (decoder->is_utf8) {
+      result = utf8_decode_with_replacement(ctx, combined, total);
+    } else {
+      result = JS_NewStringLen(ctx, (const char*)combined, total);
+    }
+    js_free(ctx, combined);
+  }
+
+  if (owned) {
+    js_free(ctx, (void*)input);
+  }
+
+  // Clear pending now that the last fragment has been emitted.
+  if (decoder->pending_bytes) {
+    js_free(ctx, decoder->pending_bytes);
+  }
+  decoder->pending_bytes = NULL;
+  decoder->pending_length = 0;
+  decoder->pending_capacity = 0;
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Finalizer & class registration
+// ---------------------------------------------------------------------------
+
+static void js_string_decoder_finalizer(JSRuntime* rt, JSValue val) {
+  StringDecoder* decoder = (StringDecoder*)JS_GetOpaque(val, js_string_decoder_class_id);
+  if (!decoder) {
+    return;
+  }
+  JS_SetOpaque(val, NULL);
+  if (decoder->pending_bytes) {
+    js_free_rt(rt, decoder->pending_bytes);
+  }
+  if (decoder->encoding) {
+    js_free_rt(rt, decoder->encoding);
+  }
+  js_free_rt(rt, decoder);
+}
+
+static void jsrt_string_decoder_init_classes(JSContext* ctx) {
+  static bool initialized = false;
+  if (initialized) {
+    return;
+  }
+  JS_NewClassID(&js_string_decoder_class_id);
+  JS_NewClass(JS_GetRuntime(ctx), js_string_decoder_class_id, &js_string_decoder_class_def);
+  initialized = true;
+}
+
+// ---------------------------------------------------------------------------
+// Module initialization (CommonJS + ESM)
+// ---------------------------------------------------------------------------
+
+// CommonJS module factory
 JSValue JSRT_InitNodeStringDecoder(JSContext* ctx) {
-  JSValue string_decoder_obj = JS_NewObject(ctx);
+  // Ensure the class (with its finalizer) is registered before any instance
+  // is constructed.
+  jsrt_string_decoder_init_classes(ctx);
 
-  // StringDecoder constructor
-  JSValue ctor = JS_NewCFunction2(ctx, js_string_decoder_ctor, "StringDecoder", 1, JS_CFUNC_constructor, 0);
-  JS_SetPropertyStr(ctx, string_decoder_obj, "StringDecoder", ctor);
+  JSValue ctor =
+      JS_NewCFunction2(ctx, (JSCFunction*)js_string_decoder_ctor, "StringDecoder", 1,
+                       JS_CFUNC_constructor, 0);
 
-  // StringDecoder prototype methods
-  JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+  JSValue proto = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, proto, "write", JS_NewCFunction(ctx, js_string_decoder_write, "write", 3));
-  JS_SetPropertyStr(ctx, proto, "end", JS_NewCFunction(ctx, js_string_decoder_end, "end", 0));
+  JS_SetPropertyStr(ctx, proto, "end", JS_NewCFunction(ctx, js_string_decoder_end, "end", 1));
   JS_SetPropertyStr(ctx, proto, "text", JS_NewCFunction(ctx, js_string_decoder_text, "text", 3));
-  JS_SetPropertyStr(ctx, proto, "fillLast", JS_NewCFunction(ctx, js_string_decoder_fillLast, "fillLast", 0));
-  JS_FreeValue(ctx, proto);
+  JS_SetPropertyStr(ctx, proto, "fillLast", JS_NewCFunction(ctx, js_string_decoder_fillLast, "fillLast", 1));
 
-  return string_decoder_obj;
+  // ctor.prototype = proto (ctor takes ownership of proto).
+  JS_SetPropertyStr(ctx, ctor, "prototype", proto);
+  // The class also uses proto so that instances created via JS_NewObjectClass
+  // inherit the methods even when bypassing the JS constructor.
+  JS_SetClassProto(ctx, js_string_decoder_class_id, JS_DupValue(ctx, proto));
+
+  // CommonJS: require('string_decoder') returns { StringDecoder: ctor }
+  JSValue module_obj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, module_obj, "StringDecoder", ctor);
+  return module_obj;
 }
 
-// StringDecoder module initialization (ES Module)
+// ES module initialization
 int js_node_string_decoder_init(JSContext* ctx, JSModuleDef* m) {
-  JSValue string_decoder_obj = JSRT_InitNodeStringDecoder(ctx);
+  JSValue decoder = JSRT_InitNodeStringDecoder(ctx);
 
-  // Add exports
-  JS_SetModuleExport(ctx, m, "StringDecoder", JS_GetPropertyStr(ctx, string_decoder_obj, "StringDecoder"));
-  JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, string_decoder_obj));
+  JS_SetModuleExport(ctx, m, "StringDecoder", decoder);
+  // `decoder`'s reference was transferred to the "StringDecoder" export above,
+  // so dup before exporting again as the default export.
+  JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, decoder));
 
-  JS_FreeValue(ctx, string_decoder_obj);
   return 0;
 }

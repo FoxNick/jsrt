@@ -7,26 +7,10 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef JSRT_STATIC_OPENSSL
 #include <openssl/rand.h>
-#endif
 
 #include "../util/debug.h"
 #include "crypto.h"
-
-// Platform-specific includes for dynamic loading (dynamic builds only)
-#ifndef JSRT_STATIC_OPENSSL
-#ifdef _WIN32
-#include <windows.h>
-typedef HMODULE jsrt_handle_t;
-#else
-#include <dlfcn.h>
-typedef void* jsrt_handle_t;
-#endif
-
-// External reference to dynamic OpenSSL function pointers
-extern int (*openssl_RAND_bytes)(unsigned char* buf, int num);
-#endif
 
 // Fallback random number generator for when OpenSSL is not available
 static bool fallback_random_bytes(unsigned char* buf, int num) {
@@ -203,15 +187,8 @@ JSValue jsrt_crypto_getRandomValues(JSContext* ctx, JSValueConst this_val, int a
   }
 
   bool success = false;
-#ifdef JSRT_STATIC_OPENSSL
   // Use statically linked RAND_bytes
   success = (RAND_bytes(random_data, (int)byte_length) == 1);
-#else
-  // Use dynamically loaded RAND_bytes
-  if (openssl_RAND_bytes != NULL) {
-    success = (openssl_RAND_bytes(random_data, (int)byte_length) == 1);
-  }
-#endif
 
   if (!success) {
     // Use fallback random (warn that it's not cryptographically secure)
@@ -235,13 +212,7 @@ JSValue jsrt_crypto_randomUUID(JSContext* ctx, JSValueConst this_val, int argc, 
   bool success = false;
 
   // Generate 16 random bytes for UUID
-#ifdef JSRT_STATIC_OPENSSL
   success = (RAND_bytes(random_bytes, 16) == 1);
-#else
-  if (openssl_RAND_bytes != NULL) {
-    success = (openssl_RAND_bytes(random_bytes, 16) == 1);
-  }
-#endif
 
   if (!success) {
     // Use fallback random (warn that it's not cryptographically secure)

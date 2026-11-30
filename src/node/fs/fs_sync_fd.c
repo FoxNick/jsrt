@@ -5,6 +5,14 @@
 #include <sys/uio.h>  // For readv/writev and struct iovec
 #endif
 
+// On Android API < 24, preadv/pwritev are not declared in <sys/uio.h> but are
+// implemented as syscalls in android_ifaddrs_stub.c. Provide forward
+// declarations so the compiler knows about them.
+#if defined(__ANDROID__) && __ANDROID_API__ < 24
+ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset);
+ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset);
+#endif
+
 // Helper function to parse file flags
 static int parse_file_flags(const char* flags) {
   if (strcmp(flags, "r") == 0)
@@ -182,39 +190,71 @@ JSValue js_fs_write_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     }
     length = (int32_t)data_size;
   } else {
-    // Assume it's a Buffer or ArrayBuffer
-    data = (const char*)JS_GetArrayBuffer(ctx, &data_size, argv[1]);
-    if (!data) {
-      return JS_ThrowTypeError(ctx, "data must be a string or Buffer");
+    // Try TypedArray first (Buffer is a Uint8Array subclass)
+    size_t ta_offset = 0;
+    size_t ta_size = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[1], &ta_offset, &ta_size, NULL);
+    if (!JS_IsException(ab)) {
+      size_t ab_size = 0;
+      const uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_size, ab);
+      JS_FreeValue(ctx, ab);
+      if (ab_data) {
+        data = (const char*)(ab_data + ta_offset);
+        data_size = ta_size;
+        length = (int32_t)data_size;
+      } else {
+        return JS_ThrowTypeError(ctx, "data must be a string or Buffer");
+      }
+    } else {
+      // Fallback: try as ArrayBuffer directly
+      data = (const char*)JS_GetArrayBuffer(ctx, &data_size, argv[1]);
+      if (!data) {
+        return JS_ThrowTypeError(ctx, "data must be a string or Buffer");
+      }
+      length = (int32_t)data_size;
     }
-    length = (int32_t)data_size;
   }
 
   // Parse optional parameters
-  if (argc >= 3 && !JS_IsUndefined(argv[2])) {
-    if (JS_ToInt32(ctx, &offset, argv[2]) < 0) {
-      if (JS_IsString(argv[1]))
-        JS_FreeCString(ctx, data);
-      return JS_EXCEPTION;
+  // For string mode: argv[2] = position, argv[3] = encoding
+  // For buffer mode: argv[2] = offset, argv[3] = length, argv[4] = position
+  if (JS_IsString(argv[1])) {
+    // String mode: fs.writeSync(fd, string[, position[, encoding]])
+    if (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
+      // argv[2] could be position (number) or encoding (string)
+      if (JS_IsString(argv[2])) {
+        // It's encoding, ignore (we always use utf8)
+      } else {
+        int64_t pos_val;
+        if (JS_ToInt64(ctx, &pos_val, argv[2]) < 0) {
+          JS_FreeCString(ctx, data);
+          return JS_EXCEPTION;
+        }
+        position = (off_t)pos_val;
+      }
     }
-  }
+    // argv[3] would be encoding - ignored, we always use utf8
+  } else {
+    // Buffer mode: fs.writeSync(fd, buffer[, offset[, length[, position]]])
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+      if (JS_ToInt32(ctx, &offset, argv[2]) < 0) {
+        return JS_EXCEPTION;
+      }
+    }
 
-  if (argc >= 4 && !JS_IsUndefined(argv[3])) {
-    if (JS_ToInt32(ctx, &length, argv[3]) < 0) {
-      if (JS_IsString(argv[1]))
-        JS_FreeCString(ctx, data);
-      return JS_EXCEPTION;
+    if (argc >= 4 && !JS_IsUndefined(argv[3])) {
+      if (JS_ToInt32(ctx, &length, argv[3]) < 0) {
+        return JS_EXCEPTION;
+      }
     }
-  }
 
-  if (argc >= 5 && !JS_IsNull(argv[4]) && !JS_IsUndefined(argv[4])) {
-    int64_t pos_val;
-    if (JS_ToInt64(ctx, &pos_val, argv[4]) < 0) {
-      if (JS_IsString(argv[1]))
-        JS_FreeCString(ctx, data);
-      return JS_EXCEPTION;
+    if (argc >= 5 && !JS_IsNull(argv[4]) && !JS_IsUndefined(argv[4])) {
+      int64_t pos_val;
+      if (JS_ToInt64(ctx, &pos_val, argv[4]) < 0) {
+        return JS_EXCEPTION;
+      }
+      position = (off_t)pos_val;
     }
-    position = (off_t)pos_val;
   }
 
   // Check bounds

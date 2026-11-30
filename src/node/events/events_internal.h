@@ -4,8 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <quickjs.h>
 #include "../../util/debug.h"
 #include "../node_modules.h"
+
+// Static initializer for JS_NULL (works in both NaN-boxing and struct modes)
+#ifdef JS_NAN_BOXING
+#define JS_NULL_STATIC JS_MKVAL(JS_TAG_NULL, 0)
+#else
+#define JS_NULL_STATIC { { .int32 = 0 }, JS_TAG_NULL }
+#endif
 
 // Security and validation constants
 #define MAX_EVENT_NAME_LENGTH 1024

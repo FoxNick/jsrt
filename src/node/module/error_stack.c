@@ -129,9 +129,12 @@ static JSValue js_error_capture_stack_trace(JSContext* ctx, JSValueConst this_va
     JS_SetPropertyUint32(ctx, stack_array, i, callsite);
   }
 
-  // Set the stack property as the array of CallSite objects
-  if (JS_SetPropertyStr(ctx, target_obj, "stack", stack_array) < 0) {
-    JS_FreeValue(ctx, stack_array);
+  // Install `stack` as an own data property. JS_SetPropertyStr consumes
+  // stack_array's reference on both success and failure, so the old
+  // JS_FreeValue in the failure branch was a double-free (crash in
+  // js_free_value_rt). Use DefinePropertyValueStr to avoid prototype setters.
+  if (JS_DefinePropertyValueStr(ctx, target_obj, "stack", stack_array,
+                                JS_PROP_C_W_E) < 0) {
     return JS_EXCEPTION;
   }
 

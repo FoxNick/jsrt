@@ -56,6 +56,7 @@ static JSValue jsrt_console_trace(JSContext* ctx, JSValueConst this_val, int arg
 static JSValue jsrt_console_assert(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue jsrt_console_time(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue jsrt_console_timeEnd(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue jsrt_console_timeLog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue jsrt_console_count(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue jsrt_console_countReset(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue jsrt_console_group(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -112,6 +113,7 @@ void JSRT_RuntimeSetupStdConsole(JSRT_Runtime* rt) {
   JS_SetPropertyStr(rt->ctx, console, "assert", JS_NewCFunction(rt->ctx, jsrt_console_assert, "assert", 2));
   JS_SetPropertyStr(rt->ctx, console, "time", JS_NewCFunction(rt->ctx, jsrt_console_time, "time", 1));
   JS_SetPropertyStr(rt->ctx, console, "timeEnd", JS_NewCFunction(rt->ctx, jsrt_console_timeEnd, "timeEnd", 1));
+  JS_SetPropertyStr(rt->ctx, console, "timeLog", JS_NewCFunction(rt->ctx, jsrt_console_timeLog, "timeLog", 1));
   JS_SetPropertyStr(rt->ctx, console, "count", JS_NewCFunction(rt->ctx, jsrt_console_count, "count", 1));
   JS_SetPropertyStr(rt->ctx, console, "countReset", JS_NewCFunction(rt->ctx, jsrt_console_countReset, "countReset", 1));
   JS_SetPropertyStr(rt->ctx, console, "group", JS_NewCFunction(rt->ctx, jsrt_console_group, "group", 1));
@@ -341,6 +343,59 @@ static JSValue jsrt_console_timeEnd(JSContext* ctx, JSValueConst this_val, int a
   }
 
   if (argc > 0 && label != JS_ToCString(ctx, argv[0])) {
+    JS_FreeCString(ctx, label);
+  }
+  return JS_UNDEFINED;
+}
+
+// console.timeLog(label, ...data) - prints the current elapsed time for the
+// given timer without stopping it (unlike timeEnd). Additional arguments are
+// concatenated to the output after the timing, matching browser behaviour.
+static JSValue jsrt_console_timeLog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  const char* label = "default";
+  bool label_allocated = false;
+  if (argc > 0) {
+    const char* s = JS_ToCString(ctx, argv[0]);
+    if (s) {
+      label = s;
+      label_allocated = true;
+    }
+  }
+
+  int timer_index = jsrt_find_timer(label);
+  if (timer_index >= 0) {
+    double elapsed = jsrt_get_time_ms() - timers[timer_index].start_time;
+
+    // Format and output the timing result.
+    DynBuf dbuf;
+    jsrt_init_dbuf(ctx, &dbuf);
+    for (int g = 0; g < group_level; g++) {
+      dbuf_putstr(&dbuf, "  ");
+    }
+    dbuf_printf(&dbuf, "%s: %.3fms", label, elapsed);
+
+    // Append any extra data arguments (separated by a space), like browsers.
+    for (int i = 1; i < argc; i++) {
+      dbuf_putstr(&dbuf, " ");
+      const char* s = JS_ToCString(ctx, argv[i]);
+      if (s) {
+        dbuf_putstr(&dbuf, s);
+        JS_FreeCString(ctx, s);
+      }
+    }
+
+    fwrite(dbuf.buf, 1, dbuf.size, stdout);
+    dbuf_free(&dbuf);
+    putchar('\n');
+    // NOTE: deliberately do NOT remove the timer - timeLog keeps it running.
+  } else {
+    char message[256];
+    snprintf(message, sizeof(message), "Timer '%s' does not exist", label);
+    jsrt_console_output(ctx, 0, NULL, stdout, JSRT_ColorizeFontYellow, JSRT_ColorizeClear, message,
+                        JSRT_VALUE_COLOR_FULL);
+  }
+
+  if (label_allocated) {
     JS_FreeCString(ctx, label);
   }
   return JS_UNDEFINED;

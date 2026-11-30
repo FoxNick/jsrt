@@ -432,6 +432,201 @@ static JSValue JSRT_URLSearchParamsToString(JSContext* ctx, JSValueConst this_va
   return js_result;
 }
 
+// URLSearchParams.forEach(callbackfn[, thisArg]) method
+// Invokes callbackfn once per name-value pair, in insertion order, with the
+// arguments (value, key, searchParams). A snapshot of the list is iterated so
+// that mutations performed by the callback do not affect traversal.
+static JSValue JSRT_URLSearchParamsForEach(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_ThrowTypeError(ctx, "forEach() requires 1 argument");
+  }
+
+  JSRT_URLSearchParams* search_params = JS_GetOpaque2(ctx, this_val, JSRT_URLSearchParamsClassID);
+  if (!search_params) {
+    return JS_EXCEPTION;
+  }
+
+  if (!JS_IsFunction(ctx, argv[0])) {
+    return JS_ThrowTypeError(ctx, "URLSearchParams.forEach: callback is not callable");
+  }
+
+  JSValueConst callback_fn = argv[0];
+  JSValueConst this_arg = (argc >= 2) ? argv[1] : JS_UNDEFINED;
+
+  // Count current parameters.
+  size_t count = 0;
+  JSRT_URLSearchParam* param = search_params->params;
+  while (param) {
+    count++;
+    param = param->next;
+  }
+
+  if (count == 0) {
+    return JS_UNDEFINED;
+  }
+
+  // Snapshot names/values as JS strings so iteration is independent of live mutations.
+  JSValue* names = malloc(sizeof(JSValue) * count);
+  JSValue* values = malloc(sizeof(JSValue) * count);
+  if (!names || !values) {
+    free(names);
+    free(values);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+
+  size_t i = 0;
+  param = search_params->params;
+  while (param) {
+    names[i] = JS_NewStringLen(ctx, param->name, param->name_len);
+    values[i] = JS_NewStringLen(ctx, param->value, param->value_len);
+    i++;
+    param = param->next;
+  }
+
+  // Invoke callback(value, key, searchParams) for each pair.
+  for (i = 0; i < count; i++) {
+    JSValue args[3];
+    args[0] = values[i];                    // value (1st argument)
+    args[1] = names[i];                     // key/name (2nd argument)
+    args[2] = JS_DupValue(ctx, this_val);   // the URLSearchParams object (3rd argument)
+
+    JSValue ret = JS_Call(ctx, callback_fn, this_arg, 3, args);
+    JS_FreeValue(ctx, args[2]);
+    if (JS_IsException(ret)) {
+      JS_FreeValue(ctx, ret);
+      for (size_t j = 0; j < count; j++) {
+        JS_FreeValue(ctx, names[j]);
+        JS_FreeValue(ctx, values[j]);
+      }
+      free(names);
+      free(values);
+      return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, ret);
+  }
+
+  for (i = 0; i < count; i++) {
+    JS_FreeValue(ctx, names[i]);
+    JS_FreeValue(ctx, values[i]);
+  }
+  free(names);
+  free(values);
+
+  return JS_UNDEFINED;
+}
+
+// Compare two params by name. Comparison is byte-wise over the stored (decoded)
+// UTF-8 bytes, which yields Unicode code-point order for valid UTF-8 and a
+// consistent total order otherwise. Returns <0, 0, or >0.
+static int jsrt_usp_compare_by_name(const JSRT_URLSearchParam* a, const JSRT_URLSearchParam* b) {
+  size_t min_len = a->name_len < b->name_len ? a->name_len : b->name_len;
+  if (min_len) {
+    int cmp = memcmp(a->name, b->name, min_len);
+    if (cmp != 0) {
+      return cmp;
+    }
+  }
+  if (a->name_len < b->name_len) {
+    return -1;
+  }
+  if (a->name_len > b->name_len) {
+    return 1;
+  }
+  return 0;
+}
+
+// Stable merge of sorted halves [left, mid) and [mid, right) into temp, then
+// copy back. Using <= for equal keys preserves the original relative order.
+static void jsrt_usp_merge(JSRT_URLSearchParam** arr, JSRT_URLSearchParam** temp, size_t left, size_t mid,
+                           size_t right) {
+  size_t i = left, j = mid, k = left;
+  while (i < mid && j < right) {
+    if (jsrt_usp_compare_by_name(arr[i], arr[j]) <= 0) {
+      temp[k++] = arr[i++];
+    } else {
+      temp[k++] = arr[j++];
+    }
+  }
+  while (i < mid) {
+    temp[k++] = arr[i++];
+  }
+  while (j < right) {
+    temp[k++] = arr[j++];
+  }
+  for (i = left; i < right; i++) {
+    arr[i] = temp[i];
+  }
+}
+
+// Stable merge sort over an array of param pointers.
+static void jsrt_usp_merge_sort(JSRT_URLSearchParam** arr, JSRT_URLSearchParam** temp, size_t left,
+                                size_t right) {
+  if (right - left <= 1) {
+    return;
+  }
+  size_t mid = left + (right - left) / 2;
+  jsrt_usp_merge_sort(arr, temp, left, mid);
+  jsrt_usp_merge_sort(arr, temp, mid, right);
+  jsrt_usp_merge(arr, temp, left, mid, right);
+}
+
+// URLSearchParams.sort() method
+// Sorts all name-value pairs in place by name, stably (equal keys keep their
+// relative order). Returns undefined.
+static JSValue JSRT_URLSearchParamsSort(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URLSearchParams* search_params = JS_GetOpaque2(ctx, this_val, JSRT_URLSearchParamsClassID);
+  if (!search_params) {
+    return JS_EXCEPTION;
+  }
+
+  // Count parameters.
+  size_t count = 0;
+  JSRT_URLSearchParam* param = search_params->params;
+  while (param) {
+    count++;
+    param = param->next;
+  }
+
+  if (count <= 1) {
+    return JS_UNDEFINED;
+  }
+
+  // Gather node pointers into an array for sorting.
+  JSRT_URLSearchParam** arr = malloc(sizeof(JSRT_URLSearchParam*) * count);
+  JSRT_URLSearchParam** temp = malloc(sizeof(JSRT_URLSearchParam*) * count);
+  if (!arr || !temp) {
+    free(arr);
+    free(temp);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+
+  size_t i = 0;
+  param = search_params->params;
+  while (param) {
+    arr[i++] = param;
+    param = param->next;
+  }
+
+  // Stable sort by name.
+  jsrt_usp_merge_sort(arr, temp, 0, count);
+
+  // Rebuild the linked list in sorted order.
+  for (i = 0; i < count - 1; i++) {
+    arr[i]->next = arr[i + 1];
+  }
+  arr[count - 1]->next = NULL;
+  search_params->params = arr[0];
+
+  free(arr);
+  free(temp);
+
+  // The serialized query string depends on parameter order, so refresh the
+  // parent URL's href if this object is associated with one.
+  update_parent_url_href(search_params);
+
+  return JS_UNDEFINED;
+}
+
 void JSRT_RegisterURLSearchParamsMethods(JSContext* ctx, JSValue proto) {
   JS_SetPropertyStr(ctx, proto, "get", JS_NewCFunction(ctx, JSRT_URLSearchParamsGet, "get", 1));
   JS_SetPropertyStr(ctx, proto, "getAll", JS_NewCFunction(ctx, JSRT_URLSearchParamsGetAll, "getAll", 1));
@@ -440,6 +635,8 @@ void JSRT_RegisterURLSearchParamsMethods(JSContext* ctx, JSValue proto) {
   JS_SetPropertyStr(ctx, proto, "has", JS_NewCFunction(ctx, JSRT_URLSearchParamsHas, "has", 1));
   JS_SetPropertyStr(ctx, proto, "delete", JS_NewCFunction(ctx, JSRT_URLSearchParamsDelete, "delete", 1));
   JS_SetPropertyStr(ctx, proto, "toString", JS_NewCFunction(ctx, JSRT_URLSearchParamsToString, "toString", 0));
+  JS_SetPropertyStr(ctx, proto, "forEach", JS_NewCFunction(ctx, JSRT_URLSearchParamsForEach, "forEach", 1));
+  JS_SetPropertyStr(ctx, proto, "sort", JS_NewCFunction(ctx, JSRT_URLSearchParamsSort, "sort", 0));
 
   // size getter property
   JS_DefinePropertyGetSet(ctx, proto, JS_NewAtom(ctx, "size"),

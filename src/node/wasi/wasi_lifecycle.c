@@ -19,7 +19,6 @@ static void jsrt_wasi_detach_instance(JSContext* ctx, jsrt_wasi_t* wasi) {
     wasi->wasm_instance = JS_UNDEFINED;
   }
 
-  wasi->wamr_instance = NULL;
   wasi->memory_validated = false;
   wasi->instance_failed = true;
 }
@@ -58,9 +57,8 @@ static int jsrt_wasi_attach_instance(JSContext* ctx, jsrt_wasi_t* wasi, JSValueC
     return -1;
   }
 
-  // Simplified WASI attachment without WAMR integration
+  // Attach instance for WASI execution
   wasi->wasm_instance = JS_DupValue(ctx, instance);
-  wasi->wamr_instance = NULL;  // Not used in simplified version
   wasi->memory_validated = false;
 
   *out_exports = exports;
@@ -148,10 +146,6 @@ JSValue jsrt_wasi_start(JSContext* ctx, jsrt_wasi_t* wasi, JSValue instance) {
     return JS_EXCEPTION;
   }
   JS_FreeValue(ctx, exports);
-
-  // Skip WAMR execution environment creation in simplified version
-  wasi->exec_env = NULL;
-  JSRT_Debug("Skipping WAMR execution environment creation (simplified version)");
 
   // Call _start()
   JSRT_Debug("Calling WASI _start()");
@@ -247,10 +241,6 @@ JSValue jsrt_wasi_initialize(JSContext* ctx, jsrt_wasi_t* wasi, JSValue instance
 
   JS_FreeValue(ctx, exports);
 
-  // Skip WAMR execution environment creation in simplified version
-  wasi->exec_env = NULL;
-  JSRT_Debug("Skipping WAMR execution environment creation in initialize() (simplified version)");
-
   // Call _initialize()
   JSRT_Debug("Calling WASI _initialize()");
   wasi->exit_requested = false;
@@ -263,10 +253,6 @@ JSValue jsrt_wasi_initialize(JSContext* ctx, jsrt_wasi_t* wasi, JSValue instance
       JS_FreeValue(ctx, exception);
       wasi->exit_requested = false;
       wasi->initialized = true;
-      if (wasi->exec_env) {
-        wasm_runtime_destroy_exec_env(wasi->exec_env);
-        wasi->exec_env = NULL;
-      }
       return JS_NewInt32(ctx, wasi->exit_code);
     }
     jsrt_wasi_detach_instance(ctx, wasi);

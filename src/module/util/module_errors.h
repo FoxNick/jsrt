@@ -231,19 +231,12 @@ static inline void jsrt_module_error_free(JSRT_ModuleErrorInfo* info) {
   }
 }
 
-// Forward declaration for JSValue
-#ifndef JS_VALUE_DEFINED
-struct JSValue;
-typedef struct JSValue JSValue;
-#define JS_VALUE_DEFINED
-#endif
+// Forward declarations — include quickjs.h for proper JSValue/JSContext definitions.
+// We must not redefine JSValue here because QuickJS defines it differently
+// depending on platform (struct pointer on 64-bit, uint64_t on 32-bit).
+#include "quickjs.h"
 
-// Forward declaration for JSContext
-#ifndef JS_CONTEXT_DEFINED
-struct JSContext;
-typedef struct JSContext JSContext;
-#define JS_CONTEXT_DEFINED
-#endif
+// Forward declaration for JSContext (already defined in quickjs.h)
 
 /**
  * Throw a module error as a JavaScript exception

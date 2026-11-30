@@ -6,14 +6,7 @@
 #include "crypto.h"
 #include "crypto_subtle.h"
 
-// Platform-specific includes for dynamic loading
-#ifdef _WIN32
-#include <windows.h>
-#define JSRT_DLSYM(handle, name) ((void*)GetProcAddress(handle, name))
-#else
-#include <dlfcn.h>
-#define JSRT_DLSYM(handle, name) dlsym(handle, name)
-#endif
+// openssl_handle and JSRT_DLSYM are provided by crypto.h
 
 // OpenSSL EC functions
 typedef void* (*EVP_PKEY_CTX_new_id_fn)(int id, void* e);
@@ -115,9 +108,6 @@ static int jsrt_ec_init(void) {
   if (!jsrt_crypto_init()) {
     return 0;
   }
-
-  if (!openssl_handle)
-    return 0;
 
   // Load EC-specific functions
   evp_pkey_ctx_new_id = (EVP_PKEY_CTX_new_id_fn)JSRT_DLSYM(openssl_handle, "EVP_PKEY_CTX_new_id");
@@ -553,13 +543,9 @@ static JSValue jsrt_create_key_pair(JSContext* ctx, void* pkey, const char* algo
     priv_len = i2d_privatekey(pkey, &priv_der);
     if (priv_len <= 0) {
       if (pub_der) {
-        if (openssl_handle) {
-          void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
-          if (OPENSSL_free) {
-            OPENSSL_free(pub_der);
-          } else {
-            free(pub_der);
-          }
+        void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
+        if (OPENSSL_free) {
+          OPENSSL_free(pub_der);
         } else {
           free(pub_der);
         }
@@ -611,27 +597,19 @@ static JSValue jsrt_create_key_pair(JSContext* ctx, void* pkey, const char* algo
 
   // Cleanup - OpenSSL allocates with OPENSSL_malloc, need to use OPENSSL_free
   if (pub_der) {
-    if (openssl_handle) {
-      void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
-      if (OPENSSL_free) {
-        OPENSSL_free(pub_der);
-      } else {
-        free(pub_der);  // Fallback
-      }
+    void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
+    if (OPENSSL_free) {
+      OPENSSL_free(pub_der);
     } else {
-      free(pub_der);
+      free(pub_der);  // Fallback
     }
   }
   if (priv_der) {
-    if (openssl_handle) {
-      void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
-      if (OPENSSL_free) {
-        OPENSSL_free(priv_der);
-      } else {
-        free(priv_der);  // Fallback
-      }
+    void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
+    if (OPENSSL_free) {
+      OPENSSL_free(priv_der);
     } else {
-      free(priv_der);
+      free(priv_der);  // Fallback
     }
   }
   jsrt_evp_pkey_free(pkey);

@@ -21,7 +21,7 @@
 #include <unistd.h>
 #define JSRT_CLOSE close
 #endif
-#include "../../../deps/wamr/core/shared/platform/include/platform_wasi_types.h"
+#include "wasi_constants.h"
 
 // Default values
 #define WASI_DEFAULT_VERSION "preview1"
@@ -748,8 +748,6 @@ jsrt_wasi_t* jsrt_wasi_new(JSContext* ctx, const jsrt_wasi_options_t* options) {
   wasi->exit_requested = false;
   wasi->memory_validated = false;
   wasi->instance_failed = false;
-  wasi->wamr_instance = NULL;
-  wasi->exec_env = NULL;
 
   if (jsrt_wasi_init_fd_table(wasi) < 0) {
     jsrt_wasi_free(wasi);
@@ -787,15 +785,7 @@ void jsrt_wasi_free(jsrt_wasi_t* wasi) {
   }
 
   // Free WAMR resources
-  if (wasi->exec_env) {
-    wasm_runtime_destroy_exec_env(wasi->exec_env);
-  }
-
-  // Note: wamr_instance is owned by JavaScript WebAssembly.Instance object.
-  // We hold a strong reference via wasi->wasm_instance (JS_DupValue above),
-  // which prevents the Instance from being GC'd while this WASI object is alive.
-  // The Instance finalizer will clean up the WAMR instance when appropriate.
-  // Therefore, we don't (and must not) free wamr_instance here.
+  // (removed - no longer using WAMR)
 
   if (wasi->fd_table) {
     for (size_t i = 0; i < wasi->fd_table_count; i++) {

@@ -15,6 +15,12 @@ typedef struct ConnectionNode {
 
 static ConnectionNode* g_active_connections = NULL;
 
+/* Lifecycle guard against double cleanup / use-after-free. The raw conn
+ * pointer is handed to several JS callbacks (socket 'data' and 'close',
+ * llhttp execute) and can be invoked after a prior cleanup freed it. */
+#define JSRT_HTTP_CONN_MAGIC ((uint64_t)0x4A485254434F4E31ULL) /* "JHRTCon1" */
+#define CONN_ALIVE(c) ((c) && (c)->magic == JSRT_HTTP_CONN_MAGIC)
+
 static void track_connection(JSHttpConnection* conn) {
   ConnectionNode* node = malloc(sizeof(ConnectionNode));
   if (node) {
@@ -37,14 +43,27 @@ static void untrack_connection(JSHttpConnection* conn) {
   }
 }
 
+// uv_close() is async: libuv still uses the handle memory until this callback
+// fires. The timeout_timer is heap-allocated, so free it here (never inline).
+static void conn_timer_close_callback(uv_handle_t* handle) {
+  if (handle)
+    free(handle);
+}
+
 static void cleanup_connection(JSHttpConnection* conn) {
-  if (!conn)
-    return;
+  if (!CONN_ALIVE(conn))
+    return;  /* NULL, already cleaned up, or memory reused by other data */
+
+  // CRITICAL: Clear magic FIRST so any re-entrant/second call (data handler
+  // then socket 'close' handler) is a no-op even while this function runs.
+  conn->magic = 0;
 
   // CRITICAL: Defer cleanup if parsing is in progress
-  // Otherwise we get use-after-free when llhttp tries to access parser
+  // Otherwise we get use-after-free when llhttp tries to access parser.
+  // Restore magic so the deferred cleanup can proceed later.
   if (conn->parsing_in_progress) {
     conn->cleanup_deferred = true;
+    conn->magic = JSRT_HTTP_CONN_MAGIC;
     return;
   }
 
@@ -67,8 +86,9 @@ static void cleanup_connection(JSHttpConnection* conn) {
 
   if (conn->timeout_timer) {
     uv_timer_stop(conn->timeout_timer);
-    // Timer will be freed by close callback (from Fix #1.1)
-    uv_close((uv_handle_t*)conn->timeout_timer, NULL);
+    // Free the timer handle in the async close callback, not here.
+    uv_close((uv_handle_t*)conn->timeout_timer, conn_timer_close_callback);
+    conn->timeout_timer = NULL;
   }
 
   free(conn);
@@ -140,7 +160,7 @@ static int buffer_append(char** buffer, size_t* size, size_t* capacity, const ch
 // Timeout callback for server connections
 static void connection_timeout_callback(uv_timer_t* timer) {
   JSHttpConnection* conn = (JSHttpConnection*)timer->data;
-  if (!conn || !conn->ctx) {
+  if (!CONN_ALIVE(conn) || !conn->ctx) {
     return;
   }
 
@@ -510,6 +530,22 @@ int on_headers_complete(llhttp_t* parser) {
     JS_FreeValue(ctx, emit);
   }
 
+  // Process pending microtasks (Promise resolutions from async hooks)
+  // This is critical for Fastify async hooks (onRequest, preHandler, etc.)
+  // Must happen AFTER 'request' event but BEFORE on_body, so that body parser
+  // listeners are registered before body data is pushed to the stream
+  {
+    JSRT_Runtime* runtime = JS_GetContextOpaque(ctx);
+    if (runtime) {
+      JSRuntime* qjs_runtime = JS_GetRuntime(ctx);
+      while (JS_IsJobPending(qjs_runtime)) {
+        if (!JSRT_RuntimeRunTicket(runtime)) {
+          break;
+        }
+      }
+    }
+  }
+
   return 0;
 }
 
@@ -734,6 +770,7 @@ void js_http_connection_handler(JSContext* ctx, JSValue server, JSValue socket) 
     return;
   }
 
+  conn->magic = JSRT_HTTP_CONN_MAGIC;
   conn->ctx = ctx;
   conn->server = JS_DupValue(ctx, server);
   conn->socket = JS_DupValue(ctx, socket);
@@ -852,19 +889,47 @@ JSValue js_http_llhttp_data_handler(JSContext* ctx, JSValueConst this_val, int a
   }
 
   JSHttpConnection* conn = (JSHttpConnection*)(uintptr_t)raw_ptr;
-  if (!conn)
+  if (!CONN_ALIVE(conn))
     return JS_UNDEFINED;
 
-  // Get data buffer
+  // Get data buffer - handle ArrayBuffer, TypedArray, and string
   size_t data_len;
   const char* data;
+  bool need_free = false;
 
-  if (JS_IsString(argv[0])) {
-    data = JS_ToCStringLen(ctx, &data_len, argv[0]);
+  // Try ArrayBuffer first (socket now emits ArrayBuffer for binary-safe transfer)
+  uint8_t* ab_data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
+  if (ab_data) {
+    data = (const char*)ab_data;
   } else {
-    // Handle Buffer/Uint8Array
-    data = JS_ToCString(ctx, argv[0]);
-    data_len = data ? strlen(data) : 0;
+    // Try TypedArray/Buffer (.buffer property)
+    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
+    if (!JS_IsUndefined(buf_val)) {
+      ab_data = JS_GetArrayBuffer(ctx, &data_len, buf_val);
+      if (ab_data) {
+        JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
+        JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
+        int32_t offset = 0, length = data_len;
+        JS_ToInt32(ctx, &offset, byte_offset);
+        JS_ToInt32(ctx, &length, byte_length);
+        data = (const char*)(ab_data + offset);
+        data_len = length;
+        JS_FreeValue(ctx, byte_offset);
+        JS_FreeValue(ctx, byte_length);
+      }
+      JS_FreeValue(ctx, buf_val);
+    }
+
+    if (!ab_data) {
+      // Fall back to string conversion
+      if (JS_IsString(argv[0])) {
+        data = JS_ToCStringLen(ctx, &data_len, argv[0]);
+        need_free = true;
+      } else {
+        data = JS_ToCStringLen(ctx, &data_len, argv[0]);
+        need_free = true;
+      }
+    }
   }
 
   if (!data)
@@ -879,7 +944,7 @@ JSValue js_http_llhttp_data_handler(JSContext* ctx, JSValueConst this_val, int a
   // CRITICAL: Clear parsing flag and check for deferred cleanup
   conn->parsing_in_progress = false;
   if (conn->cleanup_deferred) {
-    JS_FreeCString(ctx, data);
+    if (need_free) JS_FreeCString(ctx, data);
     cleanup_connection(conn);
     return JS_UNDEFINED;
   }
@@ -916,7 +981,7 @@ JSValue js_http_llhttp_data_handler(JSContext* ctx, JSValueConst this_val, int a
     JS_FreeValue(ctx, end_method);
   }
 
-  JS_FreeCString(ctx, data);
+  if (need_free) JS_FreeCString(ctx, data);
   return JS_UNDEFINED;
 }
 
@@ -932,7 +997,7 @@ JSValue js_http_close_handler(JSContext* ctx, JSValueConst this_val, int argc, J
   }
 
   JSHttpConnection* conn = (JSHttpConnection*)(uintptr_t)raw_ptr;
-  if (!conn)
+  if (!CONN_ALIVE(conn))
     return JS_UNDEFINED;
 
   // CRITICAL FIX #1.5: Use centralized cleanup

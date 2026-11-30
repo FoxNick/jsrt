@@ -182,7 +182,7 @@ JSValue js_socket_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVal
       }
 
       // DNS resolution started, return immediately
-      return this_val;
+      return JS_DupValue(ctx, this_val);
     }
   }
 
@@ -202,7 +202,7 @@ JSValue js_socket_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     return JS_ThrowInternalError(ctx, "Failed to connect: %s", uv_strerror(result));
   }
 
-  return this_val;  // Return this for chaining
+  return JS_DupValue(ctx, this_val);  // Return this for chaining
 }
 
 JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -215,39 +215,73 @@ JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     return JS_ThrowTypeError(ctx, "write requires data");
   }
 
-  // Convert data to string
-  const char* data = JS_ToCString(ctx, argv[0]);
-  if (!data) {
-    return JS_EXCEPTION;
+  // Handle binary data (ArrayBuffer, TypedArray, Buffer) directly without string conversion
+  // String conversion via JS_ToCStringLen corrupts binary data by expanding bytes > 0x7F to UTF-8
+  const char* data = NULL;
+  size_t len = 0;
+  bool need_free = false;
+
+  // Try ArrayBuffer first
+  size_t ab_len;
+  uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_len, argv[0]);
+  if (ab_data) {
+    data = (const char*)ab_data;
+    len = ab_len;
+  } else {
+    // Try TypedArray/Buffer (.buffer property)
+    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
+    if (!JS_IsUndefined(buf_val)) {
+      ab_data = JS_GetArrayBuffer(ctx, &ab_len, buf_val);
+      if (ab_data) {
+        JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
+        JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
+        int32_t offset = 0, length = ab_len;
+        JS_ToInt32(ctx, &offset, byte_offset);
+        JS_ToInt32(ctx, &length, byte_length);
+        data = (const char*)(ab_data + offset);
+        len = length;
+        JS_FreeValue(ctx, byte_offset);
+        JS_FreeValue(ctx, byte_length);
+      }
+    }
+    JS_FreeValue(ctx, buf_val);
   }
 
-  size_t len = strlen(data);
+  if (!data) {
+    // Fall back to string conversion for text data
+    data = JS_ToCStringLen(ctx, &len, argv[0]);
+    need_free = true;
+    if (!data) {
+      return JS_EXCEPTION;
+    }
+  }
+
   size_t alloc_len = len > 0 ? len : 1;
 
   if (!conn->connected) {
     if (conn->connecting) {
       bool queued = js_net_connection_queue_write(conn, data, len);
-      JS_FreeCString(ctx, data);
+      if (need_free) JS_FreeCString(ctx, data);
       if (!queued) {
         return JS_ThrowOutOfMemory(ctx);
       }
       return JS_NewBool(ctx, true);
     }
 
-    JS_FreeCString(ctx, data);
+    if (need_free) JS_FreeCString(ctx, data);
     return JS_ThrowTypeError(ctx, "Socket is not connected");
   }
 
   // Allocate buffer that will persist during async write
   char* buffer = malloc(alloc_len);
   if (!buffer) {
-    JS_FreeCString(ctx, data);
+    if (need_free) JS_FreeCString(ctx, data);
     return JS_ThrowOutOfMemory(ctx);
   }
   if (len > 0) {
     memcpy(buffer, data, len);
   }
-  JS_FreeCString(ctx, data);
+  if (need_free) JS_FreeCString(ctx, data);
 
   // Create write request
   uv_write_t* write_req = malloc(sizeof(uv_write_t));
@@ -260,8 +294,6 @@ JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValue
   uv_buf_t buf = uv_buf_init(buffer, len);
 
   // Perform async write
-  JSRT_Debug_Truncated("[debug] socket write len=%zu connected=%d connecting=%d\n", len, conn->connected,
-                       conn->connecting);
   int result = uv_write(write_req, (uv_stream_t*)&conn->handle, &buf, 1, on_socket_write_complete);
 
   if (result < 0) {
@@ -335,7 +367,7 @@ JSValue js_socket_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSVal
 JSValue js_socket_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (!conn->paused && conn->connected) {
@@ -344,13 +376,13 @@ JSValue js_socket_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     conn->paused = true;
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (conn->paused && conn->connected) {
@@ -359,13 +391,13 @@ JSValue js_socket_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     conn->paused = false;
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_set_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (argc < 1) {
@@ -403,13 +435,13 @@ JSValue js_socket_set_timeout(JSContext* ctx, JSValueConst this_val, int argc, J
     uv_timer_start(conn->timeout_timer, on_socket_timeout, timeout, 0);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_set_keep_alive(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   bool enable = true;
@@ -432,13 +464,13 @@ JSValue js_socket_set_keep_alive(JSContext* ctx, JSValueConst this_val, int argc
     return JS_ThrowInternalError(ctx, "Failed to set keepalive: %s", uv_strerror(result));
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_set_no_delay(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   bool enable = true;
@@ -452,13 +484,13 @@ JSValue js_socket_set_no_delay(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_ThrowInternalError(ctx, "Failed to set nodelay: %s", uv_strerror(result));
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_set_encoding(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   // Free previous encoding if set
@@ -476,33 +508,33 @@ JSValue js_socket_set_encoding(JSContext* ctx, JSValueConst this_val, int argc, 
     }
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_ref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (!uv_is_closing((uv_handle_t*)&conn->handle)) {
     uv_ref((uv_handle_t*)&conn->handle);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_unref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return this_val;
+    return JS_DupValue(ctx, this_val);
   }
 
   if (!uv_is_closing((uv_handle_t*)&conn->handle)) {
     uv_unref((uv_handle_t*)&conn->handle);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 JSValue js_socket_address(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {

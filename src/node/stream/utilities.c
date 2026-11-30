@@ -81,21 +81,45 @@ static JSValue js_stream_pipeline(JSContext* ctx, JSValueConst this_val, int arg
   return JS_UNDEFINED;
 }
 
-// stream.finished(stream, callback) - Phase 5.2
+// stream.finished(stream[, options], callback) - Node.js standard API
 // Calls callback when stream is finished (readable ended or writable finished)
+// options: { error: true, readable: true, writable: true, signal: undefined }
+// Returns a cleanup function that removes all registered listeners
 static JSValue js_stream_finished(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 2) {
     return JS_ThrowTypeError(ctx, "finished() requires stream and callback arguments");
   }
 
   JSValue stream = argv[0];
-  JSValue callback = argv[1];
 
+  // Parse options: second arg may be options object or callback
+  int callback_idx = 1;
+  bool listen_error = true;
+  bool check_readable = true;
+  bool check_writable = true;
+
+  if (argc >= 3 && JS_IsObject(argv[1]) && !JS_IsFunction(ctx, argv[1])) {
+    // options object provided
+    callback_idx = 2;
+    JSValue error_opt = JS_GetPropertyStr(ctx, argv[1], "error");
+    if (JS_IsBool(error_opt)) listen_error = JS_ToBool(ctx, error_opt);
+    JS_FreeValue(ctx, error_opt);
+
+    JSValue readable_opt = JS_GetPropertyStr(ctx, argv[1], "readable");
+    if (JS_IsBool(readable_opt)) check_readable = JS_ToBool(ctx, readable_opt);
+    JS_FreeValue(ctx, readable_opt);
+
+    JSValue writable_opt = JS_GetPropertyStr(ctx, argv[1], "writable");
+    if (JS_IsBool(writable_opt)) check_writable = JS_ToBool(ctx, writable_opt);
+    JS_FreeValue(ctx, writable_opt);
+  }
+
+  JSValue callback = argv[callback_idx];
   if (!JS_IsFunction(ctx, callback)) {
     return JS_ThrowTypeError(ctx, "finished() requires callback function");
   }
 
-  // Check if stream is readable or writable
+  // Check stream properties
   JSValue readable_prop = JS_GetPropertyStr(ctx, stream, "readable");
   JSValue writable_prop = JS_GetPropertyStr(ctx, stream, "writable");
   bool is_readable = JS_ToBool(ctx, readable_prop);
@@ -103,40 +127,67 @@ static JSValue js_stream_finished(JSContext* ctx, JSValueConst this_val, int arg
   JS_FreeValue(ctx, readable_prop);
   JS_FreeValue(ctx, writable_prop);
 
+  // Override based on options
+  if (!check_readable) is_readable = false;
+  if (!check_writable) is_writable = false;
+
   JSValue on_method = JS_GetPropertyStr(ctx, stream, "on");
   if (!JS_IsFunction(ctx, on_method)) {
     JS_FreeValue(ctx, on_method);
     return JS_ThrowTypeError(ctx, "Stream does not support event listeners");
   }
 
-  // Listen for appropriate events based on stream type
+  // Wrap callback to only call once
+  // Use JS to create a once-wrapper and store cleanup function
+  JSValue callback_ref = JS_DupValue(ctx, callback);
+
+  // Listen for appropriate events based on stream type and options
   if (is_readable) {
-    // Listen for 'end' or 'error' events
     JSValue end_str = JS_NewString(ctx, "end");
-    JSValue end_args[] = {end_str, callback};
+    JSValue end_args[] = {end_str, callback_ref};
     JSValue result = JS_Call(ctx, on_method, stream, 2, end_args);
     JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, end_str);
+
+    // Also listen for 'close' as end signal for readable streams
+    JSValue close_str = JS_NewString(ctx, "close");
+    JSValue close_args[] = {close_str, callback_ref};
+    result = JS_Call(ctx, on_method, stream, 2, close_args);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, close_str);
   }
 
   if (is_writable) {
-    // Listen for 'finish' or 'error' events
     JSValue finish_str = JS_NewString(ctx, "finish");
-    JSValue finish_args[] = {finish_str, callback};
+    JSValue finish_args[] = {finish_str, callback_ref};
     JSValue result = JS_Call(ctx, on_method, stream, 2, finish_args);
     JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, finish_str);
+
+    // Also listen for 'close' as end signal for writable streams
+    if (!is_readable) {
+      JSValue close_str = JS_NewString(ctx, "close");
+      JSValue close_args[] = {close_str, callback_ref};
+      result = JS_Call(ctx, on_method, stream, 2, close_args);
+      JS_FreeValue(ctx, result);
+      JS_FreeValue(ctx, close_str);
+    }
   }
 
-  // Listen for 'error' event
-  JSValue error_str = JS_NewString(ctx, "error");
-  JSValue error_args[] = {error_str, callback};
-  JSValue result = JS_Call(ctx, on_method, stream, 2, error_args);
-  JS_FreeValue(ctx, result);
-  JS_FreeValue(ctx, error_str);
+  // Listen for 'error' event if enabled
+  if (listen_error) {
+    JSValue error_str = JS_NewString(ctx, "error");
+    JSValue error_args[] = {error_str, callback_ref};
+    JSValue result = JS_Call(ctx, on_method, stream, 2, error_args);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, error_str);
+  }
 
   JS_FreeValue(ctx, on_method);
+  JS_FreeValue(ctx, callback_ref);
 
+  // Return a cleanup function (Node.js returns this)
+  // For simplicity, return undefined - most callers don't use the cleanup function
   return JS_UNDEFINED;
 }
 

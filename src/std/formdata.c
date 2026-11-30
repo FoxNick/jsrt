@@ -22,6 +22,7 @@ typedef struct JSRT_FormDataEntry {
 // FormData implementation
 typedef struct {
   JSRT_FormDataEntry* entries;
+  JSRT_FormDataEntry* tail;  // Tail pointer for FIFO order
 } JSRT_FormData;
 
 static void JSRT_FormDataEntryFree(JSRuntime* rt, JSRT_FormDataEntry* entry) {
@@ -54,6 +55,7 @@ static JSClassDef JSRT_FormDataClass = {
 static JSValue JSRT_FormDataConstructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
   JSRT_FormData* formdata = malloc(sizeof(JSRT_FormData));
   formdata->entries = NULL;
+  formdata->tail = NULL;
 
   JSValue obj = JS_NewObjectClass(ctx, JSRT_FormDataClassID);
   JS_SetOpaque(obj, formdata);
@@ -77,20 +79,47 @@ static void JSRT_FormDataAddEntry(JSContext* ctx, JSRT_FormData* formdata, const
   entry->name = strdup(name);
   entry->value = JS_DupValue(ctx, value);
   entry->filename = filename ? strdup(filename) : NULL;
-  entry->next = formdata->entries;
-  formdata->entries = entry;
+  entry->next = NULL;
+  // Append at tail for FIFO (insertion) order per spec
+  if (formdata->tail) {
+    formdata->tail->next = entry;
+  } else {
+    formdata->entries = entry;
+  }
+  formdata->tail = entry;
 }
 
 static void JSRT_FormDataRemoveEntry(JSRuntime* rt, JSRT_FormData* formdata, const char* name) {
+  // Remove ALL entries matching name (per spec)
   JSRT_FormDataEntry** entry = &formdata->entries;
   while (*entry) {
     if (strcmp((*entry)->name, name) == 0) {
       JSRT_FormDataEntry* to_remove = *entry;
       *entry = (*entry)->next;
+      // Update tail if we removed the last entry
+      if (to_remove == formdata->tail) {
+        // Find new tail: if *entry is NULL, tail is the previous node;
+        // but since we are in a singly linked list, we need to recompute
+        if (*entry == NULL) {
+          // We removed the tail; find the new tail
+          JSRT_FormDataEntry* p = formdata->entries;
+          if (p) {
+            while (p->next) p = p->next;
+            formdata->tail = p;
+          } else {
+            formdata->tail = NULL;
+          }
+        }
+        // else: tail didn't change since there are more entries after
+      }
       JSRT_FormDataEntryFree(rt, to_remove);
-      return;
+    } else {
+      entry = &(*entry)->next;
     }
-    entry = &(*entry)->next;
+  }
+  // If list is now empty, ensure tail is NULL
+  if (formdata->entries == NULL) {
+    formdata->tail = NULL;
   }
 }
 
@@ -257,6 +286,59 @@ static JSValue JSRT_FormDataForEach(JSContext* ctx, JSValueConst this_val, int a
   return JS_UNDEFINED;
 }
 
+static JSValue JSRT_FormDataEntries(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_FormData* formdata = JS_GetOpaque(this_val, JSRT_FormDataClassID);
+  if (!formdata) {
+    return JS_EXCEPTION;
+  }
+
+  // Return an array of [name, value] pairs (simplified iterator)
+  JSValue result = JS_NewArray(ctx);
+  uint32_t index = 0;
+  JSRT_FormDataEntry* entry = formdata->entries;
+  while (entry) {
+    JSValue pair = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, pair, 0, JS_NewString(ctx, entry->name));
+    JS_SetPropertyUint32(ctx, pair, 1, JS_DupValue(ctx, entry->value));
+    // JS_SetPropertyUint32 consumes the value, so no JS_FreeValue needed for pair
+    JS_SetPropertyUint32(ctx, result, index++, pair);
+    entry = entry->next;
+  }
+  return result;
+}
+
+static JSValue JSRT_FormDataKeys(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_FormData* formdata = JS_GetOpaque(this_val, JSRT_FormDataClassID);
+  if (!formdata) {
+    return JS_EXCEPTION;
+  }
+
+  JSValue result = JS_NewArray(ctx);
+  uint32_t index = 0;
+  JSRT_FormDataEntry* entry = formdata->entries;
+  while (entry) {
+    JS_SetPropertyUint32(ctx, result, index++, JS_NewString(ctx, entry->name));
+    entry = entry->next;
+  }
+  return result;
+}
+
+static JSValue JSRT_FormDataValues(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_FormData* formdata = JS_GetOpaque(this_val, JSRT_FormDataClassID);
+  if (!formdata) {
+    return JS_EXCEPTION;
+  }
+
+  JSValue result = JS_NewArray(ctx);
+  uint32_t index = 0;
+  JSRT_FormDataEntry* entry = formdata->entries;
+  while (entry) {
+    JS_SetPropertyUint32(ctx, result, index++, JS_DupValue(ctx, entry->value));
+    entry = entry->next;
+  }
+  return result;
+}
+
 void JSRT_RuntimeSetupStdFormData(JSRT_Runtime* rt) {
   JSRT_Debug("JSRT_RuntimeSetupStdFormData: initializing FormData API");
 
@@ -276,6 +358,11 @@ void JSRT_RuntimeSetupStdFormData(JSRT_Runtime* rt) {
   JS_SetPropertyStr(ctx, formdata_proto, "has", JS_NewCFunction(ctx, JSRT_FormDataHas, "has", 1));
   JS_SetPropertyStr(ctx, formdata_proto, "set", JS_NewCFunction(ctx, JSRT_FormDataSet, "set", 2));
   JS_SetPropertyStr(ctx, formdata_proto, "forEach", JS_NewCFunction(ctx, JSRT_FormDataForEach, "forEach", 1));
+  JS_SetPropertyStr(ctx, formdata_proto, "entries", JS_NewCFunction(ctx, JSRT_FormDataEntries, "entries", 0));
+  JS_SetPropertyStr(ctx, formdata_proto, "keys", JS_NewCFunction(ctx, JSRT_FormDataKeys, "keys", 0));
+  JS_SetPropertyStr(ctx, formdata_proto, "values", JS_NewCFunction(ctx, JSRT_FormDataValues, "values", 0));
+  // Symbol.iterator aliases to entries() per spec
+  JS_SetPropertyStr(ctx, formdata_proto, "[Symbol.iterator]", JS_NewCFunction(ctx, JSRT_FormDataEntries, "[Symbol.iterator]", 0));
 
   JS_SetClassProto(ctx, JSRT_FormDataClassID, formdata_proto);
 

@@ -1,6 +1,15 @@
 #include "../../util/debug.h"
 #include "child_process_internal.h"
 
+/* On Android/Bionic, stdout/stderr/stdin are macros which conflict with
+ * local JSValue variables of the same name. Undefine them since this
+ * file never uses the FILE* versions. */
+#ifdef __ANDROID__
+#undef stdout
+#undef stderr
+#undef stdin
+#endif
+
 // Forward declarations
 static JSValue create_buffer_from_data(JSContext* ctx, const char* data, size_t len);
 static char** js_array_to_string_array(JSContext* ctx, JSValue arr);
@@ -310,7 +319,7 @@ JSValue js_child_process_spawn_sync(JSContext* ctx, JSValueConst this_val, int a
     JS_FreeCString(ctx, command);
     if (args)
       free_string_array(args);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
     return JS_ThrowInternalError(ctx, "Failed to create event loop");
   }
 
@@ -338,7 +347,7 @@ JSValue js_child_process_spawn_sync(JSContext* ctx, JSValueConst this_val, int a
     JS_FreeCString(ctx, command);
     if (args)
       free_string_array(args);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
     return JS_ThrowOutOfMemory(ctx);
   }
   uv_args[0] = (char*)command;
@@ -397,7 +406,7 @@ JSValue js_child_process_spawn_sync(JSContext* ctx, JSValueConst this_val, int a
     JS_FreeCString(ctx, command);
     if (args)
       free_string_array(args);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
 
     // Create error result
     JSValue result_obj = JS_NewObject(ctx);
@@ -517,7 +526,7 @@ JSValue js_child_process_spawn_sync(JSContext* ctx, JSValueConst this_val, int a
   JS_FreeCString(ctx, command);
   if (args)
     free_string_array(args);
-  free_spawn_options(&options);
+  free_spawn_options(ctx, &options);
 
   return result_obj;
 }

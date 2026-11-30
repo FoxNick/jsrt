@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "process.h"
+#include "process_node.h"
 
 #ifdef _WIN32
 #include <psapi.h>
@@ -10,28 +11,12 @@
 #endif
 
 // Node.js process.nextTick() implementation
+// Delegates to the queue-based implementation in process_node.c which is
+// properly integrated into the event loop via jsrt_process_execute_next_tick.
+// Using setTimeout(fn, 0) is incorrect because nextTick callbacks must run
+// as microtasks (before timers and I/O), not as macrotasks.
 JSValue js_process_nextTick(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
-    return JS_ThrowTypeError(ctx, "Callback must be a function");
-  }
-
-  // Queue the callback to run on the next iteration of the event loop
-  // For now, use setTimeout with 0 delay as a simple implementation
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue setTimeout = JS_GetPropertyStr(ctx, global, "setTimeout");
-
-  if (JS_IsFunction(ctx, setTimeout)) {
-    JSValue args[2] = {argv[0], JS_NewInt32(ctx, 0)};
-    JSValue result = JS_Call(ctx, setTimeout, global, 2, args);
-    JS_FreeValue(ctx, args[1]);
-    JS_FreeValue(ctx, setTimeout);
-    JS_FreeValue(ctx, global);
-    return result;
-  }
-
-  JS_FreeValue(ctx, setTimeout);
-  JS_FreeValue(ctx, global);
-  return JS_ThrowInternalError(ctx, "setTimeout not available");
+  return js_process_next_tick(ctx, this_val, argc, argv);
 }
 
 // Node.js process.memoryUsage() implementation

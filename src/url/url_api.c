@@ -206,6 +206,62 @@ static JSValue JSRT_URLConstructor(JSContext* ctx, JSValueConst new_target, int 
   return obj;
 }
 
+// URL.canParse(url[, base]) static method
+// Returns true if the URL parses successfully, false otherwise (never throws on parse failure).
+static JSValue JSRT_URLCanParse(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_NewBool(ctx, 0);
+  }
+
+  // Convert the url argument to a USVString (UTF-8 with surrogate replacement), mirroring the
+  // constructor. If conversion itself fails (e.g. ToString throws or OOM), propagate the error.
+  size_t url_str_len;
+  char* url_str_raw = JSRT_StringToUTF8WithSurrogateReplacement(ctx, argv[0], &url_str_len);
+  if (!url_str_raw) {
+    return JS_EXCEPTION;
+  }
+
+  char* url_str = JSRT_StripURLControlCharacters(url_str_raw, url_str_len);
+  free(url_str_raw);
+  if (!url_str) {
+    // Malformed URL string - treat as unparseable rather than throwing.
+    return JS_NewBool(ctx, 0);
+  }
+
+  char* base_str_raw = NULL;
+  char* base_str = NULL;
+  if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+    size_t base_str_len;
+    base_str_raw = JSRT_StringToUTF8WithSurrogateReplacement(ctx, argv[1], &base_str_len);
+    if (!base_str_raw) {
+      free(url_str);
+      return JS_EXCEPTION;
+    }
+    base_str = JSRT_StripURLControlCharacters(base_str_raw, base_str_len);
+    free(base_str_raw);
+    if (!base_str) {
+      free(url_str);
+      return JS_NewBool(ctx, 0);
+    }
+  }
+
+  // Attempt parsing directly at the C level so no JS exception is set on failure.
+  JSRT_URL* url = JSRT_ParseURL(url_str, base_str);
+
+  free(url_str);
+  free(base_str);  // free(NULL) is a safe no-op
+
+  if (url) {
+    // Successfully parsed: free the temporary structure and return true.
+    // A freshly parsed URL has ctx == NULL and search_params == JS_UNDEFINED, so
+    // JSRT_FreeURL will not touch any JSValue here.
+    JSRT_FreeURL(url);
+    return JS_NewBool(ctx, 1);
+  }
+
+  return JS_NewBool(ctx, 0);
+}
+
 // Property getters
 static JSValue JSRT_URLGetHref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
@@ -392,6 +448,252 @@ static JSValue JSRT_URLSetSearch(JSContext* ctx, JSValueConst this_val, int argc
 
   JS_FreeCString(ctx, new_search);
   return JS_UNDEFINED;
+}
+
+// ---- URL Property Setters ----
+// Each setter follows the same safe pattern as JSRT_URLSetSearch:
+// 1. Validate arguments
+// 2. Check opaque_path where relevant
+// 3. Free old field value, set new value
+// 4. Call build_href() to rebuild the href string
+// This avoids the complex reparse approach that could corrupt memory.
+
+static JSValue JSRT_URLSetHref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+
+  const char* new_href = JS_ToCString(ctx, argv[0]);
+  if (!new_href) return JS_EXCEPTION;
+
+  // Parse the new URL
+  JSRT_URL* new_url = JSRT_ParseURL(new_href, NULL);
+  JS_FreeCString(ctx, new_href);
+  if (!new_url) {
+    return JS_ThrowTypeError(ctx, "Invalid URL");
+  }
+
+  // Preserve search_params and ctx
+  JSValue saved_sp = url->search_params;
+  JSContext* saved_ctx = url->ctx;
+  new_url->search_params = saved_sp;
+  new_url->ctx = saved_ctx;
+
+  // Update cached searchParams if exists
+  if (!JS_IsUndefined(saved_sp)) {
+    JSRT_URLSearchParams* sp = JS_GetOpaque2(ctx, saved_sp, JSRT_URLSearchParamsClassID);
+    if (sp) {
+      JSRT_URLSearchParam* param = sp->params;
+      while (param) { JSRT_URLSearchParam* next = param->next; free(param->name); free(param->value); free(param); param = next; }
+      JSRT_URLSearchParams* new_sp = JSRT_ParseSearchParams(new_url->search, strlen(new_url->search));
+      if (new_sp) { sp->params = new_sp->params; new_sp->params = NULL; JSRT_FreeSearchParams(new_sp); }
+      else { sp->params = NULL; }
+    }
+  }
+
+  // Swap all fields: free old, copy new
+  free(url->href); url->href = new_url->href; new_url->href = NULL;
+  free(url->protocol); url->protocol = new_url->protocol; new_url->protocol = NULL;
+  free(url->username); url->username = new_url->username; new_url->username = NULL;
+  free(url->password); url->password = new_url->password; new_url->password = NULL;
+  free(url->host); url->host = new_url->host; new_url->host = NULL;
+  free(url->hostname); url->hostname = new_url->hostname; new_url->hostname = NULL;
+  free(url->port); url->port = new_url->port; new_url->port = NULL;
+  free(url->pathname); url->pathname = new_url->pathname; new_url->pathname = NULL;
+  free(url->search); url->search = new_url->search; new_url->search = NULL;
+  free(url->hash); url->hash = new_url->hash; new_url->hash = NULL;
+  free(url->origin); url->origin = new_url->origin; new_url->origin = NULL;
+  url->has_password_field = new_url->has_password_field;
+  url->double_colon_at_pattern = new_url->double_colon_at_pattern;
+  url->opaque_path = new_url->opaque_path;
+  url->has_authority_syntax = new_url->has_authority_syntax;
+
+  JSRT_FreeURL(new_url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetProtocol(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+
+  const char* new_proto = JS_ToCString(ctx, argv[0]);
+  if (!new_proto) return JS_EXCEPTION;
+
+  // Ensure protocol ends with ':'
+  size_t len = strlen(new_proto);
+  char* proto_str;
+  if (len > 0 && new_proto[len - 1] == ':') {
+    proto_str = strdup(new_proto);
+  } else {
+    proto_str = malloc(len + 2);
+    if (proto_str) snprintf(proto_str, len + 2, "%s:", new_proto);
+  }
+  JS_FreeCString(ctx, new_proto);
+  if (!proto_str) return JS_EXCEPTION;
+
+  free(url->protocol);
+  url->protocol = proto_str;
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetUsername(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+  if (url->opaque_path) return JS_UNDEFINED;
+
+  const char* new_user = JS_ToCString(ctx, argv[0]);
+  if (!new_user) return JS_EXCEPTION;
+
+  free(url->username);
+  url->username = strdup(new_user);
+  JS_FreeCString(ctx, new_user);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetPassword(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+  if (url->opaque_path) return JS_UNDEFINED;
+
+  const char* new_pass = JS_ToCString(ctx, argv[0]);
+  if (!new_pass) return JS_EXCEPTION;
+
+  free(url->password);
+  url->password = strdup(new_pass);
+  url->has_password_field = 1;
+  JS_FreeCString(ctx, new_pass);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetHost(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+  if (url->opaque_path) return JS_UNDEFINED;
+
+  const char* new_host = JS_ToCString(ctx, argv[0]);
+  if (!new_host) return JS_EXCEPTION;
+
+  // Parse hostname and port from new_host
+  // Handle IPv6: [::1]:8080
+  const char* colon = NULL;
+  if (new_host[0] == '[') {
+    // IPv6: find closing bracket
+    const char* bracket = strchr(new_host, ']');
+    if (bracket) {
+      colon = *(bracket + 1) == ':' ? bracket + 1 : NULL;
+    }
+  } else {
+    colon = strrchr(new_host, ':');
+  }
+
+  if (colon) {
+    size_t host_len = colon - new_host;
+    char* new_hostname = malloc(host_len + 1);
+    if (new_hostname) { memcpy(new_hostname, new_host, host_len); new_hostname[host_len] = '\0'; }
+    char* new_port = strdup(colon + 1);
+    free(url->hostname); url->hostname = new_hostname ? new_hostname : url->hostname;
+    free(url->port); url->port = new_port;
+  } else {
+    free(url->hostname); url->hostname = strdup(new_host);
+    free(url->port); url->port = strdup("");
+  }
+
+  // Update host field too
+  free(url->host);
+  url->host = strdup(new_host);
+  JS_FreeCString(ctx, new_host);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetHostname(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+  if (url->opaque_path) return JS_UNDEFINED;
+
+  const char* new_hostname = JS_ToCString(ctx, argv[0]);
+  if (!new_hostname) return JS_EXCEPTION;
+
+  free(url->hostname);
+  url->hostname = strdup(new_hostname);
+  JS_FreeCString(ctx, new_hostname);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetPort(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+  if (url->opaque_path) return JS_UNDEFINED;
+
+  const char* new_port = JS_ToCString(ctx, argv[0]);
+  if (!new_port) return JS_EXCEPTION;
+
+  free(url->port);
+  url->port = strdup(new_port);
+  JS_FreeCString(ctx, new_port);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetPathname(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+  if (url->opaque_path) return JS_UNDEFINED;
+
+  const char* new_path = JS_ToCString(ctx, argv[0]);
+  if (!new_path) return JS_EXCEPTION;
+
+  free(url->pathname);
+  url->pathname = strdup(new_path);
+  JS_FreeCString(ctx, new_path);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+static JSValue JSRT_URLSetHash(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_URL* url = JS_GetOpaque2(ctx, this_val, JSRT_URLClassID);
+  if (!url) return JS_EXCEPTION;
+  if (argc < 1) return JS_UNDEFINED;
+
+  const char* new_hash = JS_ToCString(ctx, argv[0]);
+  if (!new_hash) return JS_EXCEPTION;
+
+  free(url->hash);
+  if (new_hash[0] == '#') {
+    url->hash = strdup(new_hash);
+  } else if (strlen(new_hash) > 0) {
+    size_t len = strlen(new_hash);
+    url->hash = malloc(len + 2);
+    if (url->hash) snprintf(url->hash, len + 2, "#%s", new_hash);
+  } else {
+    url->hash = strdup("");
+  }
+  JS_FreeCString(ctx, new_hash);
+  build_href(url);
+  return JS_UNDEFINED;
+}
+
+// URL.parse(url[, base]) - returns URL object or null (no throw)
+static JSValue JSRT_URLParse(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_NULL;
+  JSValue result = JSRT_URLConstructor(ctx, JS_UNDEFINED, argc, argv);
+  if (JS_IsException(result)) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+    return JS_NULL;
+  }
+  return result;
 }
 
 static JSValue JSRT_URLGetHash(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -600,18 +902,27 @@ void JSRT_RuntimeSetupStdURL(JSRT_Runtime* rt) {
 
   JSValue url_proto = JS_NewObject(ctx);
 
-  // Properties with getters
+  // Properties with getters and setters
   JSValue get_href = JS_NewCFunction(ctx, JSRT_URLGetHref, "get href", 0);
+  JSValue set_href = JS_NewCFunction(ctx, JSRT_URLSetHref, "set href", 1);
   JSValue get_protocol = JS_NewCFunction(ctx, JSRT_URLGetProtocol, "get protocol", 0);
+  JSValue set_protocol = JS_NewCFunction(ctx, JSRT_URLSetProtocol, "set protocol", 1);
   JSValue get_username = JS_NewCFunction(ctx, JSRT_URLGetUsername, "get username", 0);
+  JSValue set_username = JS_NewCFunction(ctx, JSRT_URLSetUsername, "set username", 1);
   JSValue get_password = JS_NewCFunction(ctx, JSRT_URLGetPassword, "get password", 0);
+  JSValue set_password = JS_NewCFunction(ctx, JSRT_URLSetPassword, "set password", 1);
   JSValue get_host = JS_NewCFunction(ctx, JSRT_URLGetHost, "get host", 0);
+  JSValue set_host = JS_NewCFunction(ctx, JSRT_URLSetHost, "set host", 1);
   JSValue get_hostname = JS_NewCFunction(ctx, JSRT_URLGetHostname, "get hostname", 0);
+  JSValue set_hostname = JS_NewCFunction(ctx, JSRT_URLSetHostname, "set hostname", 1);
   JSValue get_port = JS_NewCFunction(ctx, JSRT_URLGetPort, "get port", 0);
+  JSValue set_port = JS_NewCFunction(ctx, JSRT_URLSetPort, "set port", 1);
   JSValue get_pathname = JS_NewCFunction(ctx, JSRT_URLGetPathname, "get pathname", 0);
+  JSValue set_pathname = JS_NewCFunction(ctx, JSRT_URLSetPathname, "set pathname", 1);
   JSValue get_search = JS_NewCFunction(ctx, JSRT_URLGetSearch, "get search", 0);
   JSValue set_search = JS_NewCFunction(ctx, JSRT_URLSetSearch, "set search", 1);
   JSValue get_hash = JS_NewCFunction(ctx, JSRT_URLGetHash, "get hash", 0);
+  JSValue set_hash = JS_NewCFunction(ctx, JSRT_URLSetHash, "set hash", 1);
   JSValue get_origin = JS_NewCFunction(ctx, JSRT_URLGetOrigin, "get origin", 0);
   JSValue get_search_params = JS_NewCFunction(ctx, JSRT_URLGetSearchParams, "get searchParams", 0);
 
@@ -628,16 +939,16 @@ void JSRT_RuntimeSetupStdURL(JSRT_Runtime* rt) {
   JSAtom origin_atom = JS_NewAtom(ctx, "origin");
   JSAtom search_params_atom = JS_NewAtom(ctx, "searchParams");
 
-  JS_DefinePropertyGetSet(ctx, url_proto, href_atom, get_href, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, protocol_atom, get_protocol, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, username_atom, get_username, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, password_atom, get_password, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, host_atom, get_host, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, hostname_atom, get_hostname, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, port_atom, get_port, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, pathname_atom, get_pathname, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, search_atom, get_search, set_search, JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyGetSet(ctx, url_proto, hash_atom, get_hash, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, href_atom, get_href, set_href, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, protocol_atom, get_protocol, set_protocol, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, username_atom, get_username, set_username, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, password_atom, get_password, set_password, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, host_atom, get_host, set_host, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, hostname_atom, get_hostname, set_hostname, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, port_atom, get_port, set_port, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, pathname_atom, get_pathname, set_pathname, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, search_atom, get_search, set_search, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_DefinePropertyGetSet(ctx, url_proto, hash_atom, get_hash, set_hash, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
   JS_DefinePropertyGetSet(ctx, url_proto, origin_atom, get_origin, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
   JS_DefinePropertyGetSet(ctx, url_proto, search_params_atom, get_search_params, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
 
@@ -668,7 +979,31 @@ void JSRT_RuntimeSetupStdURL(JSRT_Runtime* rt) {
   // Set the prototype's constructor property
   JS_SetPropertyStr(ctx, url_proto, "constructor", JS_DupValue(ctx, url_ctor));
 
+  // Static method: URL.canParse(url[, base])
+  JS_SetPropertyStr(ctx, url_ctor, "canParse", JS_NewCFunction(ctx, JSRT_URLCanParse, "canParse", 2));
+
+  // Static method: URL.parse(url[, base]) - returns URL or null
+  JS_SetPropertyStr(ctx, url_ctor, "parse", JS_NewCFunction(ctx, JSRT_URLParse, "parse", 2));
+
   JS_SetPropertyStr(ctx, rt->global, "URL", url_ctor);
+
+  // Symbol.toStringTag for URL prototype
+  {
+    JSValue global_obj = JS_GetGlobalObject(ctx);
+    JSValue symbol_obj = JS_GetPropertyStr(ctx, global_obj, "Symbol");
+    if (JS_IsObject(symbol_obj)) {
+      JSValue tag = JS_GetPropertyStr(ctx, symbol_obj, "toStringTag");
+      if (JS_IsSymbol(tag)) {
+        JS_DefinePropertyValue(ctx, url_proto, JS_ValueToAtom(ctx, tag), JS_NewString(ctx, "URL"), JS_PROP_CONFIGURABLE);
+      }
+      JS_FreeValue(ctx, tag);
+    }
+    JS_FreeValue(ctx, symbol_obj);
+    JS_FreeValue(ctx, global_obj);
+    // Clear any pending exception
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+  }
 
   // Register URLSearchParams class
   JS_NewClassID(&JSRT_URLSearchParamsClassID);
@@ -691,6 +1026,24 @@ void JSRT_RuntimeSetupStdURL(JSRT_Runtime* rt) {
   JS_SetPropertyStr(ctx, search_params_proto, "constructor", JS_DupValue(ctx, search_params_ctor));
 
   JS_SetPropertyStr(ctx, rt->global, "URLSearchParams", search_params_ctor);
+
+  // Symbol.toStringTag for URLSearchParams prototype
+  {
+    JSValue global_obj = JS_GetGlobalObject(ctx);
+    JSValue symbol_obj = JS_GetPropertyStr(ctx, global_obj, "Symbol");
+    if (JS_IsObject(symbol_obj)) {
+      JSValue tag = JS_GetPropertyStr(ctx, symbol_obj, "toStringTag");
+      if (JS_IsSymbol(tag)) {
+        JS_DefinePropertyValue(ctx, search_params_proto, JS_ValueToAtom(ctx, tag),
+                               JS_NewString(ctx, "URLSearchParams"), JS_PROP_CONFIGURABLE);
+      }
+      JS_FreeValue(ctx, tag);
+    }
+    JS_FreeValue(ctx, symbol_obj);
+    JS_FreeValue(ctx, global_obj);
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+  }
 
   JSRT_Debug("URL/URLSearchParams API setup completed");
 }

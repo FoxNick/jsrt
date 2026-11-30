@@ -74,6 +74,7 @@ int js_stream_attach_impl(JSContext* ctx, JSValueConst public_obj, JSValue holde
 void parse_stream_options(JSContext* ctx, JSValueConst options_obj, StreamOptions* opts);
 JSValue init_stream_event_emitter(JSContext* ctx, JSValue stream_obj);
 void stream_emit(JSContext* ctx, JSValueConst stream_obj, const char* event_name, int argc, JSValueConst* argv);
+void stream_end_pipes(JSContext* ctx, JSStreamData* stream);
 JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_stream_once(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_stream_emit(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -98,6 +99,8 @@ JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
 // writable.c
 JSValue js_writable_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv);
+JSValue js_writable_init_generic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 void js_writable_init_prototype(JSContext* ctx, JSValue writable_proto);
 
 // duplex.c
@@ -114,7 +117,10 @@ JSValue js_passthrough_constructor(JSContext* ctx, JSValueConst new_target, int 
 void js_passthrough_init_prototype(JSContext* ctx, JSValue passthrough_proto);
 
 // stream.c
-JSValue js_stream_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv);
+JSValue js_stream_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+// Get stream data from any readable-like object (Readable, Duplex, Transform, PassThrough)
+JSStreamData* get_readable_stream_data(JSContext* ctx, JSValueConst this_val);
 JSValue js_stream_pipe(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // Initialize stream classes (must be called before creating any streams)

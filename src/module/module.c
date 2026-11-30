@@ -372,7 +372,7 @@ static char* resolve_exports_entry(JSContext* ctx, JSValue entry, const char* pa
   }
 
   if (JS_IsObject(entry)) {
-    const char* esm_keys[] = {"import", "module", "browser", "default", "require", NULL};
+    const char* esm_keys[] = {"import", "module", "default", "require", NULL};
     const char* cjs_keys[] = {"require", "default", "node", "import", NULL};
     const char** keys = is_esm ? esm_keys : cjs_keys;
 
@@ -1071,10 +1071,11 @@ JSModuleDef* JSRT_StdModuleLoader(JSContext* ctx, const char* module_name, void*
     } else {
       // Relative path - make it absolute
       char cwd[1024];
-      if (getcwd(cwd, sizeof(cwd))) {
+      if (getcwd(cwd, sizeof(cwd)) || (readlink("/proc/self/cwd", cwd, sizeof(cwd)-1) > 0)) {
+        size_t clen = strlen(cwd);
         free(url);
-        url = malloc(strlen(cwd) + strlen(module_name) + 9);  // "file://" + cwd + "/" + module_name + null
-        snprintf(url, strlen(cwd) + strlen(module_name) + 9, "file://%s/%s", cwd, module_name);
+        url = malloc(clen + strlen(module_name) + 9);
+        snprintf(url, clen + strlen(module_name) + 9, "file://%s/%s", cwd, module_name);
       } else {
         snprintf(url, strlen(module_name) + 8, "file://%s", module_name);
       }
@@ -1310,8 +1311,9 @@ static JSValue js_require(JSContext* ctx, JSValueConst this_val, int argc, JSVal
   JS_FreeValue(ctx, esm_context_prop);
   JS_FreeValue(ctx, global);
 
-  // Use ES module context if available, otherwise current_module_path
-  const char* effective_module_path = esm_context_path ? esm_context_path : current_module_path;
+  // Use current_module_path (CJS context) if available, otherwise ES module context
+  // This ensures that require() inside CJS modules resolves relative paths correctly
+  const char* effective_module_path = current_module_path ? current_module_path : esm_context_path;
   const char* npm_base_path = effective_module_path ? effective_module_path : entry_module_path;
 
   // Handle jsrt: modules
@@ -1385,10 +1387,31 @@ static JSValue js_require(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     return result;
   }
 
+  // Node standard: require() accepts file:// URLs. Strip scheme/authority and
+  // query so resolution treats it as a plain absolute path. Without this, a
+  // file:// URL (e.g. from an ESM->CJS wrapper) is mistaken for a bare specifier
+  // and resolved as <cwd>/file://... -> FILE_NOT_FOUND.
+  char* name_buf = NULL;  // owns a normalized copy when module_name is file://
+  const char* req_name = module_name;
+  if (strncmp(module_name, "file://", 7) == 0) {
+    const char* p = module_name + 7;
+    if (strncmp(p, "localhost/", 10) == 0) {
+      p += 9;  // keep the leading '/'
+    }
+    size_t fplen = strlen(p);
+    char* q = memchr(p, '?', fplen);
+    if (q) fplen = (size_t)(q - p);       // strip ?query (cache-busting)
+    char* frag = memchr(p, '#', fplen);
+    if (frag) fplen = (size_t)(frag - p); // strip #fragment
+    name_buf = strndup(p, fplen);
+    req_name = name_buf;
+    JSRT_Debug("js_require: normalized file:// URL '%s' to '%s'", module_name, req_name);
+  }
+
   // Check if this is a bare module name (npm package)
   char* resolved_path;
 
-  if (!is_relative_path(module_name) && !is_absolute_path(module_name)) {
+  if (!is_relative_path(req_name) && !is_absolute_path(req_name)) {
     // Check if this is an npm package and if it's an ES module
     JSRT_Debug("js_require: trying npm module resolution");
 
@@ -1397,7 +1420,7 @@ static JSValue js_require(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     if (!start_dir)
       start_dir = strdup(".");
 
-    char* package_dir = find_node_modules_path(start_dir, module_name);
+    char* package_dir = find_node_modules_path(start_dir, req_name);
     free(start_dir);
 
     // For CommonJS require(), we skip ES module checking to avoid runtime conflicts
@@ -1407,17 +1430,19 @@ static JSValue js_require(JSContext* ctx, JSValueConst this_val, int argc, JSVal
       free(package_dir);
     }
 
-    resolved_path = resolve_npm_module(module_name, npm_base_path, false);
+    resolved_path = resolve_npm_module(req_name, npm_base_path, false);
     if (!resolved_path) {
       // Fallback to treating as relative path
       JSRT_Debug("js_require: npm resolution failed, falling back to module path resolution");
-      resolved_path = resolve_module_path(module_name, effective_module_path);
+      resolved_path = resolve_module_path(req_name, effective_module_path);
     }
   } else {
     // Resolve relative/absolute paths normally
     JSRT_Debug("js_require: resolving relative/absolute path");
-    resolved_path = resolve_module_path(module_name, effective_module_path);
+    resolved_path = resolve_module_path(req_name, effective_module_path);
   }
+  free(name_buf);  // req_name no longer needed; all further code uses resolved_path
+  name_buf = NULL;
   char* final_path = try_extensions(resolved_path);
 
   if (!final_path) {

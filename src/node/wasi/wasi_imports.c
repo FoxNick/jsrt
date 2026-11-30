@@ -27,8 +27,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <uv.h>
-#include <wasm_export.h>
-#include "../../../deps/wamr/core/shared/platform/include/platform_wasi_types.h"
+#include "wasi_constants.h"
 
 /**
  * WASI syscall implementations
@@ -2191,9 +2190,6 @@ static JSValue wasi_proc_exit(JSContext* ctx, JSValueConst this_val, int argc, J
   if (wasi) {
     wasi->exit_code = (int)exit_code;
     wasi->exit_requested = true;
-    if (wasi->wamr_instance) {
-      wasm_runtime_set_exception(wasi->wamr_instance, "WASI proc_exit");
-    }
 
     if (!wasi->options.return_on_exit) {
       exit((int)exit_code);

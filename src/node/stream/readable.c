@@ -79,6 +79,7 @@ static JSValue js_readable_read(JSContext* ctx, JSValueConst this_val, int argc,
     if (stream->ended && !stream->ended_emitted) {
       stream->ended_emitted = true;
       stream_emit(ctx, this_val, "end", 0, NULL);
+      stream_end_pipes(ctx, stream);
     }
 
     return JS_NULL;
@@ -103,6 +104,7 @@ static JSValue js_readable_read(JSContext* ctx, JSValueConst this_val, int argc,
   if (stream->ended && stream->buffer_size == 0 && !stream->ended_emitted) {
     stream->ended_emitted = true;
     stream_emit(ctx, this_val, "end", 0, NULL);
+    stream_end_pipes(ctx, stream);
   }
 
   return data;
@@ -110,7 +112,7 @@ static JSValue js_readable_read(JSContext* ctx, JSValueConst this_val, int argc,
 
 // Readable.prototype.push(chunk, [encoding])
 JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_readable_class_id);
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
   if (!stream) {
     return JS_ThrowTypeError(ctx, "Not a readable stream");
   }
@@ -130,6 +132,8 @@ JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     if (!stream->ended_emitted && stream->buffer_size == 0) {
       stream->ended_emitted = true;
       stream_emit(ctx, this_val, "end", 0, NULL);
+      // End all pipe destinations (pipe end forwarding)
+      stream_end_pipes(ctx, stream);
     }
 
     return JS_NewBool(ctx, false);
@@ -141,7 +145,37 @@ JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     stream->buffered_data = realloc(stream->buffered_data, sizeof(JSValue) * stream->buffer_capacity);
   }
 
-  stream->buffered_data[stream->buffer_size++] = JS_DupValue(ctx, chunk);
+  // Apply encoding if set (convert ArrayBuffer/Buffer to string)
+  JSValue processed_chunk = JS_DupValue(ctx, chunk);
+  if (stream->options.encoding && strlen(stream->options.encoding) > 0) {
+    // Try to convert ArrayBuffer to string
+    size_t buf_len;
+    uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_len, chunk);
+    if (buf_data) {
+      // Try to get as typed array buffer
+      processed_chunk = JS_NewStringLen(ctx, (const char*)buf_data, buf_len);
+    } else {
+      // Try .buffer property (for TypedArray/Buffer objects)
+      JSValue buf_val = JS_GetPropertyStr(ctx, chunk, "buffer");
+      if (!JS_IsUndefined(buf_val)) {
+        buf_data = JS_GetArrayBuffer(ctx, &buf_len, buf_val);
+        if (buf_data) {
+          // Also check for byteOffset and byteLength
+          JSValue byte_offset = JS_GetPropertyStr(ctx, chunk, "byteOffset");
+          JSValue byte_length = JS_GetPropertyStr(ctx, chunk, "byteLength");
+          int32_t offset = 0, length = buf_len;
+          JS_ToInt32(ctx, &offset, byte_offset);
+          JS_ToInt32(ctx, &length, byte_length);
+          processed_chunk = JS_NewStringLen(ctx, (const char*)(buf_data + offset), length);
+          JS_FreeValue(ctx, byte_offset);
+          JS_FreeValue(ctx, byte_length);
+        }
+      }
+      JS_FreeValue(ctx, buf_val);
+    }
+  }
+
+  stream->buffered_data[stream->buffer_size++] = processed_chunk;
 
   // If in flowing mode, emit 'data' event immediately
   if (stream->flowing) {
@@ -181,6 +215,7 @@ JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     if (stream->ended && stream->buffer_size == 0 && !stream->ended_emitted) {
       stream->ended_emitted = true;
       stream_emit(ctx, this_val, "end", 0, NULL);
+      stream_end_pipes(ctx, stream);
     }
   } else {
     // In paused mode, emit 'readable' event if not already emitted
@@ -195,11 +230,14 @@ JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   int highWaterMark = stream->options.highWaterMark;
   bool backpressure = (stream->buffer_size >= (size_t)highWaterMark);
 
+  // Note: For fs.createReadStream, _read() loops internally until EOF or backpressure.
+  // For other streams, the _read() method is responsible for scheduling the next read.
+
   return JS_NewBool(ctx, !backpressure);
 }
 
 // Helper to get stream data from any readable stream type
-static JSStreamData* get_readable_stream_data(JSContext* ctx, JSValueConst this_val) {
+JSStreamData* get_readable_stream_data(JSContext* ctx, JSValueConst this_val) {
   JSStreamData* stream = js_stream_get_data(ctx, this_val, js_readable_class_id);
   if (!stream)
     stream = js_stream_get_data(ctx, this_val, js_duplex_class_id);
@@ -232,6 +270,8 @@ JSValue js_readable_resume(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     return JS_ThrowTypeError(ctx, "Not a readable stream");
   }
 
+  bool was_flowing = stream->flowing;
+
   if (!stream->flowing) {
     stream->flowing = true;
     stream_emit(ctx, this_val, "resume", 0, NULL);
@@ -246,6 +286,21 @@ JSValue js_readable_resume(JSContext* ctx, JSValueConst this_val, int argc, JSVa
       }
       stream->buffer_size--;
 
+      // Write to all piped destinations
+      if (stream->pipe_destinations != NULL && stream->pipe_count > 0) {
+        for (size_t i = 0; i < stream->pipe_count; i++) {
+          JSValue dest = stream->pipe_destinations[i];
+          JSValue write_method = JS_GetPropertyStr(ctx, dest, "write");
+          if (JS_IsFunction(ctx, write_method)) {
+            JSValue result = JS_Call(ctx, write_method, dest, 1, &data);
+            if (!JS_IsException(result)) {
+              JS_FreeValue(ctx, result);
+            }
+          }
+          JS_FreeValue(ctx, write_method);
+        }
+      }
+
       // Emit 'data' event
       stream_emit(ctx, this_val, "data", 1, &data);
 
@@ -257,7 +312,21 @@ JSValue js_readable_resume(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     if (stream->ended && stream->buffer_size == 0 && !stream->ended_emitted) {
       stream->ended_emitted = true;
       stream_emit(ctx, this_val, "end", 0, NULL);
+      stream_end_pipes(ctx, stream);
     }
+  }
+
+  // Call _read() to fetch more data if not ended and still flowing
+  // This runs both on first resume AND when called again via nextTick
+  if (!stream->ended && stream->flowing) {
+    JSValue _read_method = JS_GetPropertyStr(ctx, this_val, "_read");
+    if (JS_IsFunction(ctx, _read_method)) {
+      JSValue size_arg = JS_NewInt32(ctx, stream->options.highWaterMark);
+      JSValue ret = JS_Call(ctx, _read_method, this_val, 1, &size_arg);
+      JS_FreeValue(ctx, ret);
+      JS_FreeValue(ctx, size_arg);
+    }
+    JS_FreeValue(ctx, _read_method);
   }
 
   return JS_DupValue(ctx, this_val);  // Return this for chaining
@@ -317,16 +386,6 @@ JSValue js_readable_pipe(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
   JSValue dest = argv[0];
 
-  // Parse options (end: true by default)
-  bool end_on_finish = true;
-  if (argc > 1 && JS_IsObject(argv[1])) {
-    JSValue end_opt = JS_GetPropertyStr(ctx, argv[1], "end");
-    if (JS_IsBool(end_opt)) {
-      end_on_finish = JS_ToBool(ctx, end_opt);
-    }
-    JS_FreeValue(ctx, end_opt);
-  }
-
   // Add to pipe destinations
   if (src->pipe_destinations == NULL) {
     src->pipe_capacity = 4;
@@ -338,37 +397,30 @@ JSValue js_readable_pipe(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
   src->pipe_destinations[src->pipe_count++] = JS_DupValue(ctx, dest);
 
-  // Emit 'pipe' event
-  stream_emit(ctx, this_val, "pipe", 1, &dest);
+  // Emit 'pipe' event on destination
+  stream_emit(ctx, dest, "pipe", 1, &this_val);
 
-  // Switch to flowing mode
+  // Note: End forwarding is handled directly in C when 'end' is emitted
+  // (see stream_end_pipes calls in push(null) and resume paths)
+
+  // Start flowing by calling resume() which will call _read()
   if (!src->flowing) {
-    src->flowing = true;
-    stream_emit(ctx, this_val, "resume", 0, NULL);
-
-    // Emit queued data
-    while (src->buffer_size > 0 && src->flowing) {
-      JSValue data = src->buffered_data[0];
-
-      // Shift buffer
-      for (size_t i = 1; i < src->buffer_size; i++) {
-        src->buffered_data[i - 1] = src->buffered_data[i];
-      }
-      src->buffer_size--;
-
-      // Write to destination (simplified - doesn't handle backpressure yet)
-      JSValue write_method = JS_GetPropertyStr(ctx, dest, "write");
-      if (JS_IsFunction(ctx, write_method)) {
-        JSValue result = JS_Call(ctx, write_method, dest, 1, &data);
-        JS_FreeValue(ctx, result);
-      }
-      JS_FreeValue(ctx, write_method);
-
-      // Emit 'data' event
-      stream_emit(ctx, this_val, "data", 1, &data);
-
-      JS_FreeValue(ctx, data);
+    JSValue resume_method = JS_GetPropertyStr(ctx, this_val, "resume");
+    if (JS_IsFunction(ctx, resume_method)) {
+      JSValue ret = JS_Call(ctx, resume_method, this_val, 0, NULL);
+      JS_FreeValue(ctx, ret);
     }
+    JS_FreeValue(ctx, resume_method);
+  } else {
+    // Already flowing but might need another _read() call
+    JSValue _read_method = JS_GetPropertyStr(ctx, this_val, "_read");
+    if (JS_IsFunction(ctx, _read_method)) {
+      JSValue size_arg = JS_NewInt32(ctx, src->options.highWaterMark);
+      JSValue ret = JS_Call(ctx, _read_method, this_val, 1, &size_arg);
+      JS_FreeValue(ctx, ret);
+      JS_FreeValue(ctx, size_arg);
+    }
+    JS_FreeValue(ctx, _read_method);
   }
 
   return JS_DupValue(ctx, dest);  // Return destination for chaining

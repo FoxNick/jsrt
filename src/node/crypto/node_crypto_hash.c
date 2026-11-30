@@ -1,4 +1,5 @@
 #include "node_crypto_internal.h"
+#include "../../util/jsutils.h"
 
 //==============================================================================
 // Hash Class Implementation (Node.js createHash API)
@@ -37,22 +38,16 @@ static JSValue js_node_hash_update(JSContext* ctx, JSValueConst this_val, int ar
     return JS_ThrowTypeError(ctx, "hash.update() requires data argument");
   }
 
-  // Get data buffer
-  size_t data_len;
-  uint8_t* data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
+  // Get data as raw bytes (String / TypedArray / DataView / ArrayBuffer).
+  // jsrt_to_bytes handles byteOffset correctly for TypedArray and DataView,
+  // and uses JS_ToCStringLen (not strlen) for strings so embedded NUL bytes
+  // are preserved.
+  jsrt_bytes_t data_bytes;
+  if (jsrt_to_bytes(ctx, &data_bytes, argv[0]) != 0) {
+    return JS_ThrowTypeError(ctx, "data must be a Buffer, TypedArray, DataView, or string");
   }
-
-  if (!data) {
-    return JS_ThrowTypeError(ctx, "data must be a Buffer or TypedArray");
-  }
+  const uint8_t* data = data_bytes.start;
+  size_t data_len = data_bytes.length;
 
   // Append to buffer
   size_t new_len = hash->buffer_len + data_len;
@@ -62,6 +57,7 @@ static JSValue js_node_hash_update(JSContext* ctx, JSValueConst this_val, int ar
       new_capacity = 1024;
     uint8_t* new_buffer = js_realloc(ctx, hash->buffer, new_capacity);
     if (!new_buffer) {
+      jsrt_bytes_free(ctx, &data_bytes);
       return JS_ThrowOutOfMemory(ctx);
     }
     hash->buffer = new_buffer;
@@ -70,6 +66,8 @@ static JSValue js_node_hash_update(JSContext* ctx, JSValueConst this_val, int ar
 
   memcpy(hash->buffer + hash->buffer_len, data, data_len);
   hash->buffer_len = new_len;
+
+  jsrt_bytes_free(ctx, &data_bytes);
 
   return JS_DupValue(ctx, this_val);
 }
@@ -122,29 +120,48 @@ static JSValue js_node_hash_digest(JSContext* ctx, JSValueConst this_val, int ar
     js_free(ctx, hex);
     free(digest_data);
   } else if (encoding && (strcmp(encoding, "base64") == 0)) {
-    // Base64 encoding - create buffer first then encode
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue array_buffer = JS_NewArrayBufferCopy(ctx, digest_data, digest_size);
+    // Base64 encoding - use direct C implementation for reliability
+    char* base64_str = node_crypto_base64_encode(digest_data, digest_size);
     free(digest_data);
 
-    JSValue uint8_array_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
-    JSValue uint8_array = JS_CallConstructor(ctx, uint8_array_ctor, 1, &array_buffer);
+    if (!base64_str) {
+      if (encoding)
+        JS_FreeCString(ctx, encoding);
+      return JS_ThrowOutOfMemory(ctx);
+    }
 
-    // Use btoa for base64 encoding
-    JSValue btoa = JS_GetPropertyStr(ctx, global, "btoa");
-    JSValue spread = JS_Eval(ctx, "(...args) => String.fromCharCode(...args)", 42, NULL, 0);
-    JSValue args[] = {uint8_array};
-    JSValue str = JS_Call(ctx, spread, JS_UNDEFINED, 1, args);
-    JSValue base64_args[] = {str};
-    js_result = JS_Call(ctx, btoa, JS_UNDEFINED, 1, base64_args);
+    js_result = JS_NewString(ctx, base64_str);
+    free(base64_str);
+  } else if (encoding && strcmp(encoding, "base64url") == 0) {
+    // base64url encoding - same as base64 but with - and _ instead of + and /, and no padding
+    char* base64_str = node_crypto_base64_encode(digest_data, digest_size);
+    free(digest_data);
 
-    JS_FreeValue(ctx, spread);
-    JS_FreeValue(ctx, str);
-    JS_FreeValue(ctx, uint8_array);
-    JS_FreeValue(ctx, uint8_array_ctor);
-    JS_FreeValue(ctx, array_buffer);
-    JS_FreeValue(ctx, btoa);
-    JS_FreeValue(ctx, global);
+    if (!base64_str) {
+      if (encoding)
+        JS_FreeCString(ctx, encoding);
+      return JS_ThrowOutOfMemory(ctx);
+    }
+
+    // Convert base64 to base64url: replace '+' -> '-', '/' -> '_', strip trailing '='
+    size_t len = strlen(base64_str);
+    size_t url_len = 0;
+    for (size_t i = 0; i < len; i++) {
+      if (base64_str[i] == '+') {
+        base64_str[url_len++] = '-';
+      } else if (base64_str[i] == '/') {
+        base64_str[url_len++] = '_';
+      } else if (base64_str[i] == '=') {
+        // Stop at first padding character; everything after is also '='
+        break;
+      } else {
+        base64_str[url_len++] = base64_str[i];
+      }
+    }
+    base64_str[url_len] = '\0';
+
+    js_result = JS_NewString(ctx, base64_str);
+    free(base64_str);
   } else {
     // Return as Buffer (Uint8Array)
     JSValue global = JS_GetGlobalObject(ctx);
@@ -178,7 +195,11 @@ JSValue js_crypto_create_hash(JSContext* ctx, JSValueConst this_val, int argc, J
 
   // Map algorithm name to jsrt_crypto_algorithm_t
   jsrt_crypto_algorithm_t alg = JSRT_CRYPTO_ALG_UNKNOWN;
-  if (strcmp(algorithm, "sha256") == 0 || strcmp(algorithm, "SHA-256") == 0) {
+  if (strcmp(algorithm, "md5") == 0 || strcmp(algorithm, "MD5") == 0) {
+    alg = JSRT_CRYPTO_ALG_MD5;
+  } else if (strcmp(algorithm, "sha224") == 0 || strcmp(algorithm, "SHA-224") == 0 || strcmp(algorithm, "SHA224") == 0) {
+    alg = JSRT_CRYPTO_ALG_SHA224;
+  } else if (strcmp(algorithm, "sha256") == 0 || strcmp(algorithm, "SHA-256") == 0) {
     alg = JSRT_CRYPTO_ALG_SHA256;
   } else if (strcmp(algorithm, "sha384") == 0 || strcmp(algorithm, "SHA-384") == 0) {
     alg = JSRT_CRYPTO_ALG_SHA384;

@@ -28,6 +28,13 @@ char* jsrt_extract_protocol(const char* url) {
     return NULL;
   }
 
+  // Check for data: URIs (data:text/javascript;base64,...)
+  // data: URIs don't use :// format, so they need special detection
+  if (strncmp(url, "data:", 5) == 0) {
+    MODULE_DEBUG_PROTOCOL("Extracted protocol: data from data: URI");
+    return strdup("data");
+  }
+
   // Find '://' pattern
   const char* separator = strstr(url, "://");
   if (!separator) {
@@ -77,6 +84,11 @@ char* jsrt_extract_protocol(const char* url) {
 bool jsrt_has_protocol(const char* url) {
   if (!url) {
     return false;
+  }
+
+  // Check for data: URIs (no :// separator)
+  if (strncmp(url, "data:", 5) == 0) {
+    return true;
   }
 
   return strstr(url, "://") != NULL;

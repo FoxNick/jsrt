@@ -112,7 +112,52 @@ static JSValue JSRT_DOMExceptionConstructor(JSContext* ctx, JSValueConst new_tar
   exception->code = get_exception_code(exception->name);
 
   JSValue obj = JS_NewObjectClass(ctx, JSRT_DOMExceptionClassID);
+  if (JS_IsException(obj)) {
+    free(exception->name);
+    free(exception->message);
+    free(exception);
+    if (argc >= 1)
+      JS_FreeCString(ctx, message);
+    if (argc >= 2)
+      JS_FreeCString(ctx, name);
+    return JS_EXCEPTION;
+  }
   JS_SetOpaque(obj, exception);
+
+  // Respect new.target.prototype so subclassing (e.g. `class X extends
+  // DOMException`) works. For plain `new DOMException(...)` this is equivalent
+  // to the class prototype already set by JS_NewObjectClass.
+  if (JS_IsObject(new_target)) {
+    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    if (JS_IsObject(proto)) {
+      JS_SetPrototype(ctx, obj, proto);
+    }
+    JS_FreeValue(ctx, proto);
+  }
+
+  // DOMException inherits from Error; mirror Error instances by attaching a
+  // `stack` own property. The backtrace is built by the Error constructor
+  // (JS_NewError alone does not populate `stack`), so invoke it and copy the
+  // resulting trace onto this instance.
+  {
+    JSValue global_obj = JS_GetGlobalObject(ctx);
+    JSValue error_ctor = JS_GetPropertyStr(ctx, global_obj, "Error");
+    JS_FreeValue(ctx, global_obj);
+    if (JS_IsFunction(ctx, error_ctor)) {
+      JSValue tmp_error = JS_CallConstructor(ctx, error_ctor, 0, NULL);
+      if (!JS_IsException(tmp_error)) {
+        JSValue stack = JS_GetPropertyStr(ctx, tmp_error, "stack");
+        if (JS_IsString(stack)) {
+          // JS_DefinePropertyValueStr takes ownership of `stack`.
+          JS_DefinePropertyValueStr(ctx, obj, "stack", stack, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        } else {
+          JS_FreeValue(ctx, stack);
+        }
+        JS_FreeValue(ctx, tmp_error);
+      }
+    }
+    JS_FreeValue(ctx, error_ctor);
+  }
 
   if (argc >= 1)
     JS_FreeCString(ctx, message);
@@ -173,6 +218,35 @@ void JSRT_RuntimeSetupStdDOM(JSRT_Runtime* rt) {
 
   JS_SetClassProto(ctx, JSRT_DOMExceptionClassID, dom_exception_proto);
 
+  // DOMException inherits from Error per WebIDL: make
+  // DOMException.prototype.__proto__ === Error.prototype so that
+  // `new DOMException(...) instanceof Error` is true.
+  {
+    JSValue global_obj = JS_GetGlobalObject(ctx);
+    JSValue error_ctor = JS_GetPropertyStr(ctx, global_obj, "Error");
+    JSValue error_proto = JS_GetPropertyStr(ctx, error_ctor, "prototype");
+    JS_FreeValue(ctx, error_ctor);
+    JS_FreeValue(ctx, global_obj);
+    if (JS_IsObject(error_proto)) {
+      JS_SetPrototype(ctx, dom_exception_proto, error_proto);
+    }
+    JS_FreeValue(ctx, error_proto);
+  }
+
+  // DOMException.prototype[Symbol.toStringTag] = "DOMException"
+  {
+    JSValue global_obj = JS_GetGlobalObject(ctx);
+    JSValue symbol_obj = JS_GetPropertyStr(ctx, global_obj, "Symbol");
+    JSValue to_string_tag = JS_GetPropertyStr(ctx, symbol_obj, "toStringTag");
+    JS_FreeValue(ctx, symbol_obj);
+    JS_FreeValue(ctx, global_obj);
+    JSAtom to_string_tag_atom = JS_ValueToAtom(ctx, to_string_tag);
+    JS_DefinePropertyValue(ctx, dom_exception_proto, to_string_tag_atom, JS_NewString(ctx, "DOMException"),
+                           JS_PROP_CONFIGURABLE);
+    JS_FreeAtom(ctx, to_string_tag_atom);
+    JS_FreeValue(ctx, to_string_tag);
+  }
+
   JSValue dom_exception_ctor =
       JS_NewCFunction2(ctx, JSRT_DOMExceptionConstructor, "DOMException", 2, JS_CFUNC_constructor, 0);
 
@@ -206,6 +280,12 @@ void JSRT_RuntimeSetupStdDOM(JSRT_Runtime* rt) {
 
   // Set the constructor's prototype property (non-enumerable for WPT compliance)
   JS_DefinePropertyValueStr(ctx, dom_exception_ctor, "prototype", JS_DupValue(ctx, dom_exception_proto),
+                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+
+  // Ensure DOMException.prototype.constructor === DOMException. Without this it
+  // would be inherited from Error.prototype as `Error` now that the prototype
+  // chain includes Error.prototype.
+  JS_DefinePropertyValueStr(ctx, dom_exception_proto, "constructor", JS_DupValue(ctx, dom_exception_ctor),
                             JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 
   JS_SetPropertyStr(ctx, rt->global, "DOMException", dom_exception_ctor);

@@ -111,8 +111,22 @@ static JSValue js_url_parse(JSContext* ctx, JSValueConst this_val, int argc, JSV
     slashes_denote = JS_ToBool(ctx, argv[2]);
   }
 
+  // slashesDenoteHost: when true, "//host/path" is treated as having a host
+  // even without a protocol. We prepend "http:" so the WHATWG parser recognizes
+  // the authority section.
+  const char* parse_str = url_str;
+  char* modified_url = NULL;
+  if (slashes_denote && url_str[0] == '/' && url_str[1] == '/') {
+    size_t len = strlen(url_str);
+    modified_url = malloc(len + 6);  // "http:" + url_str + '\0'
+    if (modified_url) {
+      snprintf(modified_url, len + 6, "http:%s", url_str);
+      parse_str = modified_url;
+    }
+  }
+
   // Parse URL using existing WHATWG parser
-  JSRT_URL* parsed = JSRT_ParseURL(url_str, NULL);
+  JSRT_URL* parsed = JSRT_ParseURL(parse_str, NULL);
 
   // Create legacy format object
   JSValue result = JS_NewObject(ctx);
@@ -123,12 +137,25 @@ static JSValue js_url_parse(JSContext* ctx, JSValueConst this_val, int argc, JSV
     JS_SetPropertyStr(ctx, result, "protocol", JS_NULL);
     JS_SetPropertyStr(ctx, result, "slashes", JS_FALSE);
     JS_FreeCString(ctx, url_str);
+    free(modified_url);
     return result;
   }
 
+  // If we prepended "http:" for slashesDenoteHost, restore original href and protocol
+  const char* result_href = parsed->href;
+  const char* result_protocol = parsed->protocol;
+  if (modified_url) {
+    result_href = url_str;
+    result_protocol = NULL;  // No protocol in original
+  }
+
   // Set basic properties
-  JS_SetPropertyStr(ctx, result, "href", JS_NewString(ctx, parsed->href));
-  JS_SetPropertyStr(ctx, result, "protocol", JS_NewString(ctx, parsed->protocol));
+  JS_SetPropertyStr(ctx, result, "href", JS_NewString(ctx, result_href));
+  if (result_protocol) {
+    JS_SetPropertyStr(ctx, result, "protocol", JS_NewString(ctx, result_protocol));
+  } else {
+    JS_SetPropertyStr(ctx, result, "protocol", JS_NULL);
+  }
   JS_SetPropertyStr(ctx, result, "hostname", JS_NewString(ctx, parsed->hostname ? parsed->hostname : ""));
   JS_SetPropertyStr(ctx, result, "port", JS_NewString(ctx, parsed->port ? parsed->port : ""));
   JS_SetPropertyStr(ctx, result, "pathname", JS_NewString(ctx, parsed->pathname ? parsed->pathname : ""));
@@ -198,6 +225,7 @@ static JSValue js_url_parse(JSContext* ctx, JSValueConst this_val, int argc, JSV
   // Cleanup
   JSRT_FreeURL(parsed);
   JS_FreeCString(ctx, url_str);
+  free(modified_url);
 
   return result;
 }
@@ -618,13 +646,36 @@ static JSValue js_url_path_to_file(JSContext* ctx, JSValueConst this_val, int ar
     }
   }
 #else
-  // Unix-specific conversion
-  strcat(url_str, "/");
-  char* encoded = url_path_encode_file(path);
+  // Unix-specific conversion.
+  // Node standard: pathToFileURL('/abs/path') -> file:///abs/path (exactly
+  // three slashes, RFC 8089). The old code appended "/" to "file://" and then
+  // concatenated the absolute path (which already begins with "/"), yielding
+  // the non-standard file:////abs/path (four slashes). That 4-slash form broke
+  // relative specifier resolution when such a URL was used as a base (e.g.
+  // alist.js `import "../../libs_drpy/drpyCustom.js"` produced
+  // <cwd>/file:////<cwd>/libs_drpy/drpyCustom.js).
+  // Relative paths are resolved against cwd first, matching Node semantics.
+  const char* effective_path = path;
+  char* resolved_path = NULL;
+  if (path[0] != '/') {
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd))) {
+      size_t need = strlen(cwd) + strlen(path) + 2;
+      resolved_path = (char*)malloc(need);
+      if (resolved_path) {
+        snprintf(resolved_path, need, "%s/%s", cwd, path);
+        effective_path = resolved_path;
+      }
+    }
+  }
+  char* encoded = url_path_encode_file(effective_path);
   if (encoded) {
-    strcat(url_str, encoded);
+    // effective_path is absolute (starts with "/"), so "file://" + "/..."
+    // produces the standard "file:///..." (3 slashes) form.
+    strncat(url_str, encoded, sizeof(url_str) - strlen(url_str) - 1);
     free(encoded);
   }
+  free(resolved_path);
 #endif
 
   JS_FreeCString(ctx, path);

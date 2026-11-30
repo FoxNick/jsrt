@@ -1,23 +1,10 @@
 #include "fs_common.h"
+#include "../../util/jsutils.h"
 
-// Helper to get buffer data from Buffer or TypedArray
-static uint8_t* get_buffer_data_fs(JSContext* ctx, JSValue obj, size_t* size) {
-  // First try to get as TypedArray (for Buffer objects)
-  size_t byte_offset;
-  JSValue array_buffer = JS_GetTypedArrayBuffer(ctx, obj, &byte_offset, size, NULL);
-  if (!JS_IsException(array_buffer)) {
-    size_t buffer_size;
-    uint8_t* buffer = JS_GetArrayBuffer(ctx, &buffer_size, array_buffer);
-    JS_FreeValue(ctx, array_buffer);
-    if (buffer) {
-      return buffer + byte_offset;
-    }
-  }
-
-  // Fallback: try to get as ArrayBuffer directly
-  uint8_t* buffer = JS_GetArrayBuffer(ctx, size, obj);
-  return buffer;
-}
+// Binary input extraction for Buffer / TypedArray / DataView / ArrayBuffer is
+// handled by the shared jsrt_typed_array_data helper (src/util/jsutils.c),
+// which correctly honours byteOffset. The previous local get_buffer_data_fs
+// helper already handled byteOffset but is replaced here for consistency.
 
 // fs.readFileSync(path[, options])
 JSValue js_fs_read_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -75,10 +62,11 @@ JSValue js_fs_read_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JS
     JSValue encoding = JS_GetPropertyStr(ctx, argv[1], "encoding");
     if (!JS_IsUndefined(encoding) && !JS_IsNull(encoding)) {
       const char* encoding_str = JS_ToCString(ctx, encoding);
-      if (encoding_str && strcmp(encoding_str, "utf8") == 0) {
-        return_string = true;
-      }
       if (encoding_str) {
+        // Normalize: accept utf8, utf-8, UTF8, UTF-8, etc.
+        if (strcasecmp(encoding_str, "utf8") == 0 || strcasecmp(encoding_str, "utf-8") == 0) {
+          return_string = true;
+        }
         JS_FreeCString(ctx, encoding_str);
       }
     }
@@ -86,10 +74,10 @@ JSValue js_fs_read_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JS
   } else if (argc >= 2 && JS_IsString(argv[1])) {
     // Second argument is encoding string directly
     const char* encoding_str = JS_ToCString(ctx, argv[1]);
-    if (encoding_str && strcmp(encoding_str, "utf8") == 0) {
-      return_string = true;
-    }
     if (encoding_str) {
+      if (strcasecmp(encoding_str, "utf8") == 0 || strcasecmp(encoding_str, "utf-8") == 0) {
+        return_string = true;
+      }
       JS_FreeCString(ctx, encoding_str);
     }
   }
@@ -133,12 +121,13 @@ JSValue js_fs_write_file_sync(JSContext* ctx, JSValueConst this_val, int argc, J
     is_string = true;
   } else {
     // Try to get as Buffer or TypedArray
-    uint8_t* buffer_data = get_buffer_data_fs(ctx, argv[1], &data_size);
-    if (!buffer_data) {
+    jsrt_str_t buf_view;
+    if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &buf_view))) {
       JS_FreeCString(ctx, file_path);
       return JS_ThrowTypeError(ctx, "data must be string, Buffer, or TypedArray");
     }
-    data = (const char*)buffer_data;
+    data_size = buf_view.length;
+    data = (const char*)buf_view.start;
   }
 
   FILE* file = fopen(file_path, "wb");
@@ -196,12 +185,13 @@ JSValue js_fs_append_file_sync(JSContext* ctx, JSValueConst this_val, int argc, 
     is_string = true;
   } else {
     // Try to get as Buffer or TypedArray
-    uint8_t* buffer_data = get_buffer_data_fs(ctx, argv[1], &data_size);
-    if (!buffer_data) {
+    jsrt_str_t buf_view;
+    if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &buf_view))) {
       JS_FreeCString(ctx, path);
       return JS_ThrowTypeError(ctx, "data must be string, Buffer, or TypedArray");
     }
-    data = (const char*)buffer_data;
+    data_size = buf_view.length;
+    data = (const char*)buf_view.start;
   }
 
   FILE* file = fopen(path, "ab");

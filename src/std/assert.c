@@ -23,26 +23,13 @@ static JSValue jsrt_assert_doesNotThrow(JSContext* ctx, JSValueConst this_val, i
 static JSValue jsrt_assert_rejects(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue jsrt_assert_doesNotReject(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
-// Helper function to format assertion error message
+// Node.js assert never writes to stdout on failure - it only throws an
+// AssertionError carrying the formatted message. This helper used to printf
+// debug details, which polluted program output and diverged from Node. Kept as
+// a no-op to preserve all call sites; the real message is built in
+// create_assertion_error().
 static void print_assertion_error(JSContext* ctx, const char* message, JSValueConst actual, JSValueConst expected) {
-  printf("%sAssertionError: %s", jsrt_colorize(JSRT_ColorizeRed, -1, JSRT_ColorizeBold), JSRT_ColorizeClear);
-  printf("%s\n", message);
-
-  if (!JS_IsUndefined(actual)) {
-    const char* actual_str = JS_ToCString(ctx, actual);
-    if (actual_str) {
-      printf("  actual: %s\n", actual_str);
-      JS_FreeCString(ctx, actual_str);
-    }
-  }
-
-  if (!JS_IsUndefined(expected)) {
-    const char* expected_str = JS_ToCString(ctx, expected);
-    if (expected_str) {
-      printf("  expected: %s\n", expected_str);
-      JS_FreeCString(ctx, expected_str);
-    }
-  }
+  (void)ctx; (void)message; (void)actual; (void)expected;
 }
 
 // Enhanced function to create AssertionError with all Node.js properties
@@ -111,25 +98,74 @@ static JSValue jsrt_assert_ok(JSContext* ctx, JSValueConst this_val, int argc, J
   return jsrt_assert(ctx, this_val, argc, argv);
 }
 
+// Helper: loose abstract equality (==) without using globalThis or JS_Eval.
+// Returns 1 if loosely equal, 0 otherwise.
+static int loose_equal(JSContext* ctx, JSValueConst a, JSValueConst b) {
+  // null == undefined
+  if ((JS_IsNull(a) && JS_IsUndefined(b)) || (JS_IsUndefined(a) && JS_IsNull(b)))
+    return 1;
+
+  // If either is null or undefined (and not the null/undefined pair above), not equal
+  if (JS_IsNull(a) || JS_IsNull(b) || JS_IsUndefined(a) || JS_IsUndefined(b))
+    return 0;
+
+  // number and string: convert string to number
+  if (JS_IsNumber(a) && JS_IsString(b)) {
+    double da, db;
+    if (JS_ToFloat64(ctx, &da, a) < 0 || JS_ToFloat64(ctx, &db, b) < 0)
+      return 0;
+    return da == db;
+  }
+  if (JS_IsString(a) && JS_IsNumber(b)) {
+    double da, db;
+    if (JS_ToFloat64(ctx, &da, a) < 0 || JS_ToFloat64(ctx, &db, b) < 0)
+      return 0;
+    return da == db;
+  }
+
+  // boolean and number: convert boolean to number
+  if (JS_IsBool(a) && JS_IsNumber(b)) {
+    double da = JS_ToBool(ctx, a) ? 1.0 : 0.0;
+    double db;
+    if (JS_ToFloat64(ctx, &db, b) < 0)
+      return 0;
+    return da == db;
+  }
+  if (JS_IsNumber(a) && JS_IsBool(b)) {
+    double da;
+    if (JS_ToFloat64(ctx, &da, a) < 0)
+      return 0;
+    double db = JS_ToBool(ctx, b) ? 1.0 : 0.0;
+    return da == db;
+  }
+
+  // boolean and string: both convert to number
+  if (JS_IsBool(a) && JS_IsString(b)) {
+    double da = JS_ToBool(ctx, a) ? 1.0 : 0.0;
+    double db;
+    if (JS_ToFloat64(ctx, &db, b) < 0)
+      return 0;
+    return da == db;
+  }
+  if (JS_IsString(a) && JS_IsBool(b)) {
+    double da;
+    if (JS_ToFloat64(ctx, &da, a) < 0)
+      return 0;
+    double db = JS_ToBool(ctx, b) ? 1.0 : 0.0;
+    return da == db;
+  }
+
+  // Same type (including objects, which compare by reference): use strict equality
+  return JS_StrictEq(ctx, a, b) == 1;
+}
+
 // assert.equal(actual, expected[, message])
 static JSValue jsrt_assert_equal(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 2) {
     return throw_assertion_error(ctx, "assert.equal requires at least 2 arguments");
   }
 
-  // Use JavaScript evaluation to implement loose equality (==)
-  JSValue global = JS_GetGlobalObject(ctx);
-  JS_SetPropertyStr(ctx, global, "__assertTmp1", JS_DupValue(ctx, argv[0]));
-  JS_SetPropertyStr(ctx, global, "__assertTmp2", JS_DupValue(ctx, argv[1]));
-
-  JSValue result = JS_Eval(ctx, "__assertTmp1 == __assertTmp2", 26, "<assert>", JS_EVAL_FLAG_STRICT);
-  int equal = JS_ToBool(ctx, result);
-
-  JS_DeleteProperty(ctx, global, JS_NewAtom(ctx, "__assertTmp1"), 0);
-  JS_DeleteProperty(ctx, global, JS_NewAtom(ctx, "__assertTmp2"), 0);
-  JS_FreeValue(ctx, global);
-  JS_FreeValue(ctx, result);
-  equal = (equal == 1);
+  int equal = loose_equal(ctx, argv[0], argv[1]);
   if (!equal) {
     const char* message = "Expected values to be equal (==)";
     int generated = 1;
@@ -512,37 +548,215 @@ static int deep_strict_equal_internal(JSContext* ctx, JSValueConst a, JSValueCon
   return result;
 }
 
-// Simple deep equal implementation - only handles basic types
-static int deep_equal(JSContext* ctx, JSValueConst a, JSValueConst b) {
-  // First try strict equality
+// Helper: detect special object type by constructor name.
+// Returns: 0 = plain object, 1 = Date, 2 = RegExp
+static int get_object_type(JSContext* ctx, JSValueConst obj) {
+  JSValue ctor = JS_GetPropertyStr(ctx, obj, "constructor");
+  JSValue name_val = JS_GetPropertyStr(ctx, ctor, "name");
+  JS_FreeValue(ctx, ctor);
+
+  int type = 0;
+  if (JS_IsString(name_val)) {
+    const char* name = JS_ToCString(ctx, name_val);
+    if (name) {
+      if (strcmp(name, "Date") == 0)
+        type = 1;
+      else if (strcmp(name, "RegExp") == 0)
+        type = 2;
+      JS_FreeCString(ctx, name);
+    }
+  }
+  JS_FreeValue(ctx, name_val);
+  return type;
+}
+
+// Recursive loose deep equality (== semantics).
+// Returns: 1 if deeply equal, 0 if not equal, -1 on error.
+static int deep_equal_internal(JSContext* ctx, JSValueConst a, JSValueConst b, JSValue visited, int depth) {
+  // Depth limit to protect against circular references
+  if (depth > 100)
+    return 1;
+
+  // NaN should equal NaN in loose deepEqual
+  int a_nan = is_nan(ctx, a);
+  int b_nan = is_nan(ctx, b);
+  if (a_nan || b_nan)
+    return (a_nan && b_nan) ? 1 : 0;
+
+  // Try strict equality first (handles primitives of same type/value, null, undefined, same object ref)
   int strict = JS_StrictEq(ctx, a, b);
   if (strict == 1)
     return 1;
   if (strict == -1)
-    return 0;  // error
-
-  // Check types
-  if (JS_VALUE_GET_TAG(a) != JS_VALUE_GET_TAG(b))
     return 0;
 
-  // For objects and arrays, do a simple JSON comparison
-  if (JS_IsObject(a) && JS_IsObject(b)) {
-    JSValue json_a = JS_JSONStringify(ctx, a, JS_UNDEFINED, JS_UNDEFINED);
-    JSValue json_b = JS_JSONStringify(ctx, b, JS_UNDEFINED, JS_UNDEFINED);
+  // If either is not an object, try loose primitive comparison (1 == "1", true == 1, etc.)
+  if (!JS_IsObject(a) || !JS_IsObject(b)) {
+    if (!JS_IsObject(a) && !JS_IsObject(b))
+      return loose_equal(ctx, a, b);
+    return 0;  // one is object, the other is primitive -> not equal
+  }
 
-    if (JS_IsException(json_a) || JS_IsException(json_b)) {
-      JS_FreeValue(ctx, json_a);
-      JS_FreeValue(ctx, json_b);
+  // Both are objects from here
+  // Check for circular references using visited set of (a, b) pairs
+  JSValue visited_len_val = JS_GetPropertyStr(ctx, visited, "length");
+  int visited_len;
+  if (JS_ToInt32(ctx, &visited_len, visited_len_val) < 0) {
+    JS_FreeValue(ctx, visited_len_val);
+    return 0;
+  }
+  JS_FreeValue(ctx, visited_len_val);
+
+  for (int i = 0; i < visited_len; i++) {
+    JSValue pair = JS_GetPropertyUint32(ctx, visited, i);
+    JSValue pair_a = JS_GetPropertyUint32(ctx, pair, 0);
+    JSValue pair_b = JS_GetPropertyUint32(ctx, pair, 1);
+    int same_a = JS_StrictEq(ctx, pair_a, a) == 1;
+    int same_b = JS_StrictEq(ctx, pair_b, b) == 1;
+    JS_FreeValue(ctx, pair_a);
+    JS_FreeValue(ctx, pair_b);
+    JS_FreeValue(ctx, pair);
+    if (same_a && same_b)
+      return 1;  // Circular reference, assume equal
+  }
+
+  // Add this pair to the visited set
+  JSValue new_pair = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, new_pair, 0, JS_DupValue(ctx, a));
+  JS_SetPropertyUint32(ctx, new_pair, 1, JS_DupValue(ctx, b));
+  JS_SetPropertyUint32(ctx, visited, visited_len, new_pair);
+
+  // Check if both are arrays
+  int a_is_array = JS_IsArray(ctx, a);
+  int b_is_array = JS_IsArray(ctx, b);
+  if (a_is_array != b_is_array)
+    return 0;
+
+  if (a_is_array) {
+    // Compare array lengths
+    JSValue a_len_val = JS_GetPropertyStr(ctx, a, "length");
+    JSValue b_len_val = JS_GetPropertyStr(ctx, b, "length");
+    uint32_t a_len, b_len;
+    if (JS_ToUint32(ctx, &a_len, a_len_val) < 0 || JS_ToUint32(ctx, &b_len, b_len_val) < 0) {
+      JS_FreeValue(ctx, a_len_val);
+      JS_FreeValue(ctx, b_len_val);
       return 0;
     }
+    JS_FreeValue(ctx, a_len_val);
+    JS_FreeValue(ctx, b_len_val);
 
-    int result = JS_StrictEq(ctx, json_a, json_b) == 1;
-    JS_FreeValue(ctx, json_a);
-    JS_FreeValue(ctx, json_b);
+    if (a_len != b_len)
+      return 0;
+
+    // Compare each element recursively
+    for (uint32_t i = 0; i < a_len; i++) {
+      JSValue a_elem = JS_GetPropertyUint32(ctx, a, i);
+      JSValue b_elem = JS_GetPropertyUint32(ctx, b, i);
+      int elem_result = deep_equal_internal(ctx, a_elem, b_elem, visited, depth + 1);
+      JS_FreeValue(ctx, a_elem);
+      JS_FreeValue(ctx, b_elem);
+      if (elem_result != 1)
+        return elem_result;
+    }
+    return 1;
+  }
+
+  // Detect Date and RegExp by constructor name
+  int a_type = get_object_type(ctx, a);
+  int b_type = get_object_type(ctx, b);
+
+  // If types differ, not equal
+  if (a_type != b_type)
+    return 0;
+
+  // Date: compare timestamps
+  if (a_type == 1) {
+    JSValue a_time = JS_Invoke(ctx, a, JS_NewAtom(ctx, "getTime"), 0, NULL);
+    JSValue b_time = JS_Invoke(ctx, b, JS_NewAtom(ctx, "getTime"), 0, NULL);
+    int result = 0;
+    if (!JS_IsException(a_time) && !JS_IsException(b_time)) {
+      double da, db;
+      if (JS_ToFloat64(ctx, &da, a_time) == 0 && JS_ToFloat64(ctx, &db, b_time) == 0)
+        result = (da == db) ? 1 : 0;
+    } else {
+      // Clear exceptions if not dates
+      if (JS_IsException(a_time))
+        JS_GetException(ctx);
+      if (JS_IsException(b_time))
+        JS_GetException(ctx);
+    }
+    JS_FreeValue(ctx, a_time);
+    JS_FreeValue(ctx, b_time);
     return result;
   }
 
-  return 0;
+  // RegExp: compare source and flags
+  if (a_type == 2) {
+    JSValue a_source = JS_GetPropertyStr(ctx, a, "source");
+    JSValue b_source = JS_GetPropertyStr(ctx, b, "source");
+    JSValue a_flags = JS_GetPropertyStr(ctx, a, "flags");
+    JSValue b_flags = JS_GetPropertyStr(ctx, b, "flags");
+    int source_eq = JS_StrictEq(ctx, a_source, b_source) == 1;
+    int flags_eq = JS_StrictEq(ctx, a_flags, b_flags) == 1;
+    JS_FreeValue(ctx, a_source);
+    JS_FreeValue(ctx, b_source);
+    JS_FreeValue(ctx, a_flags);
+    JS_FreeValue(ctx, b_flags);
+    return (source_eq && flags_eq) ? 1 : 0;
+  }
+
+  // Plain objects: compare own enumerable properties
+  JSPropertyEnum* a_props = NULL;
+  JSPropertyEnum* b_props = NULL;
+  uint32_t a_count = 0;
+  uint32_t b_count = 0;
+
+  if (JS_GetOwnPropertyNames(ctx, &a_props, &a_count, a, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+    return 0;
+  if (JS_GetOwnPropertyNames(ctx, &b_props, &b_count, b, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+    js_free(ctx, a_props);
+    return 0;
+  }
+
+  // Key count must match (handles undefined properties correctly, unlike JSON.stringify)
+  if (a_count != b_count) {
+    js_free(ctx, a_props);
+    js_free(ctx, b_props);
+    return 0;
+  }
+
+  // Compare each property value recursively
+  int result = 1;
+  for (uint32_t i = 0; i < a_count && result == 1; i++) {
+    JSAtom atom = a_props[i].atom;
+
+    // Check if key exists in b
+    int has_prop = JS_HasProperty(ctx, b, atom);
+    if (has_prop <= 0) {
+      result = 0;
+      break;
+    }
+
+    JSValue a_val = JS_GetProperty(ctx, a, atom);
+    JSValue b_val = JS_GetProperty(ctx, b, atom);
+    int val_result = deep_equal_internal(ctx, a_val, b_val, visited, depth + 1);
+    JS_FreeValue(ctx, a_val);
+    JS_FreeValue(ctx, b_val);
+    if (val_result != 1)
+      result = val_result;
+  }
+
+  js_free(ctx, a_props);
+  js_free(ctx, b_props);
+  return result;
+}
+
+// Loose deep equality wrapper - creates a visited set for circular reference detection
+static int deep_equal(JSContext* ctx, JSValueConst a, JSValueConst b) {
+  JSValue visited = JS_NewArray(ctx);
+  int result = deep_equal_internal(ctx, a, b, visited, 0);
+  JS_FreeValue(ctx, visited);
+  return result;
 }
 
 // assert.deepEqual(actual, expected[, message])
@@ -1193,6 +1407,34 @@ static JSValue jsrt_assert_doesNotReject(JSContext* ctx, JSValueConst this_val, 
   return result;
 }
 
+// AssertionError constructor - delegates to Error but sets name/code.
+// Called with `new` so new_target points to the constructor used.
+static JSValue jsrt_assertion_error_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  // Create a new Error object via JS_NewError
+  JSValue error = JS_NewError(ctx);
+  if (JS_IsException(error))
+    return error;
+
+  // Set the message if provided
+  if (argc > 0 && JS_IsString(argv[0])) {
+    JS_SetPropertyStr(ctx, error, "message", JS_DupValue(ctx, argv[0]));
+  }
+
+  // Set prototype for proper instanceof checks (AssertionError.prototype)
+  if (!JS_IsUndefined(new_target)) {
+    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    if (!JS_IsException(proto) && !JS_IsUndefined(proto)) {
+      JS_SetPrototype(ctx, error, proto);
+    }
+    JS_FreeValue(ctx, proto);
+  }
+
+  JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AssertionError"));
+  JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "ERR_ASSERTION"));
+
+  return error;
+}
+
 // Create assert module for jsrt:assert
 JSValue JSRT_CreateAssertModule(JSContext* ctx) {
   // Create assert function that is also callable
@@ -1247,6 +1489,29 @@ JSValue JSRT_CreateAssertModule(JSContext* ctx) {
   JS_SetPropertyStr(ctx, strict_obj, "doesNotReject", JS_GetPropertyStr(ctx, assert_func, "doesNotReject"));
 
   JS_SetPropertyStr(ctx, assert_func, "strict", strict_obj);
+
+  // Create AssertionError constructor that extends Error
+  JSValue AssertionError_ctor =
+      JS_NewCFunction2(ctx, jsrt_assertion_error_constructor, "AssertionError", 1, JS_CFUNC_constructor, 0);
+
+  // Set up prototype inheritance: AssertionError.prototype.__proto__ = Error.prototype
+  JSValue global_obj = JS_GetGlobalObject(ctx);
+  JSValue Error_ctor_val = JS_GetPropertyStr(ctx, global_obj, "Error");
+  JSValue Error_proto = JS_GetPropertyStr(ctx, Error_ctor_val, "prototype");
+  JS_FreeValue(ctx, Error_ctor_val);
+  JS_FreeValue(ctx, global_obj);
+
+  JSValue ae_proto = JS_NewObject(ctx);
+  JS_SetPrototype(ctx, ae_proto, Error_proto);
+  JS_FreeValue(ctx, Error_proto);
+
+  // Set constructor back-reference on the prototype
+  JS_SetPropertyStr(ctx, ae_proto, "constructor", JS_DupValue(ctx, AssertionError_ctor));
+  // Attach prototype to the constructor (consumes ae_proto)
+  JS_SetPropertyStr(ctx, AssertionError_ctor, "prototype", ae_proto);
+
+  // Export AssertionError on the assert module object
+  JS_SetPropertyStr(ctx, assert_func, "AssertionError", AssertionError_ctor);
 
   return assert_func;
 }

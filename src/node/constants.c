@@ -826,6 +826,43 @@ JSValue JSRT_InitNodeConstants(JSContext* ctx) {
   }
   // crypto_constants is now owned by constants_obj, no need to free
 
+  // Node.js exposes all constants flat at top level (errno/signal/file-mode/...).
+  // Flatten the grouped objects into constants_obj for Node compatibility.
+  {
+    const char* groups[] = {"errno", "signals", "faccess", "fopen", "filetype", "permissions", "priority", "crypto"};
+    for (unsigned gi = 0; gi < sizeof(groups) / sizeof(groups[0]); gi++) {
+      JSValue g = JS_GetPropertyStr(ctx, constants_obj, groups[gi]);
+      if (JS_IsObject(g)) {
+        JSPropertyEnum* tab = NULL;
+        uint32_t count = 0;
+        if (JS_GetOwnPropertyNames(ctx, &tab, &count, g, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) >= 0) {
+          for (uint32_t i = 0; i < count; i++) {
+            const char* key = JS_AtomToCString(ctx, tab[i].atom);
+            if (key) {
+              JSValue v = JS_GetProperty(ctx, g, tab[i].atom);
+              if (!JS_IsUndefined(v)) {
+                JS_SetPropertyStr(ctx, constants_obj, key, JS_DupValue(ctx, v));
+                JS_FreeValue(ctx, v);
+              }
+              JS_FreeCString(ctx, key);
+            }
+            JS_FreeAtom(ctx, tab[i].atom);
+          }
+          js_free(ctx, tab);
+        }
+      }
+      JS_FreeValue(ctx, g);
+    }
+    // A few Node-specific flat aliases
+    js_constants_set_int32(ctx, constants_obj, "O_RDONLY", 0);
+    js_constants_set_int32(ctx, constants_obj, "O_WRONLY", 1);
+    js_constants_set_int32(ctx, constants_obj, "O_RDWR", 2);
+    js_constants_set_int32(ctx, constants_obj, "F_OK", 0);
+    js_constants_set_int32(ctx, constants_obj, "R_OK", 4);
+    js_constants_set_int32(ctx, constants_obj, "W_OK", 2);
+    js_constants_set_int32(ctx, constants_obj, "X_OK", 1);
+  }
+
   JSRT_Debug("Constants module initialization completed with cross-module consolidation");
   return constants_obj;
 }

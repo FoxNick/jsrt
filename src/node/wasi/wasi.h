@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <wasm_export.h>
+#include "wasi_constants.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,13 +78,6 @@ typedef struct jsrt_wasi_t {
 
   // Configuration
   jsrt_wasi_options_t options;
-
-  // WAMR integration
-  // Lifetime model: wasm_instance (JS object) owns the WAMR instance.
-  // We hold a strong reference (JS_DupValue) to prevent GC while WASI is alive.
-  // The Instance finalizer handles WAMR cleanup when both are garbage collected.
-  wasm_module_inst_t wamr_instance;  // WAMR instance extracted from wasm_instance
-  wasm_exec_env_t exec_env;          // WAMR execution environment (created in start/initialize)
 
   // JavaScript objects
   JSValue wasm_instance;  // WebAssembly.Instance (JS object, strong reference)

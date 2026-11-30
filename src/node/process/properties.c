@@ -15,7 +15,7 @@
 
 // Global variables for process properties
 static char* g_exec_path = NULL;
-static JSValue g_exec_argv = {0};  // Will be initialized to array
+static JSValue g_exec_argv = JS_NULL_STATIC;  // Will be initialized to array
 static int g_exit_code_set = 0;
 static int g_exit_code = 0;
 static char* g_process_title = NULL;
@@ -29,7 +29,11 @@ static const char* get_executable_path(void) {
   static char buf[4096];
   ssize_t len = 0;
 
-#ifdef __linux__
+#ifdef __ANDROID__
+  // Android: /proc/self/exe points to app_process64 or the host app, not jsrt.
+  // Skip it and use argv[0] instead, which is more reliable on Android.
+  (void)len;  // suppress unused warning
+#elif defined(__linux__)
   // Linux: read /proc/self/exe
   len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
   if (len > 0) {

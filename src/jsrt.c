@@ -20,6 +20,7 @@
 #include "util/file.h"
 #include "util/http_client.h"
 #include "util/path.h"
+#include "util/debug.h"
 
 // External references to global variables (defined in node/process/module.c)
 extern int jsrt_argc;
@@ -326,17 +327,25 @@ int JSRT_CmdRunFile(const char* filename, bool compact_node, bool compile_cache_
   jsrt_argc = argc;
   jsrt_argv = argv;
   int ret = 0;
+  JSRT_Dbg("creating runtime...");
   JSRT_Runtime* rt = JSRT_RuntimeNew();
+  JSRT_Dbg("runtime=%p", (void*)rt);
+  if (!rt) {
+    return 1;
+  }
 
   // Enable compact node mode if requested
   if (compact_node) {
+    JSRT_Dbg("set compact node...");
     JSRT_RuntimeSetCompactNodeMode(rt, true);
   }
 
   // Set compile cache allowed flag
+  JSRT_Dbg("set compile cache...");
   JSRT_RuntimeSetCompileCacheAllowed(rt, compile_cache_allowed);
 
   // Enable module hook tracing if requested
+  JSRT_Dbg("set module hook trace...");
   JSRT_RuntimeSetModuleHookTrace(rt, module_hook_trace);
 
   JSRT_ReadFileResult file = JSRT_ReadFileResultDefault();
@@ -350,7 +359,9 @@ int JSRT_CmdRunFile(const char* filename, bool compact_node, bool compile_cache_
   if (is_url(filename)) {
     JSRT_StdCommonJSSetEntryPath(NULL);
   } else {
+    JSRT_Dbg("resolve path: %s", filename);
     entry_path = jsrt_cli_resolve_path(filename);
+    JSRT_Dbg("entry_path=%s", entry_path ? entry_path : "(null)");
     const char* path_to_set = entry_path ? entry_path : filename;
     JSRT_StdCommonJSSetEntryPath(path_to_set);
   }
@@ -359,7 +370,9 @@ int JSRT_CmdRunFile(const char* filename, bool compact_node, bool compile_cache_
   if (is_url(filename)) {
     file = download_url(filename);
   } else {
+    JSRT_Dbg("reading file...");
     file = JSRT_ReadFile(filename);
+    JSRT_Dbg("file error=%d size=%zu", file.error, file.size);
   }
 
   if (file.error != JSRT_READ_FILE_OK) {
@@ -373,31 +386,40 @@ int JSRT_CmdRunFile(const char* filename, bool compact_node, bool compile_cache_
   }
 
   module_filename = entry_path ? entry_path : filename;
+  JSRT_Dbg("detect module...");
   treat_as_module = JSRT_PathHasSuffix(filename, ".mjs") || JS_DetectModule((const uint8_t*)file.data, file.size);
+  JSRT_Dbg("treat_as_module=%d", treat_as_module);
 
   if (treat_as_module) {
     used_runtime_eval = true;
+    JSRT_Dbg("runtime eval...");
     res = JSRT_RuntimeEval(rt, filename, file.data, file.size);
+    JSRT_Dbg("eval done is_error=%d", res.is_error);
     if (res.is_error) {
       fprintf(stderr, "%s\n", res.error);
       ret = 1;
       goto end;
     }
 
+    JSRT_Dbg("await eval result...");
     res2 = JSRT_RuntimeAwaitEvalResult(rt, &res);
+    JSRT_Dbg("await done is_error=%d", res2.is_error);
     if (res2.is_error) {
       fprintf(stderr, "%s\n", res2.error);
       ret = 1;
       goto end;
     }
   } else {
+    JSRT_Dbg("run commonjs...");
     if (jsrt_cli_run_commonjs(rt, filename, module_filename, file.data, file.size) != 0) {
       ret = 1;
       goto end;
     }
   }
 
+  JSRT_Dbg("runtime run...");
   JSRT_RuntimeRun(rt);
+  JSRT_Dbg("runtime run done");
 
 end:
   if (used_runtime_eval) {
@@ -418,6 +440,9 @@ int JSRT_CmdRunStdin(bool compact_node, bool compile_cache_allowed, bool module_
   jsrt_argv = argv;
   int ret = 0;
   JSRT_Runtime* rt = JSRT_RuntimeNew();
+  if (!rt) {
+    return 1;
+  }
 
   // Enable compact node mode if requested
   if (compact_node) {
@@ -498,6 +523,9 @@ int JSRT_CmdRunEval(const char* code, int argc, char** argv) {
   jsrt_argv = argv;
   int ret = 0;
   JSRT_Runtime* rt = JSRT_RuntimeNew();
+  if (!rt) {
+    return 1;
+  }
 
   JSRT_EvalResult res = JSRT_EvalResultDefault();
   JSRT_EvalResult res2 = JSRT_EvalResultDefault();

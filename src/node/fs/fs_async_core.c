@@ -15,7 +15,13 @@ static void readfile_close_cb(uv_fs_t* req) {
   // Create callback args
   JSValue args[2];
   args[0] = JS_NULL;
-  args[1] = create_buffer_from_data(ctx, (uint8_t*)work->buffer, work->buffer_size);
+  if (work->return_string) {
+    // Null-terminate and return as string
+    ((char*)work->buffer)[work->buffer_size] = '\0';
+    args[1] = JS_NewString(ctx, (const char*)work->buffer);
+  } else {
+    args[1] = create_buffer_from_data(ctx, (uint8_t*)work->buffer, work->buffer_size);
+  }
 
   // Call JS callback
   JSValue ret = JS_Call(ctx, work->callback, JS_UNDEFINED, 2, args);
@@ -134,7 +140,7 @@ static void readfile_open_cb(uv_fs_t* req) {
   uv_fs_fstat(loop, req, work->flags, readfile_fstat_cb);
 }
 
-// fs.readFile(path, callback) - True async with libuv
+// fs.readFile(path[, options], callback) - True async with libuv
 JSValue js_fs_read_file_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 2) {
     return JS_ThrowTypeError(ctx, "readFile requires path and callback");
@@ -145,7 +151,38 @@ JSValue js_fs_read_file_async(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_EXCEPTION;
   }
 
-  if (!JS_IsFunction(ctx, argv[1])) {
+  // Parse arguments: readFile(path[, options], callback)
+  // options can be a string (encoding) or an object with "encoding" property
+  int callback_idx = 1;
+  bool return_string = false;
+
+  if (argc >= 3) {
+    // options is argv[1], callback is argv[2]
+    callback_idx = 2;
+    if (JS_IsString(argv[1])) {
+      const char* enc = JS_ToCString(ctx, argv[1]);
+      if (enc) {
+        if (strcasecmp(enc, "utf8") == 0 || strcasecmp(enc, "utf-8") == 0) {
+          return_string = true;
+        }
+        JS_FreeCString(ctx, enc);
+      }
+    } else if (JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+      JSValue enc_val = JS_GetPropertyStr(ctx, argv[1], "encoding");
+      if (!JS_IsUndefined(enc_val) && !JS_IsNull(enc_val)) {
+        const char* enc = JS_ToCString(ctx, enc_val);
+        if (enc) {
+          if (strcasecmp(enc, "utf8") == 0 || strcasecmp(enc, "utf-8") == 0) {
+            return_string = true;
+          }
+          JS_FreeCString(ctx, enc);
+        }
+      }
+      JS_FreeValue(ctx, enc_val);
+    }
+  }
+
+  if (!JS_IsFunction(ctx, argv[callback_idx])) {
     JS_FreeCString(ctx, path);
     return JS_ThrowTypeError(ctx, "callback must be a function");
   }
@@ -158,7 +195,7 @@ JSValue js_fs_read_file_async(JSContext* ctx, JSValueConst this_val, int argc, J
   }
 
   // Initialize work request
-  work->callback = JS_DupValue(ctx, argv[1]);
+  work->callback = JS_DupValue(ctx, argv[callback_idx]);
   work->path = strdup(path);
   work->path2 = NULL;
   work->buffer = NULL;
@@ -166,6 +203,7 @@ JSValue js_fs_read_file_async(JSContext* ctx, JSValueConst this_val, int argc, J
   work->flags = 0;
   work->mode = 0;
   work->offset = 0;
+  work->return_string = return_string;
 
   JS_FreeCString(ctx, path);
 
@@ -304,7 +342,8 @@ JSValue js_fs_write_file_async(JSContext* ctx, JSValueConst this_val, int argc, 
       }
     } else {
       // Clear exception and try direct ArrayBuffer
-      JS_GetException(ctx);
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
       size_t size;
       uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[1]);
       if (buf) {
@@ -1744,7 +1783,8 @@ JSValue js_fs_append_file_async(JSContext* ctx, JSValueConst this_val, int argc,
       }
     } else {
       // Clear exception and try direct ArrayBuffer
-      JS_GetException(ctx);
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
       size_t size;
       uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[1]);
       if (buf) {
@@ -1970,78 +2010,138 @@ static void fs_write_cb(uv_fs_t* req) {
 
 // fs.write(fd, buffer, offset, length, position, callback) - True async
 JSValue js_fs_write_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 6) {
-    return JS_ThrowTypeError(ctx, "write requires fd, buffer, offset, length, position, and callback");
+  // Node.js fs.write() supports multiple overloads:
+  //   fs.write(fd, buffer[, offset[, length[, position]]], callback)
+  //   fs.write(fd, string[, position[, encoding]], callback)
+  // The callback is always the last argument. We need to normalize the arguments
+  // to (fd, buffer, offset, length, position, callback).
+  if (argc < 3) {
+    return JS_ThrowTypeError(ctx, "fd and buffer/string and callback are required");
   }
 
-  // Parse fd
+  // The last argument must be the callback
+  if (!JS_IsFunction(ctx, argv[argc - 1])) {
+    return JS_ThrowTypeError(ctx, "The last argument must be a callback function");
+  }
+
+  // Parse fd (always argv[0])
   int32_t fd;
   if (JS_ToInt32(ctx, &fd, argv[0]) < 0) {
     return JS_ThrowTypeError(ctx, "fd must be a number");
   }
 
-  // Parse buffer (supports Buffer/TypedArray/ArrayBuffer)
-  size_t buffer_size;
-  uint8_t* buffer_data = NULL;
-  size_t byte_offset = 0;
+  // Determine if argv[1] is a string or a buffer
+  int is_string = JS_IsString(argv[1]);
 
-  // First try to get as TypedArray (for Buffer objects)
-  JSValue array_buffer = JS_GetTypedArrayBuffer(ctx, argv[1], &byte_offset, &buffer_size, NULL);
-  if (!JS_IsException(array_buffer)) {
-    size_t ab_size;
-    buffer_data = JS_GetArrayBuffer(ctx, &ab_size, array_buffer);
-    JS_FreeValue(ctx, array_buffer);
-    if (buffer_data) {
-      buffer_data += byte_offset;
+  // Buffer to write (either from string encoding or directly from buffer)
+  uint8_t* buffer_data = NULL;
+  size_t buffer_size = 0;
+  JSValue owned_buffer = JS_UNDEFINED;  // If we create a buffer from string, we own it
+
+  if (is_string) {
+    // String mode: fs.write(fd, string[, position[, encoding]], callback)
+    // Convert string to Buffer using encoding (default utf8)
+    const char* str = JS_ToCString(ctx, argv[1]);
+    if (!str) {
+      return JS_ThrowTypeError(ctx, "Failed to convert string argument");
+    }
+    size_t str_len = strlen(str);
+    // Create a new buffer to hold the string data
+    owned_buffer = JS_NewArrayBufferCopy(ctx, (const uint8_t*)str, str_len);
+    JS_FreeCString(ctx, str);
+    buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, owned_buffer);
+    if (!buffer_data) {
+      JS_FreeValue(ctx, owned_buffer);
+      return JS_ThrowTypeError(ctx, "Failed to create buffer from string");
     }
   } else {
-    // Fallback: try to get as ArrayBuffer directly
-    buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, argv[1]);
-  }
+    // Buffer mode: fs.write(fd, buffer[, offset[, length[, position]]], callback)
+    // First try to get as TypedArray (for Buffer objects)
+    size_t byte_offset = 0;
+    JSValue array_buffer = JS_GetTypedArrayBuffer(ctx, argv[1], &byte_offset, &buffer_size, NULL);
+    if (!JS_IsException(array_buffer)) {
+      size_t ab_size;
+      buffer_data = JS_GetArrayBuffer(ctx, &ab_size, array_buffer);
+      JS_FreeValue(ctx, array_buffer);
+      if (buffer_data) {
+        buffer_data += byte_offset;
+      }
+    } else {
+      // Fallback: try to get as ArrayBuffer directly
+      buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, argv[1]);
+    }
 
-  if (!buffer_data) {
-    return JS_ThrowTypeError(ctx, "buffer must be a Buffer, TypedArray, or ArrayBuffer");
-  }
-
-  // Parse offset
-  int64_t offset;
-  if (JS_ToInt64(ctx, &offset, argv[2]) < 0) {
-    return JS_ThrowTypeError(ctx, "offset must be a number");
-  }
-
-  // Parse length
-  int64_t length;
-  if (JS_ToInt64(ctx, &length, argv[3]) < 0) {
-    return JS_ThrowTypeError(ctx, "length must be a number");
-  }
-
-  // Parse position (can be null for current position)
-  int64_t position = -1;  // -1 means current position
-  if (!JS_IsNull(argv[4])) {
-    if (JS_ToInt64(ctx, &position, argv[4]) < 0) {
-      return JS_ThrowTypeError(ctx, "position must be a number or null");
+    if (!buffer_data) {
+      return JS_ThrowTypeError(ctx, "buffer must be a Buffer, TypedArray, ArrayBuffer, or string");
     }
   }
 
-  // Parse callback
-  if (!JS_IsFunction(ctx, argv[5])) {
-    return JS_ThrowTypeError(ctx, "callback must be a function");
+  // Parse offset, length, position based on argument count and type
+  // For buffer mode: fs.write(fd, buffer, offset?, length?, position?, callback)
+  // For string mode: fs.write(fd, string, position?, encoding?, callback)
+  int64_t offset = 0;
+  int64_t length = (int64_t)buffer_size;
+  int64_t position = -1;  // -1 means current position
+
+  if (is_string) {
+    // String mode: argv[2] = position (optional), argv[3] = encoding (optional, ignored - always utf8)
+    // callback is at argv[argc-1]
+    int str_argc = argc - 2;  // number of args between string and callback
+    if (str_argc >= 1) {
+      // argv[2] is position (can be null)
+      if (!JS_IsNull(argv[2])) {
+        if (JS_ToInt64(ctx, &position, argv[2]) < 0) {
+          if (!JS_IsUndefined(owned_buffer)) JS_FreeValue(ctx, owned_buffer);
+          return JS_ThrowTypeError(ctx, "position must be a number or null");
+        }
+      }
+    }
+    // encoding (argv[3]) is ignored - we always use utf8
+  } else {
+    // Buffer mode: argv[2] = offset (optional), argv[3] = length (optional), argv[4] = position (optional)
+    int buf_argc = argc - 2;  // number of args between buffer and callback
+    if (buf_argc >= 1) {
+      // argv[2] is offset
+      if (JS_ToInt64(ctx, &offset, argv[2]) < 0) {
+        if (!JS_IsUndefined(owned_buffer)) JS_FreeValue(ctx, owned_buffer);
+        return JS_ThrowTypeError(ctx, "offset must be a number");
+      }
+    }
+    if (buf_argc >= 2) {
+      // argv[3] is length
+      if (JS_ToInt64(ctx, &length, argv[3]) < 0) {
+        if (!JS_IsUndefined(owned_buffer)) JS_FreeValue(ctx, owned_buffer);
+        return JS_ThrowTypeError(ctx, "length must be a number");
+      }
+    }
+    if (buf_argc >= 3) {
+      // argv[4] is position (can be null)
+      if (!JS_IsNull(argv[4])) {
+        if (JS_ToInt64(ctx, &position, argv[4]) < 0) {
+          if (!JS_IsUndefined(owned_buffer)) JS_FreeValue(ctx, owned_buffer);
+          return JS_ThrowTypeError(ctx, "position must be a number or null");
+        }
+      }
+    }
   }
 
   // Validate offset/length
   if (offset < 0 || length < 0 || offset + length > (int64_t)buffer_size) {
+    if (!JS_IsUndefined(owned_buffer)) JS_FreeValue(ctx, owned_buffer);
     return JS_ThrowRangeError(ctx, "Invalid offset/length for buffer");
   }
 
   // Allocate work request
   fs_async_work_t* work = fs_async_work_new(ctx);
   if (!work) {
+    if (!JS_IsUndefined(owned_buffer)) JS_FreeValue(ctx, owned_buffer);
     return JS_ThrowOutOfMemory(ctx);
   }
 
-  // Store user's buffer reference and write directly from it
-  work->callback = JS_DupValue(ctx, argv[5]);
-  work->user_buffer = JS_DupValue(ctx, argv[1]);  // Preserve user's buffer
+  // Store callback (always the last argument) and buffer reference
+  work->callback = JS_DupValue(ctx, argv[argc - 1]);
+  // Preserve user's buffer (or our owned buffer from string conversion)
+  work->user_buffer = !JS_IsUndefined(owned_buffer) ? owned_buffer : JS_DupValue(ctx, argv[1]);
   work->path = NULL;                              // write doesn't use path
   work->buffer = (void*)(buffer_data + offset);   // Point to user's buffer at offset
   work->buffer_size = length;

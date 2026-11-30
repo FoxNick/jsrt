@@ -20,6 +20,7 @@ typedef struct {
   size_t pos;
   bool has_esm_pattern;
   bool has_cjs_pattern;
+  bool has_umd_pattern;  // UMD pattern: typeof exports, typeof define
 } LexerState;
 
 /**
@@ -208,21 +209,13 @@ static bool match_keyword(LexerState* state, const char* keyword) {
 }
 
 /**
- * Analyze content for module patterns
+ * Analyze content for module patterns (core scanning logic)
+ * Returns immediately when ESM pattern is found for performance.
  */
-JSRT_ModuleFormat jsrt_analyze_content_format(const char* content, size_t length) {
-  if (!content || length == 0) {
-    MODULE_DEBUG_DETECTOR("No content to analyze");
-    return JSRT_MODULE_FORMAT_UNKNOWN;
-  }
-
-  MODULE_DEBUG_DETECTOR("Analyzing content (%zu bytes)", length);
-
-  // Initialize lexer state
+static JSRT_ModuleFormat analyze_content_range(const char* content, size_t start, size_t end) {
   LexerState state = {
-      .content = content, .length = length, .pos = 0, .has_esm_pattern = false, .has_cjs_pattern = false};
+      .content = content, .length = end, .pos = start, .has_esm_pattern = false, .has_cjs_pattern = false};
 
-  // Scan through content
   while (state.pos < state.length) {
     skip_whitespace_and_comments(&state);
 
@@ -239,14 +232,23 @@ JSRT_ModuleFormat jsrt_analyze_content_format(const char* content, size_t length
 
     // Check for ESM keywords: import, export
     if (match_keyword(&state, "import")) {
-      MODULE_DEBUG_DETECTOR("Found 'import' keyword");
-      state.has_esm_pattern = true;
+      skip_whitespace_and_comments(&state);
+      char next = peek(&state);
+      if (next == '(' || next == '.' || next == '"' || next == '\'' ||
+          next == '{' || next == '*' || is_identifier_start(next)) {
+        MODULE_DEBUG_DETECTOR("Found 'import' keyword (ESM)");
+        return JSRT_MODULE_FORMAT_ESM;
+      }
       continue;
     }
 
     if (match_keyword(&state, "export")) {
-      MODULE_DEBUG_DETECTOR("Found 'export' keyword");
-      state.has_esm_pattern = true;
+      skip_whitespace_and_comments(&state);
+      char next = peek(&state);
+      if (next == '{' || next == '*' || is_identifier_start(next)) {
+        MODULE_DEBUG_DETECTOR("Found 'export' keyword (ESM)");
+        return JSRT_MODULE_FORMAT_ESM;
+      }
       continue;
     }
 
@@ -256,6 +258,16 @@ JSRT_ModuleFormat jsrt_analyze_content_format(const char* content, size_t length
       if (peek(&state) == '(') {
         MODULE_DEBUG_DETECTOR("Found 'require(' pattern");
         state.has_cjs_pattern = true;
+      }
+      continue;
+    }
+
+    // Check for UMD pattern: typeof exports, typeof define, typeof module
+    if (match_keyword(&state, "typeof")) {
+      skip_whitespace_and_comments(&state);
+      if (match_keyword(&state, "exports") || match_keyword(&state, "define") || match_keyword(&state, "module")) {
+        MODULE_DEBUG_DETECTOR("Found UMD pattern (typeof exports/define/module)");
+        state.has_umd_pattern = true;
       }
       continue;
     }
@@ -285,18 +297,48 @@ JSRT_ModuleFormat jsrt_analyze_content_format(const char* content, size_t length
     advance(&state);
   }
 
-  // Determine format based on patterns found
-  // Prefer ESM if both patterns detected (modern code often has both)
-  if (state.has_esm_pattern) {
-    MODULE_DEBUG_DETECTOR("Content analysis result: ESM (import/export found)");
-    return JSRT_MODULE_FORMAT_ESM;
-  }
-
   if (state.has_cjs_pattern) {
-    MODULE_DEBUG_DETECTOR("Content analysis result: CommonJS (require/module.exports found)");
     return JSRT_MODULE_FORMAT_COMMONJS;
   }
-
-  MODULE_DEBUG_DETECTOR("Content analysis result: Unknown (no patterns found)");
   return JSRT_MODULE_FORMAT_UNKNOWN;
+}
+
+/**
+ * Analyze content for module patterns
+ */
+JSRT_ModuleFormat jsrt_analyze_content_format(const char* content, size_t length) {
+  if (!content || length == 0) {
+    MODULE_DEBUG_DETECTOR("No content to analyze");
+    return JSRT_MODULE_FORMAT_UNKNOWN;
+  }
+
+  MODULE_DEBUG_DETECTOR("Analyzing content (%zu bytes)", length);
+
+  /* For very large files, scan head and tail to avoid timeouts */
+  const size_t MAX_SCAN = 524288; /* 512KB */
+  if (length > MAX_SCAN * 2) {
+    /* Scan the head */
+    JSRT_ModuleFormat head_format = analyze_content_range(content, 0, MAX_SCAN);
+    if (head_format == JSRT_MODULE_FORMAT_ESM) return JSRT_MODULE_FORMAT_ESM;
+
+    /* Find start of a line in the tail to avoid cutting strings */
+    size_t tail_start = length - MAX_SCAN;
+    while (tail_start > 0 && content[tail_start - 1] != '\n') tail_start++;
+
+    /* Scan the tail */
+    JSRT_ModuleFormat tail_format = analyze_content_range(content, tail_start, length);
+    if (tail_format == JSRT_MODULE_FORMAT_ESM) return JSRT_MODULE_FORMAT_ESM;
+
+    /* If either found CJS, return CJS */
+    if (head_format == JSRT_MODULE_FORMAT_COMMONJS || tail_format == JSRT_MODULE_FORMAT_COMMONJS) {
+      MODULE_DEBUG_DETECTOR("Content analysis result: CommonJS (require/module.exports found)");
+      return JSRT_MODULE_FORMAT_COMMONJS;
+    }
+
+    MODULE_DEBUG_DETECTOR("Content analysis result: Unknown (no patterns found in head/tail)");
+    return JSRT_MODULE_FORMAT_UNKNOWN;
+  }
+
+  /* Normal scan for smaller files */
+  return analyze_content_range(content, 0, length);
 }

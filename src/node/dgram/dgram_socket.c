@@ -404,7 +404,7 @@ JSValue js_dgram_socket_ref(JSContext* ctx, JSValueConst this_val, int argc, JSV
   }
 
   uv_ref((uv_handle_t*)&socket->handle);
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 // socket.unref()
@@ -415,5 +415,5 @@ JSValue js_dgram_socket_unref(JSContext* ctx, JSValueConst this_val, int argc, J
   }
 
   uv_unref((uv_handle_t*)&socket->handle);
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }

@@ -19,6 +19,7 @@ typedef struct {
   int mode;              // File mode
   int64_t offset;        // File offset for read/write
   int owns_buffer;       // 1 if buffer is owned and should be freed, 0 if it points to user's buffer
+  bool return_string;    // For readFile: true if encoding was specified (return string instead of Buffer)
 } fs_async_work_t;
 
 // Work request initialization - allocates and properly initializes JSValue fields

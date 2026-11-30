@@ -51,7 +51,21 @@ static char* create_babel_wrapper_code(const char* content, const char* resolved
     return NULL;
   }
 
-  size_t content_len = strlen(content);
+  // Strip shebang line if present
+  size_t content_len;
+  const char* content_ptr = content;
+  if (strlen(content) >= 2 && content[0] == '#' && content[1] == '!') {
+    const char* nl = strchr(content, '\n');
+    if (nl) {
+      content_ptr = nl + 1;
+      content_len = strlen(content_ptr);
+    } else {
+      content_ptr = "";
+      content_len = 0;
+    }
+  } else {
+    content_len = strlen(content);
+  }
   size_t wrapper_size = content_len + 512;  // Extra space for babel-specific wrapper
 
   char* wrapper = malloc(wrapper_size);
@@ -78,7 +92,7 @@ static char* create_babel_wrapper_code(const char* content, const char* resolved
                          "  }\n"
                          "});\n"
                          "%s\n})",
-                         content);
+                         content_ptr);
 
   // Check if snprintf was truncated
   if (written < 0 || (size_t)written >= wrapper_size) {
@@ -97,7 +111,7 @@ static char* create_babel_wrapper_code(const char* content, const char* resolved
                        "globalThis.__jsrt_cjs_modules&&globalThis.__jsrt_cjs_modules.add(__filename);\n"
                        "var t = exports;  // Define global 't' for babel packages\n"
                        "%s\n})",
-                       content);
+                       content_ptr);
     if (written < 0 || (size_t)written >= wrapper_size) {
       free(wrapper);
       return NULL;
@@ -111,13 +125,22 @@ static char* create_babel_wrapper_code(const char* content, const char* resolved
  * Enhanced wrapper creation that handles babel packages specially
  */
 char* jsrt_create_enhanced_wrapper_code(const char* content, const char* resolved_path) {
+  return jsrt_create_enhanced_wrapper_code_len(content, strlen(content), resolved_path);
+}
+
+/**
+ * Create enhanced wrapper code with explicit content length.
+ * Handles NULL bytes correctly by delegating to create_wrapper_code_len.
+ */
+char* jsrt_create_enhanced_wrapper_code_len(const char* content, size_t content_len, const char* resolved_path) {
   if (jsrt_is_babel_package(resolved_path)) {
     MODULE_DEBUG_LOADER("Using babel-specific wrapper for: %s", resolved_path);
+    // Babel wrapper doesn't support explicit length yet, but babel files
+    // typically don't contain NULL bytes, so this is safe.
     return create_babel_wrapper_code(content, resolved_path);
   } else {
-    // Fall back to standard CommonJS wrapper
-    extern char* create_wrapper_code(const char* content, const char* resolved_path);
-    return create_wrapper_code(content, resolved_path);
+    // Fall back to standard CommonJS wrapper with explicit length
+    return create_wrapper_code_len(content, content_len, resolved_path);
   }
 }
 

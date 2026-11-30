@@ -164,7 +164,7 @@ JSValue js_child_process_unref(JSContext* ctx, JSValueConst this_val, int argc, 
 
 // ===== Options Parsing (child_process_options.c) =====
 int parse_spawn_options(JSContext* ctx, JSValueConst options_obj, JSChildProcessOptions* options);
-void free_spawn_options(JSChildProcessOptions* options);
+void free_spawn_options(JSContext* ctx, JSChildProcessOptions* options);
 
 // ===== Stdio Management (child_process_stdio.c) =====
 int setup_stdio_pipes(JSContext* ctx, JSChildProcess* child, const JSChildProcessOptions* options);

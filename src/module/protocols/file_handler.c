@@ -70,6 +70,7 @@ static size_t url_decode(char* str) {
  *   - file:///absolute/path (standard - 3 slashes)
  *   - file://path (non-standard - 2 slashes)
  *   - URL decoding
+ *   - Query parameter stripping (?v=hash for cache busting)
  *
  * Returns allocated string with filesystem path, or NULL on error.
  * Caller must free the returned string.
@@ -88,14 +89,20 @@ static char* parse_file_url(const char* url) {
 
   const char* path_start = url + 7;  // Skip "file://"
 
-  // Handle file:///absolute/path (3 slashes total)
-  // The path_start now points after "file://", so if it starts with "/",
-  // we have "file:///" which is the standard format for absolute paths
+  // Handle file:// URL path formats per RFC 8089:
+  //   - file:///absolute/path (3 slashes) -> /absolute/path (standard local path)
+  //   - file:///localhost/absolute/path -> /absolute/path (localhost authority)
+  //   - file://host/path (2 slashes) -> host/path (remote, treated as local)
+  //   - file:relative/path (no slashes) -> relative/path
   if (*path_start == '/') {
     // Standard format: file:///path -> /path
-    path_start++;  // Skip the extra slash
+    // Keep the leading slash for absolute paths (do NOT skip it)
+    // path_start already points to the first '/' of the path
+  } else if (strncmp(path_start, "localhost/", 10) == 0) {
+    // file://localhost/path -> /path
+    path_start += 9;  // Skip "localhost" but keep the '/'
   }
-  // For file://path (2 slashes), path_start already points to "path"
+  // For file://host/path (2 slashes), path_start points to "host/path"
 
   // Allocate buffer for decoded path
   size_t path_len = strlen(path_start);
@@ -108,6 +115,21 @@ static char* parse_file_url(const char* url) {
   // Copy and decode URL using strncpy for safety
   strncpy(path, path_start, path_len);
   path[path_len] = '\0';  // Ensure NULL termination
+
+  // Strip query parameters (e.g., ?v=hash for cache busting)
+  // Node.js module system ignores query strings in file:// URLs
+  char* query = strchr(path, '?');
+  if (query) {
+    *query = '\0';
+    MODULE_DEBUG_PROTOCOL("Stripped query parameters from file path: %s", path);
+  }
+
+  // Strip fragment identifiers (e.g., #section)
+  char* fragment = strchr(path, '#');
+  if (fragment) {
+    *fragment = '\0';
+    MODULE_DEBUG_PROTOCOL("Stripped fragment from file path: %s", path);
+  }
 
   // Decode URL and check for errors (e.g., NULL bytes)
   if (url_decode(path) == 0 && path[0] != '\0') {

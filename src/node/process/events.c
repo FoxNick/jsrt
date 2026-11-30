@@ -12,15 +12,18 @@ typedef struct EventListener {
   char* event_name;
   JSValue callback;
   struct EventListener* next;
+  int removed;  // Flag for deferred removal during emit (prevent UAF)
+  int in_emit;  // Reference count: how many emit iterations are using this
 } EventListener;
 
 // Global event state
 static EventListener* g_event_listeners = NULL;
-static JSValue g_process_obj_ref = {0};
+static JSValue g_process_obj_ref = JS_NULL_STATIC;
 static JSContext* g_ctx = NULL;
+static int g_emit_depth = 0;  // Track emit recursion depth
 
 // Uncaught exception capture callback
-static JSValue g_uncaught_exception_capture = {0};
+static JSValue g_uncaught_exception_capture = JS_NULL_STATIC;
 
 // Add event listener
 static void add_event_listener(const char* event_name, JSValue callback) {
@@ -31,32 +34,67 @@ static void add_event_listener(const char* event_name, JSValue callback) {
   listener->event_name = strdup(event_name);
   listener->callback = JS_DupValue(g_ctx, callback);
   listener->next = g_event_listeners;
+  listener->removed = 0;
+  listener->in_emit = 0;
   g_event_listeners = listener;
 
   JSRT_Debug("Added event listener for '%s'", event_name);
 }
 
+// Deferred cleanup: remove listeners marked as removed when emit depth is 0
+static void cleanup_removed_listeners(void) {
+  if (g_emit_depth > 0)
+    return;
+
+  EventListener** current = &g_event_listeners;
+  while (*current) {
+    EventListener* listener = *current;
+    if (listener->removed && listener->in_emit == 0) {
+      *current = listener->next;
+      free(listener->event_name);
+      JS_FreeValue(g_ctx, listener->callback);
+      free(listener);
+    } else {
+      current = &listener->next;
+    }
+  }
+}
+
 // Emit event to all listeners
+// Fix C-7: Use deferred removal to prevent use-after-free when JS callbacks
+// call removeListener during emit iteration.
 static bool emit_event(const char* event_name, int argc, JSValueConst* argv) {
   if (!g_ctx) {
     return false;
   }
 
   bool emitted = false;
-  EventListener* listener = g_event_listeners;
+  g_emit_depth++;
 
+  EventListener* listener = g_event_listeners;
   while (listener) {
-    if (strcmp(listener->event_name, event_name) == 0 && JS_IsFunction(g_ctx, listener->callback)) {
+    /* Save next pointer BEFORE calling JS, because the callback may
+     * remove this or other listeners, corrupting the list. */
+    EventListener* next = listener->next;
+
+    if (!listener->removed &&
+        strcmp(listener->event_name, event_name) == 0 &&
+        JS_IsFunction(g_ctx, listener->callback)) {
+      listener->in_emit++;
       JSValue result = JS_Call(g_ctx, listener->callback, JS_UNDEFINED, argc, argv);
       if (JS_IsException(result)) {
         JSRT_Debug("Error in event listener for '%s'", event_name);
         js_std_dump_error(g_ctx);
       }
       JS_FreeValue(g_ctx, result);
+      listener->in_emit--;
       emitted = true;
     }
-    listener = listener->next;
+    listener = next;
   }
+
+  g_emit_depth--;
+  cleanup_removed_listeners();
 
   return emitted;
 }
@@ -93,7 +131,7 @@ JSValue js_process_on_events(JSContext* ctx, JSValueConst this_val, int argc, JS
   add_event_listener(event_name, callback);
   JS_FreeCString(ctx, event_name);
 
-  return this_val;  // Return process for chaining
+  return JS_DupValue(ctx, this_val);  // Return process for chaining
 }
 
 // process.emit(event, ...args)
@@ -139,11 +177,9 @@ JSValue js_process_remove_listener(JSContext* ctx, JSValueConst this_val, int ar
       bool is_equal = JS_StrictEq(ctx, listener->callback, callback);
 
       if (is_equal) {
-        // Remove this listener
-        *current = listener->next;
-        free(listener->event_name);
-        JS_FreeValue(ctx, listener->callback);
-        free(listener);
+        // Mark as removed instead of immediate free to prevent UAF during emit.
+        // Actual free happens in cleanup_removed_listeners() when emit depth is 0.
+        listener->removed = 1;
 
         JSRT_Debug("Removed event listener for '%s'", event_name);
         break;
@@ -153,7 +189,7 @@ JSValue js_process_remove_listener(JSContext* ctx, JSValueConst this_val, int ar
   }
 
   JS_FreeCString(ctx, event_name);
-  return this_val;  // Return process for chaining
+  return JS_DupValue(ctx, this_val);  // Return process for chaining
 }
 
 // Emit 'exit' event
@@ -348,7 +384,7 @@ void jsrt_process_cleanup_events(JSContext* ctx) {
   // Free process object reference
   if (ctx && !JS_IsUndefined(g_process_obj_ref)) {
     JS_FreeValue(ctx, g_process_obj_ref);
-    g_process_obj_ref = (JSValue){0};
+    g_process_obj_ref = JS_NULL;
   }
 
   g_ctx = NULL;

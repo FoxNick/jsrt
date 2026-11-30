@@ -1,4 +1,5 @@
 #include "node_crypto_internal.h"
+#include "../../crypto/crypto.h"
 
 //==============================================================================
 // Random Functions (Node.js randomBytes, randomUUID)
@@ -26,13 +27,13 @@ JSValue js_crypto_random_bytes(JSContext* ctx, JSValueConst this_val, int argc, 
   // Use WebCrypto getRandomValues if available
   JSValue global = JS_GetGlobalObject(ctx);
   JSValue crypto_obj = JS_GetPropertyStr(ctx, global, "crypto");
+  JSValue uint8_array_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
   JS_FreeValue(ctx, global);
 
   if (!JS_IsUndefined(crypto_obj)) {
     JSValue get_random_values = JS_GetPropertyStr(ctx, crypto_obj, "getRandomValues");
     if (JS_IsFunction(ctx, get_random_values)) {
       // Create Uint8Array for WebCrypto
-      JSValue uint8_array_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
       JSValue array = JS_CallConstructor(ctx, uint8_array_ctor, 1, &argv[0]);
 
       if (!JS_IsException(array)) {
@@ -51,21 +52,33 @@ JSValue js_crypto_random_bytes(JSContext* ctx, JSValueConst this_val, int argc, 
         JS_FreeValue(ctx, result);
       }
       JS_FreeValue(ctx, array);
-      JS_FreeValue(ctx, uint8_array_ctor);
     }
     JS_FreeValue(ctx, get_random_values);
   }
+  JS_FreeValue(ctx, uint8_array_ctor);
   JS_FreeValue(ctx, crypto_obj);
 
-  // Fallback: simple pseudo-random implementation
+  // Fallback: use OpenSSL RAND_bytes, then /dev/urandom on failure
   uint8_t* data = malloc(size);
   if (!data) {
     return JS_ThrowOutOfMemory(ctx);
   }
 
-  // Simple PRNG - not cryptographically secure, just for basic functionality
-  for (int32_t i = 0; i < size; i++) {
-    data[i] = rand() & 0xFF;
+  // Try OpenSSL RAND_bytes first, fall back to /dev/urandom on failure
+  if (RAND_bytes(data, size) != 1) {
+    // Fallback to /dev/urandom (never use rand() - not cryptographically secure)
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f) {
+      size_t read = fread(data, 1, size, f);
+      fclose(f);
+      if (read != (size_t)size) {
+        free(data);
+        return JS_ThrowInternalError(ctx, "Failed to generate cryptographically secure random bytes");
+      }
+    } else {
+      free(data);
+      return JS_ThrowInternalError(ctx, "No source of cryptographic randomness available");
+    }
   }
 
   // Create ArrayBuffer and then Uint8Array from data
@@ -78,10 +91,10 @@ JSValue js_crypto_random_bytes(JSContext* ctx, JSValueConst this_val, int argc, 
 
   // Create Uint8Array from ArrayBuffer (this is our Buffer format)
   JSValue global_obj = JS_GetGlobalObject(ctx);
-  JSValue uint8_array_ctor = JS_GetPropertyStr(ctx, global_obj, "Uint8Array");
-  JSValue uint8_array = JS_CallConstructor(ctx, uint8_array_ctor, 1, &array_buffer);
+  JSValue u8_ctor = JS_GetPropertyStr(ctx, global_obj, "Uint8Array");
+  JSValue uint8_array = JS_CallConstructor(ctx, u8_ctor, 1, &array_buffer);
 
-  JS_FreeValue(ctx, uint8_array_ctor);
+  JS_FreeValue(ctx, u8_ctor);
   JS_FreeValue(ctx, global_obj);
   JS_FreeValue(ctx, array_buffer);
 
@@ -93,9 +106,20 @@ JSValue js_crypto_random_uuid(JSContext* ctx, JSValueConst this_val, int argc, J
   // Generate a RFC 4122 version 4 UUID
   uint8_t bytes[16];
 
-  // Fill with random data (fallback implementation)
-  for (int i = 0; i < 16; i++) {
-    bytes[i] = rand() & 0xFF;
+  // Fill with cryptographically secure random data.
+  // Try OpenSSL RAND_bytes first, fall back to /dev/urandom on failure.
+  if (RAND_bytes(bytes, 16) != 1) {
+    // Fallback to /dev/urandom (never use rand() - not cryptographically secure)
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f) {
+      size_t read = fread(bytes, 1, 16, f);
+      fclose(f);
+      if (read != 16) {
+        return JS_ThrowInternalError(ctx, "Failed to generate cryptographically secure random bytes");
+      }
+    } else {
+      return JS_ThrowInternalError(ctx, "No source of cryptographic randomness available");
+    }
   }
 
   // Set version to 4

@@ -232,6 +232,9 @@ int JSRT_CmdRunREPL(int argc, char** argv) {
 
   // Initialize runtime
   JSRT_Runtime* rt = JSRT_RuntimeNew();
+  if (!rt) {
+    return 1;
+  }
 
   // Setup signal handler for CTRL-C
   signal(SIGINT, jsrt_repl_sigint_handler);
@@ -304,7 +307,7 @@ int JSRT_CmdRunREPL(int argc, char** argv) {
             fprintf(stderr, "Error: %s\n", res2.error);
           } else {
             // Print the result like Node.js REPL
-            JSValue result_val = res2.value.tag != JS_TAG_UNDEFINED ? res2.value : res.value;
+            JSValue result_val = !JS_IsUndefined(res2.value) ? res2.value : res.value;
             if (!JS_IsUndefined(result_val) && !JS_IsNull(result_val)) {
               DynBuf dbuf;
               dbuf_init(&dbuf);
@@ -396,7 +399,7 @@ int JSRT_CmdRunREPL(int argc, char** argv) {
           fprintf(stderr, "Error: %s\n", res2.error);
         } else {
           // Print the result like Node.js REPL
-          JSValue result_val = res2.value.tag != JS_TAG_UNDEFINED ? res2.value : res.value;
+          JSValue result_val = !JS_IsUndefined(res2.value) ? res2.value : res.value;
           if (!JS_IsUndefined(result_val) && !JS_IsNull(result_val)) {
             DynBuf dbuf;
             dbuf_init(&dbuf);

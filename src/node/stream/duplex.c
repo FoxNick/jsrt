@@ -100,6 +100,7 @@ static JSValue js_duplex_read(JSContext* ctx, JSValueConst this_val, int argc, J
     if (stream->ended && !stream->ended_emitted) {
       stream->ended_emitted = true;
       stream_emit(ctx, this_val, "end", 0, NULL);
+      stream_end_pipes(ctx, stream);
 
       // If allowHalfOpen is false, end the writable side too
       JSValue allow_half_open = JS_GetPropertyStr(ctx, this_val, "_allowHalfOpen");
@@ -129,6 +130,7 @@ static JSValue js_duplex_read(JSContext* ctx, JSValueConst this_val, int argc, J
   if (stream->ended && stream->buffer_size == 0 && !stream->ended_emitted) {
     stream->ended_emitted = true;
     stream_emit(ctx, this_val, "end", 0, NULL);
+    stream_end_pipes(ctx, stream);
 
     // Check allowHalfOpen for writable side
     JSValue allow_half_open = JS_GetPropertyStr(ctx, this_val, "_allowHalfOpen");
@@ -207,7 +209,7 @@ static JSValue js_duplex_write(JSContext* ctx, JSValueConst this_val, int argc, 
 void js_duplex_init_prototype(JSContext* ctx, JSValue duplex_proto) {
   // Readable methods
   JS_SetPropertyStr(ctx, duplex_proto, "read", JS_NewCFunction(ctx, js_duplex_read, "read", 1));
-  JS_SetPropertyStr(ctx, duplex_proto, "push", JS_NewCFunction(ctx, js_duplex_read, "push", 2));  // Simplified
+  // Don't override push - inherit from Readable prototype
 
   // Add all readable stream methods (pause, resume, pipe, etc.)
   JS_SetPropertyStr(ctx, duplex_proto, "pause", JS_NewCFunction(ctx, js_readable_pause, "pause", 0));

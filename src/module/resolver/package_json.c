@@ -187,19 +187,50 @@ char* jsrt_package_get_main(const JSRT_PackageJson* pkg, bool is_esm) {
   if (!pkg)
     return NULL;
 
-  // For ESM, prefer "module" over "main"
-  if (is_esm && pkg->module) {
-    MODULE_DEBUG_RESOLVER("Using 'module' field: %s", pkg->module);
-    return strdup(pkg->module);
-  }
-
-  // Use "main" field
+  // Per Node.js standard module resolution:
+  // 1. If "exports" field exists, use it (handled elsewhere)
+  // 2. Use "main" field (for both ESM and CJS)
+  // 3. Fall back to index.js
+  //
+  // The "module" field is NOT a Node.js standard - it's a bundler convention
+  // (webpack/rollup). Node.js does NOT use it for resolution.
+  // Using "module" field causes CJS-ESM interop issues because it may point
+  // to an ESM version of a package that Node.js would normally load as CJS.
   if (pkg->main) {
     MODULE_DEBUG_RESOLVER("Using 'main' field: %s", pkg->main);
     return strdup(pkg->main);
   }
 
-  MODULE_DEBUG_RESOLVER("No main/module field found");
+  MODULE_DEBUG_RESOLVER("No main field found");
+  return NULL;
+}
+
+/* Recursively resolve conditional exports (handles nested conditions like import -> { types, default }) */
+static char* resolve_conditional_export(JSContext* ctx, JSValue value, bool is_esm) {
+  if (JS_IsString(value)) {
+    const char* path = JS_ToCString(ctx, value);
+    char* result = path ? strdup(path) : NULL;
+    JS_FreeCString(ctx, path);
+    return result;
+  }
+  if (!JS_IsObject(value)) return NULL;
+
+  /* Try conditions in priority order; "types" is skipped (only for TypeScript).
+   * Note: "browser" is intentionally omitted — Node.js does not use the
+   * "browser" export condition; it is a bundler-only convention (webpack/rollup).
+   * Including it causes packages like axios to resolve to their browser build
+   * (which uses XMLHttpRequest) instead of the Node.js build. */
+  const char* conditions[] = {is_esm ? "import" : "require", "node", "default", NULL};
+  for (int i = 0; conditions[i]; i++) {
+    JSValue cond_value = JS_GetPropertyStr(ctx, value, conditions[i]);
+    if (JS_IsUndefined(cond_value) || JS_IsNull(cond_value)) {
+      JS_FreeValue(ctx, cond_value);
+      continue;
+    }
+    char* result = resolve_conditional_export(ctx, cond_value, is_esm);
+    JS_FreeValue(ctx, cond_value);
+    if (result) return result;
+  }
   return NULL;
 }
 
@@ -255,29 +286,15 @@ char* jsrt_package_resolve_exports(const JSRT_PackageJson* pkg, const char* subp
 
   char* result = NULL;
 
-  // If it's a string, that's the resolved path
+  // Use recursive conditional export resolver
   if (JS_IsString(export_value)) {
     const char* export_path = JS_ToCString(ctx, export_value);
     result = export_path ? strdup(export_path) : NULL;
     JS_FreeCString(ctx, export_path);
     MODULE_DEBUG_RESOLVER("Resolved exports['%s'] to: %s", subpath, result ? result : "NULL");
-  }
-  // If it's an object, handle conditional exports
-  else if (JS_IsObject(export_value)) {
-    // Try "import" for ESM, "require" for CommonJS, then "default"
-    const char* conditions[] = {is_esm ? "import" : "require", "default", NULL};
-    for (int i = 0; conditions[i]; i++) {
-      JSValue cond_value = JS_GetPropertyStr(ctx, export_value, conditions[i]);
-      if (!JS_IsUndefined(cond_value) && JS_IsString(cond_value)) {
-        const char* cond_path = JS_ToCString(ctx, cond_value);
-        result = cond_path ? strdup(cond_path) : NULL;
-        JS_FreeCString(ctx, cond_path);
-        JS_FreeValue(ctx, cond_value);
-        MODULE_DEBUG_RESOLVER("Resolved exports['%s']['%s'] to: %s", subpath, conditions[i], result ? result : "NULL");
-        break;
-      }
-      JS_FreeValue(ctx, cond_value);
-    }
+  } else if (JS_IsObject(export_value)) {
+    result = resolve_conditional_export(ctx, export_value, is_esm);
+    MODULE_DEBUG_RESOLVER("Resolved exports['%s'] (conditional) to: %s", subpath, result ? result : "NULL");
   }
 
   JS_FreeValue(ctx, export_value);

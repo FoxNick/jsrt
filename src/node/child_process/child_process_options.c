@@ -15,8 +15,10 @@ static char** js_array_to_string_array(JSContext* ctx, JSValue arr) {
   }
   JS_FreeValue(ctx, length_val);
 
-  // Allocate array with space for NULL terminator
-  char** result = js_malloc(ctx, sizeof(char*) * (length + 1));
+  // Allocate with the system allocator: ownership of this array is transferred
+  // to the ChildProcess and released by free_string_array() (system free()) in
+  // the finalizer. Mixing with js_malloc/js_free corrupts the heap.
+  char** result = malloc(sizeof(char*) * (length + 1));
   if (!result) {
     return NULL;
   }
@@ -29,13 +31,13 @@ static char** js_array_to_string_array(JSContext* ctx, JSValue arr) {
     if (!str) {
       // Cleanup on error
       for (uint32_t j = 0; j < i; j++) {
-        js_free(ctx, result[j]);
+        free(result[j]);
       }
-      js_free(ctx, result);
+      free(result);
       return NULL;
     }
 
-    result[i] = js_strdup(ctx, str);
+    result[i] = strdup(str);
     JS_FreeCString(ctx, str);
   }
 
@@ -57,8 +59,8 @@ static char** js_object_to_env_array(JSContext* ctx, JSValue env_obj) {
     return NULL;
   }
 
-  // Allocate array
-  char** result = js_malloc(ctx, sizeof(char*) * (prop_count + 1));
+  // Allocate with the system allocator (see js_array_to_string_array note).
+  char** result = malloc(sizeof(char*) * (prop_count + 1));
   if (!result) {
     js_free(ctx, props);
     return NULL;
@@ -73,7 +75,7 @@ static char** js_object_to_env_array(JSContext* ctx, JSValue env_obj) {
 
     if (key && value) {
       size_t len = strlen(key) + strlen(value) + 2;  // "KEY=VALUE\0"
-      result[i] = js_malloc(ctx, len);
+      result[i] = malloc(len);
       snprintf(result[i], len, "%s=%s", key, value);
     } else {
       result[i] = NULL;
@@ -272,16 +274,23 @@ int parse_spawn_options(JSContext* ctx, JSValueConst options_obj, JSChildProcess
 }
 
 // Free spawn options
-void free_spawn_options(JSChildProcessOptions* options) {
+// Note: `ctx` is required because the options may hold strings obtained via
+// JS_ToCString(), which must be released with JS_FreeCString(ctx, ...) using a
+// valid JSContext*. Passing NULL would crash/leak.
+void free_spawn_options(JSContext* ctx, JSChildProcessOptions* options) {
   if (!options) {
     return;
   }
 
   if (options->cwd) {
-    JS_FreeCString(NULL, options->cwd);
+    JS_FreeCString(ctx, options->cwd);
   }
 
   if (options->env) {
+    // env array is allocated with malloc/strdup (js_array_to_string_array /
+    // js_object_to_env_array use the system allocator so that it matches
+    // free_string_array() in the ChildProcess finalizer, which owns env after
+    // spawn transfers it). Release with free(), NOT js_free().
     for (int i = 0; options->env[i]; i++) {
       free(options->env[i]);
     }
@@ -289,10 +298,10 @@ void free_spawn_options(JSChildProcessOptions* options) {
   }
 
   if (options->shell && options->shell != "/bin/sh" && options->shell != "cmd.exe") {
-    JS_FreeCString(NULL, options->shell);
+    JS_FreeCString(ctx, options->shell);
   }
 
   if (options->kill_signal && options->kill_signal != "SIGTERM") {
-    JS_FreeCString(NULL, options->kill_signal);
+    JS_FreeCString(ctx, options->kill_signal);
   }
 }

@@ -1,4 +1,10 @@
-#include "ffi.h"
+// Include libffi if available for robust calling conventions
+#ifdef HAVE_LIBFFI
+#include <ffi.h>
+#define FFI_ENABLED 1
+#else
+#define FFI_ENABLED 0
+#endif
 
 // Platform-specific includes for dynamic loading
 #ifdef _WIN32
@@ -15,16 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Include libffi if available for robust calling conventions
-#ifdef HAVE_LIBFFI
-#include <ffi.h>
-#define FFI_ENABLED 1
-#else
-#define FFI_ENABLED 0
-#endif
-
+#include "../runtime.h"
 #include "../util/debug.h"
 #include "../util/jsutils.h"
+#include "ffi.h"
 
 // Cross-platform macros for dynamic loading
 #ifdef _WIN32
@@ -1655,11 +1655,12 @@ static JSValue ffi_array_from_pointer(JSContext* ctx, JSValueConst this_val, int
         element = JS_NewUint32(ctx, uint_array[i]);
         break;
       }
-      default:
+      default: {
         // Default to treating as int32
         int32_t* default_array = (int32_t*)ptr;
         element = JS_NewInt32(ctx, default_array[i]);
         break;
+      }
     }
 
     JS_SetPropertyUint32(ctx, array, i, element);

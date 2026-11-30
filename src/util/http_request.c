@@ -13,7 +13,8 @@ char* jsrt_http_build_request(const char* method, const char* path, const char* 
   }
 
   // Calculate initial buffer size
-  size_t request_size = strlen(method) + strlen(path) + strlen(host) + body_len + 1024;
+  // +1 for null terminator (required because callers use strlen on the result)
+  size_t request_size = strlen(method) + strlen(path) + strlen(host) + body_len + 1024 + 1;
 
   // Calculate additional space needed for custom headers
   jsrt_http_header_entry_t* header = headers;
@@ -93,6 +94,16 @@ char* jsrt_http_build_request(const char* method, const char* path, const char* 
       free(request);
       return NULL;
     }
+  }
+
+  // Ensure null termination - callers use strlen() on the result.
+  // snprintf already null-terminates the header portion, but memcpy for body
+  // does not. Always set the null terminator explicitly.
+  if (len < (int)request_size) {
+    request[len] = '\0';
+  } else {
+    // Should not happen due to +1 in request_size, but be safe
+    request[request_size - 1] = '\0';
   }
 
   return request;

@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "../../util/debug.h"
 #include "stream_internal.h"
 
@@ -200,14 +202,46 @@ static JSValue js_transform_write(JSContext* ctx, JSValueConst this_val, int arg
     transform_fn = JS_NewCFunction(ctx, js_transform_default_transform, "_transform", 3);
   }
 
-  // Create callback that will be passed to _transform
-  // Use the provided callback or a no-op function
-  JSValue transform_callback;
-  if (JS_IsFunction(ctx, callback)) {
-    transform_callback = callback;
-  } else {
-    // Create a no-op callback function
-    transform_callback = JS_NewCFunction(ctx, js_transform_noop_callback, "callback", 0);
+  // Build the callback handed to _transform. In Node.js the callback has the
+  // signature (err, data): when invoked with (null, data) the transformed
+  // chunk must be pushed onto the readable side. We synthesize a JS closure
+  // that captures the stream (and an optional user write callback) so the
+  // user's _transform can simply call cb(null, transformedChunk).
+  const char* cb_factory_src =
+      "(function(stream, userCb) {\n"
+      "  return function(err, data) {\n"
+      "    if (err) { stream.destroy(err); return; }\n"
+      "    if (data !== undefined && data !== null) {\n"
+      "      stream.push(data);\n"
+      "    }\n"
+      "    if (typeof userCb === 'function') { userCb(); }\n"
+      "  };\n"
+      "})\n";
+  JSValue cb_factory = JS_Eval(ctx, cb_factory_src, strlen(cb_factory_src), "<transform-callback>",
+                                JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(cb_factory)) {
+    JS_FreeValue(ctx, transform_fn);
+    if (argc <= 1 || JS_IsFunction(ctx, argv[1])) {
+      JS_FreeValue(ctx, encoding);
+    }
+    return cb_factory;
+  }
+
+  JSValue factory_args[2] = {
+    JS_DupValue(ctx, this_val),
+    JS_IsFunction(ctx, callback) ? JS_DupValue(ctx, callback) : JS_NULL,
+  };
+  JSValue transform_callback = JS_Call(ctx, cb_factory, JS_UNDEFINED, 2, factory_args);
+  JS_FreeValue(ctx, factory_args[0]);
+  JS_FreeValue(ctx, factory_args[1]);
+  JS_FreeValue(ctx, cb_factory);
+
+  if (JS_IsException(transform_callback)) {
+    JS_FreeValue(ctx, transform_fn);
+    if (argc <= 1 || JS_IsFunction(ctx, argv[1])) {
+      JS_FreeValue(ctx, encoding);
+    }
+    return transform_callback;
   }
 
   // Call _transform(chunk, encoding, callback)
@@ -218,9 +252,8 @@ static JSValue js_transform_write(JSContext* ctx, JSValueConst this_val, int arg
   if (argc <= 1 || JS_IsFunction(ctx, argv[1])) {
     JS_FreeValue(ctx, encoding);
   }
-  if (!JS_IsFunction(ctx, callback)) {
-    JS_FreeValue(ctx, transform_callback);
-  }
+  // transform_callback is always a freshly created closure, so always free it.
+  JS_FreeValue(ctx, transform_callback);
 
   if (JS_IsException(result)) {
     return result;
@@ -333,7 +366,7 @@ static JSValue js_transform_push(JSContext* ctx, JSValueConst this_val, int argc
 void js_transform_init_prototype(JSContext* ctx, JSValue transform_proto) {
   JS_SetPropertyStr(ctx, transform_proto, "read", JS_NewCFunction(ctx, js_transform_read, "read", 1));
   JS_SetPropertyStr(ctx, transform_proto, "write", JS_NewCFunction(ctx, js_transform_write, "write", 3));
-  JS_SetPropertyStr(ctx, transform_proto, "push", JS_NewCFunction(ctx, js_transform_push, "push", 2));
+  // Don't override push - inherit from Readable prototype
   JS_SetPropertyStr(ctx, transform_proto, "_transform",
                     JS_NewCFunction(ctx, js_transform_default_transform, "_transform", 3));
   // end() is shared, added in stream.c

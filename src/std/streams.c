@@ -41,7 +41,7 @@ typedef struct PendingRead {
 // ReadableStreamDefaultController implementation
 typedef struct {
   JSValue stream;
-  char** queue;  // Simple queue of string chunks
+  JSValue* queue;  // Queue of JSValue chunks (supports Uint8Array, string, etc.)
   size_t queue_size;
   size_t queue_capacity;
   bool closed;
@@ -65,7 +65,7 @@ static void JSRT_ReadableStreamDefaultControllerFinalize(JSRuntime* rt, JSValue 
     }
     // Free queue
     for (size_t i = 0; i < controller->queue_size; i++) {
-      free(controller->queue[i]);
+      JS_FreeValueRT(rt, controller->queue[i]);
     }
     free(controller->queue);
 
@@ -105,52 +105,47 @@ static JSValue JSRT_ReadableStreamDefaultControllerEnqueue(JSContext* ctx, JSVal
   }
 
   if (argc > 0) {
-    // Convert chunk to string for simplicity
-    const char* chunk_str = JS_ToCString(ctx, argv[0]);
-    if (chunk_str) {
-      // Check if there are pending reads to resolve
-      if (controller->pending_reads_head) {
-        // Resolve the first pending read directly with the chunk
-        PendingRead* pending = controller->pending_reads_head;
-        controller->pending_reads_head = pending->next;
+    // Store the chunk as a JSValue (supports Uint8Array, string, etc.)
+    // Check if there are pending reads to resolve
+    if (controller->pending_reads_head) {
+      // Resolve the first pending read directly with the chunk
+      PendingRead* pending = controller->pending_reads_head;
+      controller->pending_reads_head = pending->next;
 
-        // Create result object
-        JSValue result = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, result, "value", JS_NewString(ctx, chunk_str));
-        JS_SetPropertyStr(ctx, result, "done", JS_NewBool(ctx, false));
+      // Create result object
+      JSValue result = JS_NewObject(ctx);
+      JS_SetPropertyStr(ctx, result, "value", JS_DupValue(ctx, argv[0]));
+      JS_SetPropertyStr(ctx, result, "done", JS_NewBool(ctx, false));
 
-        // Resolve the promise
-        if (!JS_IsUndefined(pending->promise_resolve)) {
-          JSValue resolve_args[] = {result};
-          JS_Call(ctx, pending->promise_resolve, JS_UNDEFINED, 1, resolve_args);
-          JS_FreeValue(ctx, pending->promise_resolve);
-        }
-        if (!JS_IsUndefined(pending->promise_reject)) {
-          JS_FreeValue(ctx, pending->promise_reject);
-        }
+      // Resolve the promise
+      if (!JS_IsUndefined(pending->promise_resolve)) {
+        JSValue resolve_args[] = {result};
+        JS_Call(ctx, pending->promise_resolve, JS_UNDEFINED, 1, resolve_args);
+        JS_FreeValue(ctx, pending->promise_resolve);
+      }
+      if (!JS_IsUndefined(pending->promise_reject)) {
+        JS_FreeValue(ctx, pending->promise_reject);
+      }
 
-        JS_FreeValue(ctx, result);
-        free(pending);
-      } else {
-        // No pending reads, add chunk to queue
-        // Expand queue if needed
-        if (controller->queue_size >= controller->queue_capacity) {
-          size_t new_capacity = controller->queue_capacity * 2 + 1;
-          char** new_queue = realloc(controller->queue, new_capacity * sizeof(char*));
-          if (new_queue) {
-            controller->queue = new_queue;
-            controller->queue_capacity = new_capacity;
-          }
-        }
-
-        // Add chunk to queue
-        if (controller->queue_size < controller->queue_capacity) {
-          controller->queue[controller->queue_size] = strdup(chunk_str);
-          controller->queue_size++;
+      JS_FreeValue(ctx, result);
+      free(pending);
+    } else {
+      // No pending reads, add chunk to queue
+      // Expand queue if needed
+      if (controller->queue_size >= controller->queue_capacity) {
+        size_t new_capacity = controller->queue_capacity * 2 + 1;
+        JSValue* new_queue = realloc(controller->queue, new_capacity * sizeof(JSValue));
+        if (new_queue) {
+          controller->queue = new_queue;
+          controller->queue_capacity = new_capacity;
         }
       }
 
-      JS_FreeCString(ctx, chunk_str);
+      // Add chunk to queue (dup the value to keep a reference)
+      if (controller->queue_size < controller->queue_capacity) {
+        controller->queue[controller->queue_size] = JS_DupValue(ctx, argv[0]);
+        controller->queue_size++;
+      }
     }
   }
 
@@ -643,13 +638,12 @@ static JSValue JSRT_ReadableStreamDefaultReaderRead(JSContext* ctx, JSValueConst
   // Check if there are chunks in the queue
   if (controller->queue_size > 0) {
     // Return the first chunk from the queue
-    char* chunk = controller->queue[0];
+    JSValue chunk = controller->queue[0];
     JSValue result = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, result, "value", JS_NewString(ctx, chunk));
+    JS_SetPropertyStr(ctx, result, "value", chunk);  // transfer ownership
     JS_SetPropertyStr(ctx, result, "done", JS_NewBool(ctx, false));
 
-    // Remove the chunk from queue
-    free(chunk);
+    // Remove the chunk from queue (shift)
     for (size_t i = 1; i < controller->queue_size; i++) {
       controller->queue[i - 1] = controller->queue[i];
     }

@@ -23,7 +23,9 @@ JSValue jsrt_subtle_deriveBits(JSContext* ctx, JSValueConst this_val, int argc, 
 
 // Algorithm support checking
 typedef enum {
+  JSRT_CRYPTO_ALG_MD5,
   JSRT_CRYPTO_ALG_SHA1,
+  JSRT_CRYPTO_ALG_SHA224,
   JSRT_CRYPTO_ALG_SHA256,
   JSRT_CRYPTO_ALG_SHA384,
   JSRT_CRYPTO_ALG_SHA512,

@@ -236,6 +236,12 @@ void fs_async_complete_stat(uv_fs_t* req) {
     JS_SetPropertyStr(ctx, stats_obj, "blksize", JS_NewInt64(ctx, statbuf->st_blksize));
     JS_SetPropertyStr(ctx, stats_obj, "blocks", JS_NewInt64(ctx, statbuf->st_blocks));
 
+    // Time properties (as Date objects, like Node.js)
+    JS_SetPropertyStr(ctx, stats_obj, "atime", JS_NewDate(ctx, statbuf->st_atim.tv_sec * 1000.0 + statbuf->st_atim.tv_nsec / 1000000.0));
+    JS_SetPropertyStr(ctx, stats_obj, "mtime", JS_NewDate(ctx, statbuf->st_mtim.tv_sec * 1000.0 + statbuf->st_mtim.tv_nsec / 1000000.0));
+    JS_SetPropertyStr(ctx, stats_obj, "ctime", JS_NewDate(ctx, statbuf->st_ctim.tv_sec * 1000.0 + statbuf->st_ctim.tv_nsec / 1000000.0));
+    JS_SetPropertyStr(ctx, stats_obj, "birthtime", JS_NewDate(ctx, statbuf->st_birthtim.tv_sec * 1000.0 + statbuf->st_birthtim.tv_nsec / 1000000.0));
+
     // Store mode for helper methods to access (with underscore prefix)
     JS_SetPropertyStr(ctx, stats_obj, "_mode", JS_NewInt32(ctx, statbuf->st_mode));
 

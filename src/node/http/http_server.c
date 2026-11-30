@@ -67,13 +67,14 @@ JSValue js_http_server_listen(JSContext* ctx, JSValueConst this_val, int argc, J
   // Parse arguments to match Node.js http.Server.listen() overloads:
   // listen(port[, host][, backlog][, callback])
   // listen(port[, callback])
+  // listen(options[, callback])
   // The callback can be at any position after port
 
   JSValue net_args[3] = {JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED};  // port, host, callback
   int net_argc = 0;
 
   if (argc > 0) {
-    net_args[0] = argv[0];  // port
+    net_args[0] = argv[0];  // port or options object
     net_argc = 1;
 
     // Check remaining arguments for host (string) and callback (function)
@@ -97,14 +98,52 @@ JSValue js_http_server_listen(JSContext* ctx, JSValueConst this_val, int argc, J
     JSValue result = JS_Call(ctx, listen_method, server->net_server, net_argc, net_args);
     JS_FreeValue(ctx, listen_method);
 
-    // Check for errors
+    // Check for errors - in Node.js, server.listen() emits 'error' event instead of throwing
+    // for bind/listen failures (e.g., EADDRINUSE). Catch the exception and emit 'error' on
+    // the HTTP server so that listeners registered via once('error', handler) can handle it.
     if (JS_IsException(result)) {
-      return result;
+      JSValue exception = JS_GetException(ctx);
+      JS_FreeValue(ctx, result);
+
+      // Emit 'error' event on the HTTP server with the exception
+      JSValue emit = JS_GetPropertyStr(ctx, this_val, "emit");
+      if (JS_IsFunction(ctx, emit)) {
+        JSValue args[] = {JS_NewString(ctx, "error"), exception};
+        JSValue emit_result = JS_Call(ctx, emit, this_val, 2, args);
+        JS_FreeValue(ctx, emit_result);
+        JS_FreeValue(ctx, args[0]);
+      }
+      JS_FreeValue(ctx, emit);
+      JS_FreeValue(ctx, exception);
+
+      // Return the server object (don't re-throw, matching Node.js async behavior)
+      return JS_DupValue(ctx, this_val);
     }
     JS_FreeValue(ctx, result);
   } else {
     JS_FreeValue(ctx, listen_method);
     return JS_ThrowTypeError(ctx, "net.Server.listen is not a function");
+  }
+
+  // Forward 'listening' event from net server to HTTP server
+  // In Node.js, http.Server extends net.Server so events are shared.
+  // In jsrt they are separate objects, so we need to forward the event.
+  JSValue net_listening = JS_GetPropertyStr(ctx, server->net_server, "listening");
+  bool is_listening = JS_ToBool(ctx, net_listening);
+  JS_FreeValue(ctx, net_listening);
+
+  if (is_listening) {
+    // Set listening property on HTTP server
+    JS_SetPropertyStr(ctx, this_val, "listening", JS_TRUE);
+
+    // Emit 'listening' event on the HTTP server
+    JSValue emit = JS_GetPropertyStr(ctx, this_val, "emit");
+    if (JS_IsFunction(ctx, emit)) {
+      JSValue args[] = {JS_NewString(ctx, "listening")};
+      JS_Call(ctx, emit, this_val, 1, args);
+      JS_FreeValue(ctx, args[0]);
+    }
+    JS_FreeValue(ctx, emit);
   }
 
   // Return the HTTP server object for chaining (like Node.js does)

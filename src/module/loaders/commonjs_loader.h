@@ -100,6 +100,18 @@ int jsrt_pop_loading_commonjs(JSRT_ModuleLoader* loader);
  */
 char* create_wrapper_code(const char* content, const char* resolved_path);
 
+/**
+ * Create CommonJS wrapper code with explicit content length.
+ * Preferred when content length is known (e.g., from file_result.size),
+ * as it correctly handles files containing NULL bytes.
+ *
+ * @param content Module source content
+ * @param content_len Length of content in bytes
+ * @param resolved_path Module file path
+ * @return Allocated wrapper code string (caller must free), or NULL on error
+ */
+char* create_wrapper_code_len(const char* content, size_t content_len, const char* resolved_path);
+
 #ifdef __cplusplus
 }
 #endif

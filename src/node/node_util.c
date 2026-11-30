@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "node_modules.h"
+#include "node_inspect_js.h"
+#include "node_util_extra_js.h"
 
 // Forward declarations
 static JSValue js_util_inspect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -247,25 +249,13 @@ static JSValue js_util_inspect(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_NewString(ctx, "undefined");
   }
 
-  // Use JSON.stringify for basic object inspection
-  JSValue json_stringify = JS_GetGlobalObject(ctx);
-  JSValue json_obj = JS_GetPropertyStr(ctx, json_stringify, "JSON");
-  JSValue stringify_fn = JS_GetPropertyStr(ctx, json_obj, "stringify");
-
-  JSValue result;
-  if (JS_IsFunction(ctx, stringify_fn)) {
-    JSValue stringify_args[3] = {argv[0], JS_NULL, JS_NewInt32(ctx, 2)};  // Pretty print with 2 spaces
-    result = JS_Call(ctx, stringify_fn, json_obj, 3, stringify_args);
-    JS_FreeValue(ctx, stringify_args[2]);
-  } else {
-    // Fallback to toString
-    result = JS_ToString(ctx, argv[0]);
-  }
-
-  JS_FreeValue(ctx, json_stringify);
-  JS_FreeValue(ctx, json_obj);
-  JS_FreeValue(ctx, stringify_fn);
-
+  // [node-compat] Node-style compact inspect: { a: 1, b: [ 1, 2 ] } (single line,
+  // unquoted identifier keys, single-quoted strings). Use embedded JS formatter.
+  JSValue fn = JS_Eval(ctx, JSRT_INSPECT_JS, strlen(JSRT_INSPECT_JS),
+                       "node:util.inspect", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(fn)) return fn;
+  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, 1, argv);
+  JS_FreeValue(ctx, fn);
   return result;
 }
 
@@ -348,6 +338,39 @@ static JSValue js_util_promisify(JSContext* ctx, JSValueConst this_val, int argc
   // Create wrapper function that returns a Promise
   JSValue original_fn = argv[0];
 
+  // Node.js standard: if the function defines util.promisify.custom
+  // (Symbol.for('nodejs.util.promisify.custom')), use that implementation
+  // instead of the generic callback wrapper. This is how exec/execFile
+  // return { stdout, stderr } instead of a bare [stdout, stderr] array.
+  {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue symbol_ctor = JS_GetPropertyStr(ctx, global, "Symbol");
+    JSValue sym_for = JS_GetPropertyStr(ctx, symbol_ctor, "for");
+    if (JS_IsFunction(ctx, sym_for)) {
+      JSValue key = JS_NewString(ctx, "nodejs.util.promisify.custom");
+      JSValue custom_sym = JS_Call(ctx, sym_for, symbol_ctor, 1, &key);
+      JS_FreeValue(ctx, key);
+      if (!JS_IsException(custom_sym)) {
+        JSAtom custom_atom = JS_ValueToAtom(ctx, custom_sym);
+        JSValue custom_fn = JS_GetProperty(ctx, original_fn, custom_atom);
+        JS_FreeAtom(ctx, custom_atom);
+        JS_FreeValue(ctx, custom_sym);
+        if (JS_IsFunction(ctx, custom_fn)) {
+          JS_FreeValue(ctx, sym_for);
+          JS_FreeValue(ctx, symbol_ctor);
+          JS_FreeValue(ctx, global);
+          return custom_fn;  // caller takes ownership
+        }
+        JS_FreeValue(ctx, custom_fn);
+      } else {
+        JS_FreeValue(ctx, custom_sym);
+      }
+    }
+    JS_FreeValue(ctx, sym_for);
+    JS_FreeValue(ctx, symbol_ctor);
+    JS_FreeValue(ctx, global);
+  }
+
   // Create a wrapper function using JavaScript
   const char* wrapper_code =
       "(function(original) {"
@@ -417,8 +440,9 @@ static JSValue js_util_callbackify(JSContext* ctx, JSValueConst this_val, int ar
 
 // util.deprecate() implementation - mark function as deprecated
 static JSValue js_util_deprecate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 2) {
-    return node_throw_error(ctx, NODE_ERR_MISSING_ARGS, "util.deprecate requires function and message arguments");
+  // Node allows util.deprecate(fn) with an omitted/empty message.
+  if (argc < 1) {
+    return node_throw_error(ctx, NODE_ERR_MISSING_ARGS, "util.deprecate requires a function argument");
   }
 
   if (!JS_IsFunction(ctx, argv[0])) {
@@ -426,9 +450,10 @@ static JSValue js_util_deprecate(JSContext* ctx, JSValueConst this_val, int argc
   }
 
   JSValue original_fn = argv[0];
-  const char* message = JS_ToCString(ctx, argv[1]);
+  const char* message = (argc >= 2) ? JS_ToCString(ctx, argv[1]) : NULL;
+  int message_owned = (message != NULL);
   if (!message) {
-    return JS_EXCEPTION;
+    message = "Deprecated";  // static literal: must NOT be JS_FreeCString'd
   }
 
   // Create deprecation code (extract code parameter if provided)
@@ -453,18 +478,20 @@ static JSValue js_util_deprecate(JSContext* ctx, JSValueConst this_val, int argc
 
   JSValue wrapper_factory = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<util.deprecate>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(wrapper_factory)) {
-    JS_FreeCString(ctx, message);
+    if (message_owned) JS_FreeCString(ctx, message);
     if (argc > 2)
       JS_FreeCString(ctx, code);
     return JS_EXCEPTION;
   }
 
-  JSValue args[3] = {original_fn, argv[1], JS_NewString(ctx, code)};
+  JSValue msg_val = JS_NewString(ctx, message);
+  JSValue args[3] = {original_fn, msg_val, JS_NewString(ctx, code)};
   JSValue wrapper = JS_Call(ctx, wrapper_factory, JS_UNDEFINED, 3, args);
+  JS_FreeValue(ctx, msg_val);
 
   JS_FreeValue(ctx, wrapper_factory);
   JS_FreeValue(ctx, args[2]);
-  JS_FreeCString(ctx, message);
+  if (message_owned) JS_FreeCString(ctx, message);
   if (argc > 2)
     JS_FreeCString(ctx, code);
 
@@ -698,6 +725,354 @@ static JSValue js_util_types_is_array_buffer(JSContext* ctx, JSValueConst this_v
   return JS_NewBool(ctx, is_ab > 0);
 }
 
+// ---------------------------------------------------------------------------
+// util.types helper functions
+// ---------------------------------------------------------------------------
+
+// Generic instanceof check against a global constructor by name.
+// Returns false (not an error) if val is not an object, the constructor
+// is missing, or instanceof throws internally.
+static bool js_types_instanceof_global(JSContext* ctx, JSValueConst val, const char* ctor_name) {
+  if (!JS_IsObject(val)) {
+    return false;
+  }
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue ctor = JS_GetPropertyStr(ctx, global, ctor_name);
+  bool result = false;
+  if (JS_IsFunction(ctx, ctor)) {
+    int r = JS_IsInstanceOf(ctx, val, ctor);
+    if (r < 0) {
+      // Clear any pending exception from instanceof
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
+    } else {
+      result = (r > 0);
+    }
+  }
+  JS_FreeValue(ctx, ctor);
+  JS_FreeValue(ctx, global);
+  return result;
+}
+
+// Check whether val is any kind of TypedArray by attempting to extract
+// its backing ArrayBuffer.  JS_GetTypedArrayBuffer sets an exception when
+// the value is not a typed array, so we catch and discard it.
+static bool js_types_is_typed_array_val(JSContext* ctx, JSValueConst val) {
+  if (!JS_IsObject(val)) {
+    return false;
+  }
+  JSValue buf = JS_GetTypedArrayBuffer(ctx, val, NULL, NULL, NULL);
+  if (JS_IsException(buf)) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+    return false;
+  }
+  JS_FreeValue(ctx, buf);
+  return true;
+}
+
+// Compare Object.prototype.toString.call(val) to an expected tag string
+// such as "[object Map Iterator]" or "[object AsyncFunction]".
+static bool js_types_to_string_tag_is(JSContext* ctx, JSValueConst val, const char* expected) {
+  if (!JS_IsObject(val) && !JS_IsFunction(ctx, val)) {
+    return false;
+  }
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue object_ctor = JS_GetPropertyStr(ctx, global, "Object");
+  JSValue object_proto = JS_GetPropertyStr(ctx, object_ctor, "prototype");
+  JSValue to_string = JS_GetPropertyStr(ctx, object_proto, "toString");
+  JSValue tag = JS_Call(ctx, to_string, val, 0, NULL);
+  JS_FreeValue(ctx, to_string);
+  JS_FreeValue(ctx, object_proto);
+  JS_FreeValue(ctx, object_ctor);
+  JS_FreeValue(ctx, global);
+
+  bool result = false;
+  if (!JS_IsException(tag) && JS_IsString(tag)) {
+    const char* tag_str = JS_ToCString(ctx, tag);
+    if (tag_str) {
+      result = (strcmp(tag_str, expected) == 0);
+      JS_FreeCString(ctx, tag_str);
+    }
+  }
+  if (JS_IsException(tag)) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+  }
+  JS_FreeValue(ctx, tag);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// util.types individual type-check functions
+// ---------------------------------------------------------------------------
+
+// util.types.isAsyncFunction(val)
+static JSValue js_util_types_is_async_function(JSContext* ctx, JSValueConst this_val, int argc,
+                                                JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_to_string_tag_is(ctx, argv[0], "[object AsyncFunction]"));
+}
+
+// util.types.isAsyncGeneratorFunction(val)
+static JSValue js_util_types_is_async_generator_function(JSContext* ctx, JSValueConst this_val, int argc,
+                                                          JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_to_string_tag_is(ctx, argv[0], "[object AsyncGeneratorFunction]"));
+}
+
+// util.types.isBooleanObject(val)
+static JSValue js_util_types_is_boolean_object(JSContext* ctx, JSValueConst this_val, int argc,
+                                                JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Boolean"));
+}
+
+// util.types.isNumberObject(val)
+static JSValue js_util_types_is_number_object(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Number"));
+}
+
+// util.types.isStringObject(val)
+static JSValue js_util_types_is_string_object(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "String"));
+}
+
+// util.types.isSymbolObject(val)
+static JSValue js_util_types_is_symbol_object(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Symbol"));
+}
+
+// util.types.isBigIntObject(val)
+static JSValue js_util_types_is_bigint_object(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "BigInt"));
+}
+
+// util.types.isBoxedPrimitive(val) — true for Boolean/Number/String/Symbol/BigInt objects
+static JSValue js_util_types_is_boxed_primitive(JSContext* ctx, JSValueConst this_val, int argc,
+                                                  JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  JSValueConst val = argv[0];
+  bool result = js_types_instanceof_global(ctx, val, "Boolean") ||
+                js_types_instanceof_global(ctx, val, "Number") ||
+                js_types_instanceof_global(ctx, val, "String") ||
+                js_types_instanceof_global(ctx, val, "Symbol") ||
+                js_types_instanceof_global(ctx, val, "BigInt");
+  return JS_NewBool(ctx, result);
+}
+
+// util.types.isDataView(val)
+static JSValue js_util_types_is_data_view(JSContext* ctx, JSValueConst this_val, int argc,
+                                           JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "DataView"));
+}
+
+// util.types.isFloat32Array(val)
+static JSValue js_util_types_is_float32_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Float32Array"));
+}
+
+// util.types.isFloat64Array(val)
+static JSValue js_util_types_is_float64_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                               JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Float64Array"));
+}
+
+// util.types.isInt8Array(val)
+static JSValue js_util_types_is_int8_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                            JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Int8Array"));
+}
+
+// util.types.isInt16Array(val)
+static JSValue js_util_types_is_int16_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                             JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Int16Array"));
+}
+
+// util.types.isInt32Array(val)
+static JSValue js_util_types_is_int32_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                             JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Int32Array"));
+}
+
+// util.types.isUint8Array(val)
+static JSValue js_util_types_is_uint8_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                             JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Uint8Array"));
+}
+
+// util.types.isUint8ClampedArray(val)
+static JSValue js_util_types_is_uint8_clamped_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                                     JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Uint8ClampedArray"));
+}
+
+// util.types.isUint16Array(val)
+static JSValue js_util_types_is_uint16_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                              JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Uint16Array"));
+}
+
+// util.types.isUint32Array(val)
+static JSValue js_util_types_is_uint32_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                              JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Uint32Array"));
+}
+
+// util.types.isBigInt64Array(val)
+static JSValue js_util_types_is_bigint64_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                                JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "BigInt64Array"));
+}
+
+// util.types.isBigUint64Array(val)
+static JSValue js_util_types_is_biguint64_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                                 JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "BigUint64Array"));
+}
+
+// util.types.isTypedArray(val) — any TypedArray variant
+static JSValue js_util_types_is_typed_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                            JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_is_typed_array_val(ctx, argv[0]));
+}
+
+// util.types.isMap(val)
+static JSValue js_util_types_is_map(JSContext* ctx, JSValueConst this_val, int argc,
+                                     JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Map"));
+}
+
+// util.types.isMapIterator(val)
+static JSValue js_util_types_is_map_iterator(JSContext* ctx, JSValueConst this_val, int argc,
+                                              JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_to_string_tag_is(ctx, argv[0], "[object Map Iterator]"));
+}
+
+// util.types.isSet(val)
+static JSValue js_util_types_is_set(JSContext* ctx, JSValueConst this_val, int argc,
+                                     JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Set"));
+}
+
+// util.types.isSetIterator(val)
+static JSValue js_util_types_is_set_iterator(JSContext* ctx, JSValueConst this_val, int argc,
+                                              JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_to_string_tag_is(ctx, argv[0], "[object Set Iterator]"));
+}
+
+// util.types.isWeakMap(val)
+static JSValue js_util_types_is_weak_map(JSContext* ctx, JSValueConst this_val, int argc,
+                                         JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "WeakMap"));
+}
+
+// util.types.isWeakSet(val)
+static JSValue js_util_types_is_weak_set(JSContext* ctx, JSValueConst this_val, int argc,
+                                         JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "WeakSet"));
+}
+
+// util.types.isNativeError(val) — any native Error or subclass
+static JSValue js_util_types_is_native_error(JSContext* ctx, JSValueConst this_val, int argc,
+                                              JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_FALSE;
+  }
+  if (!JS_IsObject(argv[0])) {
+    return JS_FALSE;
+  }
+  // JS_IsError returns true for Error and all built-in subclasses
+  if (JS_IsError(ctx, argv[0])) {
+    return JS_TRUE;
+  }
+  // Fallback: instanceof Error for custom subclasses
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Error"));
+}
+
 // util.isDeepStrictEqual() implementation - deep equality check
 static JSValue js_util_is_deep_strict_equal(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 2) {
@@ -752,7 +1127,32 @@ JSValue JSRT_InitNodeUtil(JSContext* ctx) {
   JS_SetPropertyStr(ctx, util_obj, "isUndefined", JS_NewCFunction(ctx, js_util_is_undefined, "isUndefined", 1));
 
   // Promise utilities
-  JS_SetPropertyStr(ctx, util_obj, "promisify", JS_NewCFunction(ctx, js_util_promisify, "promisify", 1));
+  JSValue promisify_fn = JS_NewCFunction(ctx, js_util_promisify, "promisify", 1);
+  // Node.js exposes util.promisify.custom = Symbol.for('nodejs.util.promisify.custom').
+  // Functions that want custom promisification define this symbol on themselves.
+  {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue symbol_ctor = JS_GetPropertyStr(ctx, global, "Symbol");
+    JSValue sym_for = JS_GetPropertyStr(ctx, symbol_ctor, "for");
+    if (JS_IsFunction(ctx, sym_for)) {
+      JSValue key = JS_NewString(ctx, "nodejs.util.promisify.custom");
+      JSValue custom_sym = JS_Call(ctx, sym_for, symbol_ctor, 1, &key);
+      JS_FreeValue(ctx, key);
+      if (!JS_IsException(custom_sym)) {
+        // util.promisify.custom points to the symbol itself (Node convention)
+        JSAtom custom_atom = JS_ValueToAtom(ctx, custom_sym);
+        JS_SetProperty(ctx, promisify_fn, custom_atom, JS_DupValue(ctx, custom_sym));
+        JS_FreeAtom(ctx, custom_atom);
+        JS_FreeValue(ctx, custom_sym);
+      } else {
+        JS_FreeValue(ctx, custom_sym);
+      }
+    }
+    JS_FreeValue(ctx, sym_for);
+    JS_FreeValue(ctx, symbol_ctor);
+    JS_FreeValue(ctx, global);
+  }
+  JS_SetPropertyStr(ctx, util_obj, "promisify", promisify_fn);
   JS_SetPropertyStr(ctx, util_obj, "callbackify", JS_NewCFunction(ctx, js_util_callbackify, "callbackify", 1));
 
   // Deprecation and debugging
@@ -774,6 +1174,74 @@ JSValue JSRT_InitNodeUtil(JSContext* ctx) {
   JS_SetPropertyStr(ctx, types_obj, "isArrayBuffer",
                     JS_NewCFunction(ctx, js_util_types_is_array_buffer, "isArrayBuffer", 1));
 
+  // Async / generator functions
+  JS_SetPropertyStr(ctx, types_obj, "isAsyncFunction",
+                    JS_NewCFunction(ctx, js_util_types_is_async_function, "isAsyncFunction", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isAsyncGeneratorFunction",
+                    JS_NewCFunction(ctx, js_util_types_is_async_generator_function, "isAsyncGeneratorFunction", 1));
+
+  // Boxed primitives
+  JS_SetPropertyStr(ctx, types_obj, "isBooleanObject",
+                    JS_NewCFunction(ctx, js_util_types_is_boolean_object, "isBooleanObject", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isNumberObject",
+                    JS_NewCFunction(ctx, js_util_types_is_number_object, "isNumberObject", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isStringObject",
+                    JS_NewCFunction(ctx, js_util_types_is_string_object, "isStringObject", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isSymbolObject",
+                    JS_NewCFunction(ctx, js_util_types_is_symbol_object, "isSymbolObject", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isBigIntObject",
+                    JS_NewCFunction(ctx, js_util_types_is_bigint_object, "isBigIntObject", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isBoxedPrimitive",
+                    JS_NewCFunction(ctx, js_util_types_is_boxed_primitive, "isBoxedPrimitive", 1));
+
+  // DataView
+  JS_SetPropertyStr(ctx, types_obj, "isDataView",
+                    JS_NewCFunction(ctx, js_util_types_is_data_view, "isDataView", 1));
+
+  // TypedArray variants
+  JS_SetPropertyStr(ctx, types_obj, "isFloat32Array",
+                    JS_NewCFunction(ctx, js_util_types_is_float32_array, "isFloat32Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isFloat64Array",
+                    JS_NewCFunction(ctx, js_util_types_is_float64_array, "isFloat64Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isInt8Array",
+                    JS_NewCFunction(ctx, js_util_types_is_int8_array, "isInt8Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isInt16Array",
+                    JS_NewCFunction(ctx, js_util_types_is_int16_array, "isInt16Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isInt32Array",
+                    JS_NewCFunction(ctx, js_util_types_is_int32_array, "isInt32Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isUint8Array",
+                    JS_NewCFunction(ctx, js_util_types_is_uint8_array, "isUint8Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isUint8ClampedArray",
+                    JS_NewCFunction(ctx, js_util_types_is_uint8_clamped_array, "isUint8ClampedArray", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isUint16Array",
+                    JS_NewCFunction(ctx, js_util_types_is_uint16_array, "isUint16Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isUint32Array",
+                    JS_NewCFunction(ctx, js_util_types_is_uint32_array, "isUint32Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isBigInt64Array",
+                    JS_NewCFunction(ctx, js_util_types_is_bigint64_array, "isBigInt64Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isBigUint64Array",
+                    JS_NewCFunction(ctx, js_util_types_is_biguint64_array, "isBigUint64Array", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isTypedArray",
+                    JS_NewCFunction(ctx, js_util_types_is_typed_array, "isTypedArray", 1));
+
+  // Map / Set / WeakMap / WeakSet
+  JS_SetPropertyStr(ctx, types_obj, "isMap",
+                    JS_NewCFunction(ctx, js_util_types_is_map, "isMap", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isMapIterator",
+                    JS_NewCFunction(ctx, js_util_types_is_map_iterator, "isMapIterator", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isSet",
+                    JS_NewCFunction(ctx, js_util_types_is_set, "isSet", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isSetIterator",
+                    JS_NewCFunction(ctx, js_util_types_is_set_iterator, "isSetIterator", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isWeakMap",
+                    JS_NewCFunction(ctx, js_util_types_is_weak_map, "isWeakMap", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isWeakSet",
+                    JS_NewCFunction(ctx, js_util_types_is_weak_set, "isWeakSet", 1));
+
+  // Native Error
+  JS_SetPropertyStr(ctx, types_obj, "isNativeError",
+                    JS_NewCFunction(ctx, js_util_types_is_native_error, "isNativeError", 1));
+
   JS_SetPropertyStr(ctx, util_obj, "types", types_obj);
 
   // TextEncoder and TextDecoder - export from global scope
@@ -787,6 +1255,29 @@ JSValue JSRT_InitNodeUtil(JSContext* ctx) {
   JS_FreeValue(ctx, text_encoder);
   JS_FreeValue(ctx, text_decoder);
   JS_FreeValue(ctx, global);
+
+  // Merge additional Node util APIs (isBuffer/isDate/parseArgs/styleText/...) from JS impl.
+  {
+    JSValue extra = JS_Eval(ctx, JSRT_UTIL_EXTRA_JS, strlen(JSRT_UTIL_EXTRA_JS), "node:util-extra", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(extra)) {
+      JSValue g = JS_GetGlobalObject(ctx);
+      JSValue object_ctor = JS_GetPropertyStr(ctx, g, "Object");
+      JSValue assign = JS_GetPropertyStr(ctx, object_ctor, "assign");
+      if (JS_IsFunction(ctx, assign)) {
+        JSValue args[2] = { JS_DupValue(ctx, util_obj), JS_DupValue(ctx, extra) };
+        JSValue merged = JS_Call(ctx, assign, object_ctor, 2, args);
+        JS_FreeValue(ctx, merged);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+      }
+      JS_FreeValue(ctx, assign);
+      JS_FreeValue(ctx, object_ctor);
+      JS_FreeValue(ctx, g);
+      JS_FreeValue(ctx, extra);
+    } else {
+      JS_FreeValue(ctx, extra);
+    }
+  }
 
   return util_obj;
 }

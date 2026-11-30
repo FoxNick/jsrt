@@ -5,6 +5,7 @@
 #include "commonjs_loader.h"
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include "../../node/module/compile_cache.h"
 #include "../../node/node_modules.h"
 #include "../../runtime.h"  // For JSRT_Runtime
@@ -33,13 +34,14 @@ JSRT_ReadFileResult jsrt_hook_result_to_file_result(JSRTHookLoadResult* hook_res
 
 typedef struct {
   char* paths[MAX_LOADING_DEPTH];
+  JSValue modules[MAX_LOADING_DEPTH];  // module objects for circular dependency support
   int count;
 } LoadingStack;
 
-static LoadingStack loading_stack = {{NULL}, 0};
+static LoadingStack loading_stack = {{NULL}, {{0}}, 0};
 
 /**
- * Check if module is currently being loaded
+ * Check if module is currently being loading
  */
 bool jsrt_is_loading_commonjs(JSRT_ModuleLoader* loader, const char* resolved_path) {
   (void)loader;  // Currently using global stack, loader param for future use
@@ -50,6 +52,36 @@ bool jsrt_is_loading_commonjs(JSRT_ModuleLoader* loader, const char* resolved_pa
     }
   }
   return false;
+}
+
+/**
+ * Get the module object for a module that is currently being loaded (circular dependency)
+ * Returns the module.exports of the in-progress module, or JS_UNDEFINED if not found
+ */
+static JSValue jsrt_get_loading_module_exports(JSContext* ctx, const char* resolved_path) {
+  for (int i = 0; i < loading_stack.count; i++) {
+    if (loading_stack.paths[i] && strcmp(loading_stack.paths[i], resolved_path) == 0) {
+      if (!JS_IsUndefined(loading_stack.modules[i])) {
+        // Return the current module.exports (may have been modified by module code)
+        return JS_GetPropertyStr(ctx, loading_stack.modules[i], "exports");
+      }
+      break;
+    }
+  }
+  return JS_UNDEFINED;
+}
+
+/**
+ * Set the module object for the most recently pushed loading entry
+ */
+static void jsrt_set_loading_module_commonjs(JSContext* ctx, const char* resolved_path, JSValue module) {
+  (void)ctx;
+  for (int i = loading_stack.count - 1; i >= 0; i--) {
+    if (loading_stack.paths[i] && strcmp(loading_stack.paths[i], resolved_path) == 0) {
+      loading_stack.modules[i] = JS_DupValue(ctx, module);
+      return;
+    }
+  }
 }
 
 /**
@@ -68,6 +100,7 @@ int jsrt_push_loading_commonjs(JSRT_ModuleLoader* loader, const char* resolved_p
     return -1;
   }
 
+  loading_stack.modules[loading_stack.count] = JS_UNDEFINED;
   loading_stack.count++;
   MODULE_DEBUG_LOADER("Pushed to loading stack: %s (depth: %d)", resolved_path, loading_stack.count);
   return 0;
@@ -90,6 +123,14 @@ int jsrt_pop_loading_commonjs(JSRT_ModuleLoader* loader) {
                         loading_stack.count);
     free(loading_stack.paths[loading_stack.count]);
     loading_stack.paths[loading_stack.count] = NULL;
+  }
+
+  // Free the module reference if it was set
+  // (normally freed by the caller before calling pop, but kept as safety net)
+  if (!JS_IsNull(loading_stack.modules[loading_stack.count]) &&
+      !JS_IsUndefined(loading_stack.modules[loading_stack.count])) {
+    // Leak the reference - caller should have freed it with ctx before calling pop
+    loading_stack.modules[loading_stack.count] = JS_UNDEFINED;
   }
 
   return 0;
@@ -131,9 +172,67 @@ static char* get_dirname(const char* path) {
 }
 
 /**
+ * Strip shebang line (#!/usr/bin/env node) from content if present.
+ * Returns a pointer into the original content (past the first line),
+ * or the original content if no shebang is present.
+ * Updates *out_len to the remaining length.
+ */
+/**
+ * Strip shebang line from source code.
+ * Uses content_len instead of strlen to handle files containing NULL bytes.
+ * (Some data files like pinyin dictionaries contain NULL bytes in comments,
+ * which would cause strlen to return a truncated length.)
+ */
+static const char* strip_shebang(const char* content, size_t content_len, size_t* out_len) {
+  if (content_len >= 2 && content[0] == '#' && content[1] == '!') {
+    const char* nl = memchr(content, '\n', content_len);
+    if (nl) {
+      *out_len = content_len - (nl + 1 - content);
+      return nl + 1;
+    }
+    *out_len = 0;
+    return "";
+  }
+  *out_len = content_len;
+  return content;
+}
+
+/**
+ * Sanitize source code by replacing NULL bytes with spaces.
+ *
+ * NULL bytes in JavaScript source code are not valid characters. However, some
+ * data files (e.g., pinyin dictionaries) may contain NULL bytes in comments
+ * like slash-star NULL slash-star. These NULL bytes cause strlen() to return
+ * a truncated length, which causes QuickJS to report "unexpected end of comment"
+ * because it thinks the source code ends at the NULL byte.
+ *
+ * Replacing NULL bytes with spaces preserves the source code structure while
+ * making strlen() work correctly.
+ */
+static void sanitize_null_bytes(char* content, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    if (content[i] == '\0') {
+      content[i] = ' ';
+    }
+  }
+}
+
+/**
  * Create CommonJS wrapper code
+ *
+ * Uses content_len to handle files with NULL bytes correctly.
+ * Sanitizes NULL bytes to spaces to ensure strlen() works on the result.
  */
 char* create_wrapper_code(const char* content, const char* resolved_path) {
+  return create_wrapper_code_len(content, strlen(content), resolved_path);
+}
+
+/**
+ * Create CommonJS wrapper code with explicit content length.
+ * This is the preferred function when the content length is known (e.g., from
+ * file_result.size), as it correctly handles files containing NULL bytes.
+ */
+char* create_wrapper_code_len(const char* content, size_t content_len, const char* resolved_path) {
   (void)resolved_path;  // Not used in wrapper itself, only passed as argument
 
   // CommonJS wrapper format:
@@ -146,45 +245,40 @@ char* create_wrapper_code(const char* content, const char* resolved_path) {
     return NULL;
   }
 
-  size_t content_len = strlen(content);
-  size_t wrapper_size = content_len + 256;  // Extra space for wrapper
+  // Strip shebang line if present — QuickJS would otherwise fail with
+  // "invalid first character of private name" on the # character.
+  size_t stripped_len;
+  const char* content_ptr = strip_shebang(content, content_len, &stripped_len);
+
+  // Build wrapper manually (not with snprintf %s) to handle NULL bytes.
+  // snprintf %s stops at NULL bytes, truncating the content.
+  static const char wrapper_prefix[] =
+      "(function(exports, require, module, __filename, __dirname) {\n"
+      "globalThis.__jsrt_cjs_modules&&globalThis.__jsrt_cjs_modules.add(__filename);\n";
+  static const char wrapper_suffix[] = "\n})";
+
+  size_t prefix_len = sizeof(wrapper_prefix) - 1;
+  size_t suffix_len = sizeof(wrapper_suffix) - 1;
+  size_t wrapper_size = prefix_len + stripped_len + suffix_len + 1;  // +1 for null terminator
 
   char* wrapper = malloc(wrapper_size);
   if (!wrapper) {
     return NULL;
   }
 
-  // CommonJS wrapper with line number fix registration
-  // Register module path for Error.stack line number adjustment (handled by error_stack_fix_cjs.js)
-  // The registration line ensures this file's path is tracked for line number adjustment
-  int written = snprintf(wrapper, wrapper_size,
-                         "(function(exports, require, module, __filename, __dirname) {\n"
-                         "globalThis.__jsrt_cjs_modules&&globalThis.__jsrt_cjs_modules.add(__filename);\n"
-                         "%s\n})",
-                         content);
+  // Copy prefix
+  memcpy(wrapper, wrapper_prefix, prefix_len);
 
-  // Check if snprintf was truncated
-  if (written < 0 || (size_t)written >= wrapper_size) {
-    MODULE_DEBUG_LOADER("Wrapper code truncated (written=%d, size=%zu), reallocating", written, wrapper_size);
-    free(wrapper);
-    wrapper_size = written + 1;  // Include null terminator
-    if (wrapper_size <= 0) {     // Handle snprintf error
-      return NULL;
-    }
-    wrapper = malloc(wrapper_size);
-    if (!wrapper) {
-      return NULL;
-    }
-    written = snprintf(wrapper, wrapper_size,
-                       "(function(exports, require, module, __filename, __dirname) {\n"
-                       "globalThis.__jsrt_cjs_modules&&globalThis.__jsrt_cjs_modules.add(__filename);\n"
-                       "%s\n})",
-                       content);
-    if (written < 0 || (size_t)written >= wrapper_size) {
-      free(wrapper);
-      return NULL;
-    }
+  // Copy content, replacing NULL bytes with spaces
+  for (size_t i = 0; i < stripped_len; i++) {
+    wrapper[prefix_len + i] = (content_ptr[i] == '\0') ? ' ' : content_ptr[i];
   }
+
+  // Copy suffix
+  memcpy(wrapper + prefix_len + stripped_len, wrapper_suffix, suffix_len);
+
+  // Null terminator
+  wrapper[prefix_len + stripped_len + suffix_len] = '\0';
 
   return wrapper;
 }
@@ -210,31 +304,22 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     }
   }
 
-  // Check for circular dependency - return partially initialized module (Node.js behavior)
+  // Check for circular dependency - return current module.exports (Node.js behavior)
   if (jsrt_is_loading_commonjs(loader, resolved_path)) {
-    MODULE_DEBUG_LOADER("Circular dependency detected, returning partial module: %s", resolved_path);
+    MODULE_DEBUG_LOADER("Circular dependency detected, returning current module.exports: %s", resolved_path);
 
-    // Return a partial module object that will be completed when the circular dependency resolves
-    JSValue partial_module = JS_NewObject(ctx);
-    if (JS_IsException(partial_module)) {
-      return partial_module;
+    // In Node.js, when a circular dependency is detected, require() returns the
+    // current module.exports of the in-progress module. This may have been partially
+    // populated (e.g., module.exports = SomeClass may have already executed).
+    JSValue partial_exports = jsrt_get_loading_module_exports(ctx, resolved_path);
+    if (!JS_IsUndefined(partial_exports)) {
+      return partial_exports;
     }
 
-    // Create a basic exports object that can be populated later
+    // Fallback: return a new empty exports object (should not normally happen)
+    MODULE_DEBUG_LOADER("Circular dep: no module object found, returning empty exports");
     JSValue exports_obj = JS_NewObject(ctx);
-    if (JS_IsException(exports_obj)) {
-      JS_FreeValue(ctx, partial_module);
-      return exports_obj;
-    }
-
-    JS_SetPropertyStr(ctx, partial_module, "exports", exports_obj);
-
-    // Cache the partial module so subsequent gets return the same object
-    if (loader->enable_cache && loader->cache) {
-      jsrt_module_cache_put(loader->cache, resolved_path, partial_module);
-    }
-
-    return partial_module;
+    return exports_obj;
   }
 
   // Mark module as loading
@@ -261,52 +346,18 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
   char* wrapper_code = NULL;
 
   if (!bytecode_cache_hit) {
-#ifdef JSRT_NODE_COMPAT
-    // Try load hooks first if they're registered
-    JSRT_Runtime* runtime = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
-    JSRTHookRegistry* hook_registry = runtime ? runtime->hook_registry : NULL;
-
-    if (hook_registry && jsrt_hook_get_count(hook_registry) > 0) {
-      // Create hook context
-      JSRTHookContext hook_context = {0};
-      hook_context.specifier = specifier ? specifier : resolved_path;
-      hook_context.base_path = "";  // TODO: Determine base path from resolved_path
-      hook_context.resolved_url = resolved_path;
-      hook_context.is_main_module = false;  // TODO: Determine if main module
-      hook_context.condition_count = 1;
-      hook_context.conditions[0] = "require";
-      hook_context.conditions[1] = "node";
-
-      // Execute enhanced load hooks
-      char* conditions[] = {"require", "node", NULL};
-      JSRTHookLoadResult* hook_result =
-          jsrt_hook_execute_load_enhanced(hook_registry, resolved_path, &hook_context, "commonjs", conditions);
-
-      if (hook_result) {
-        file_result = jsrt_hook_result_to_file_result(hook_result);
-
-        if (file_result.error == JSRT_READ_FILE_OK) {
-          // Free hook result structure but not the data (now owned by file_result)
-          if (hook_result->format)
-            free(hook_result->format);
-          free(hook_result);
-        } else {
-          jsrt_hook_load_result_free(hook_result);
-          // Fall through to normal loading
-          file_result = jsrt_load_content_by_protocol(resolved_path);
-        }
-      } else {
-        // No hook result, use normal loading
-        file_result = jsrt_load_content_by_protocol(resolved_path);
-      }
-    } else {
-      // No hooks registered, use normal loading
-      file_result = jsrt_load_content_by_protocol(resolved_path);
-    }
-#else
-    // Normal loading path when Node.js compatibility is disabled
+    // Load module content directly via protocol dispatcher.
+    //
+    // Note: We intentionally do NOT use load hooks for CommonJS modules.
+    // Load hooks (registered via module.register()) are primarily for ESM
+    // module customization (e.g., assets:// protocol handling, code injection).
+    // For CJS modules, load hooks can cause issues because:
+    // 1. Hook-provided strings are C strings (NULL-terminated), which truncates
+    //    content at NULL bytes (e.g., pinyin dictionary files contain NULL bytes)
+    // 2. CJS modules don't need assets:// protocol handling or initEnv injection
+    // 3. Direct loading via protocol dispatcher correctly handles NULL bytes
+    //    because it uses file_result.size (binary length) instead of strlen.
     file_result = jsrt_load_content_by_protocol(resolved_path);
-#endif
 
     if (file_result.error != JSRT_READ_FILE_OK) {
       jsrt_pop_loading_commonjs(loader);
@@ -317,7 +368,8 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
 
     MODULE_DEBUG_LOADER("Loaded content for %s (%zu bytes)", resolved_path, file_result.size);
 
-    wrapper_code = jsrt_create_enhanced_wrapper_code(file_result.data, resolved_path);
+    // Create wrapper code with explicit content length to handle NULL bytes correctly
+    wrapper_code = jsrt_create_enhanced_wrapper_code_len(file_result.data, file_result.size, resolved_path);
     JSRT_ReadFileResultFree(&file_result);
 
     if (!wrapper_code) {
@@ -378,6 +430,11 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     return JS_EXCEPTION;
   }
 
+  // Store the module object in the loading stack BEFORE calling the wrapper function.
+  // This enables circular dependency support: when a circular require() is detected,
+  // we return the current module.exports (which may have been partially populated).
+  jsrt_set_loading_module_commonjs(ctx, resolved_path, module);
+
   // Compile wrapper function
   // Create require function for this module
   JSValue require_func = jsrt_create_require_function(ctx, loader, resolved_path);
@@ -385,6 +442,15 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     JS_FreeValue(ctx, func);
     JS_FreeValue(ctx, module);
     JS_FreeValue(ctx, exports);
+    // Free the DupValue'd module reference in the loading stack before popping
+    // (jsrt_pop_loading_commonjs doesn't have ctx, so we free here)
+    if (loading_stack.count > 0) {
+      int idx = loading_stack.count - 1;
+      if (!JS_IsNull(loading_stack.modules[idx]) && !JS_IsUndefined(loading_stack.modules[idx])) {
+        JS_FreeValue(ctx, loading_stack.modules[idx]);
+        loading_stack.modules[idx] = JS_UNDEFINED;
+      }
+    }
     jsrt_pop_loading_commonjs(loader);
     return JS_EXCEPTION;
   }
@@ -416,6 +482,17 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     JS_FreeValue(ctx, args[i]);
   }
 
+  // Free the module reference stored in the loading stack, then pop
+  // (jsrt_pop_loading_commonjs doesn't have ctx, so we free here)
+  if (loading_stack.count > 0) {
+    int idx = loading_stack.count - 1;
+    if (!JS_IsNull(loading_stack.modules[idx]) &&
+        !JS_IsUndefined(loading_stack.modules[idx])) {
+      JS_FreeValue(ctx, loading_stack.modules[idx]);
+      loading_stack.modules[idx] = JS_UNDEFINED;
+    }
+  }
+
   // Mark module as no longer loading
   jsrt_pop_loading_commonjs(loader);
 
@@ -426,6 +503,77 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
   }
 
   JS_FreeValue(ctx, result);
+
+  // UMD global variable detection: scan source code for `root.VARNAME = factory()`
+  // pattern and set globalThis[VARNAME] = module.exports so that ESM files using
+  // `import './umd-module.js'` (without binding) can access the global variable.
+  {
+    FILE* fp = fopen(resolved_path, "rb");
+    if (fp) {
+      fseek(fp, 0, SEEK_END);
+      long fsize = ftell(fp);
+      fseek(fp, 0, SEEK_SET);
+      if (fsize > 0 && fsize < 10 * 1024 * 1024) {  // Skip files > 10MB
+        char* src = malloc(fsize + 1);
+        if (src) {
+          size_t nread = fread(src, 1, fsize, fp);
+          src[nread] = '\0';
+
+          // Search for UMD global branch pattern: root.VARNAME = factory()
+          // Also try globalThis.VARNAME = factory(), window.VARNAME = factory()
+          char* root_patterns[] = {"root.", "globalThis.", "window.", "self."};
+          bool umd_global_set = false;
+          for (int p = 0; p < 4 && !umd_global_set; p++) {
+            size_t pat_len = strlen(root_patterns[p]);
+            char* search_pos = src;
+            while ((search_pos = strstr(search_pos, root_patterns[p])) != NULL) {
+              // Extract identifier after the pattern
+              char* ident_start = search_pos + pat_len;
+              char* ident_end = ident_start;
+              while (isalnum((unsigned char)*ident_end) || *ident_end == '_' || *ident_end == '$') {
+                ident_end++;
+              }
+              size_t var_len = ident_end - ident_start;
+              if (var_len > 0 && var_len < 64) {
+                // Skip whitespace, check for '=' then 'factory()'
+                char* after_ident = ident_end;
+                while (*after_ident == ' ' || *after_ident == '\t') after_ident++;
+                if (*after_ident == '=') {
+                  after_ident++;
+                  while (*after_ident == ' ' || *after_ident == '\t') after_ident++;
+                  if (strncmp(after_ident, "factory()", 9) == 0) {
+                    // Found UMD global branch!
+                    char varname[64];
+                    memcpy(varname, ident_start, var_len);
+                    varname[var_len] = '\0';
+
+                    // Get module.exports
+                    JSValue mod_exports = JS_GetPropertyStr(ctx, module, "exports");
+                    if (JS_IsObject(mod_exports)) {
+                      JSValue global_obj = JS_GetGlobalObject(ctx);
+                      JSValue existing = JS_GetPropertyStr(ctx, global_obj, varname);
+                      if (JS_IsUndefined(existing) || JS_IsNull(existing)) {
+                        MODULE_DEBUG_LOADER("UMD: setting globalThis.%s = module.exports for %s", varname, resolved_path);
+                        JS_SetPropertyStr(ctx, global_obj, varname, JS_DupValue(ctx, mod_exports));
+                      }
+                      JS_FreeValue(ctx, existing);
+                      JS_FreeValue(ctx, global_obj);
+                    }
+                    JS_FreeValue(ctx, mod_exports);
+                    umd_global_set = true;
+                    break;
+                  }
+                }
+              }
+              search_pos += pat_len;  // Continue searching
+            }
+          }
+          free(src);
+        }
+      }
+      fclose(fp);
+    }
+  }
 
   // Get final module.exports (may have been reassigned)
   JSValue module_exports = JS_GetPropertyStr(ctx, module, "exports");
@@ -635,6 +783,12 @@ JSValue jsrt_create_require_function(JSContext* ctx, JSRT_ModuleLoader* loader, 
     JS_FreeValue(ctx, func_data[1]);
     return JS_EXCEPTION;
   }
+
+  /* [leak-fix] JS_NewCFunctionData 内部对每个 data[i] 做了 JS_DupValue，
+   * 函数对象持有自己的引用；调用者创建的这两份引用必须在这里释放，
+   * 否则 module_path 字符串 ref 永远不归零（LSan 每次运行固定泄露 77B）。 */
+  JS_FreeValue(ctx, func_data[0]);
+  JS_FreeValue(ctx, func_data[1]);
 
   // Add require.resolve, require.cache, require.extensions, require.main properties
   // These are expected to be present on require functions in Node.js

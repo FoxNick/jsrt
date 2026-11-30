@@ -42,7 +42,7 @@ typedef struct SignalHandler {
 } SignalHandler;
 
 static SignalHandler* g_signal_handlers = NULL;
-static JSValue g_process_obj = {0};        // Reference to process object for emitting events
+static JSValue g_process_obj = JS_NULL_STATIC;     // Reference to process object for emitting events
 static uv_loop_t* g_signal_loop = NULL;    // Event loop used for signal handlers
 static size_t g_signal_handler_count = 0;  // Number of active native signal handlers
 
@@ -345,7 +345,7 @@ void jsrt_process_cleanup_signals(JSContext* ctx) {
 
   if (!JS_IsUndefined(g_process_obj)) {
     JS_FreeValue(ctx, g_process_obj);
-    g_process_obj = (JSValue){0};
+    g_process_obj = JS_NULL;
   }
 
   g_signal_loop = NULL;

@@ -58,6 +58,8 @@ typedef struct {
   uint8_t* aad_data;  // Additional Authenticated Data for GCM
   size_t aad_length;
   uint8_t auth_tag[16];  // Authentication tag for GCM
+  uint8_t pending_output[4];  // Buffered incomplete UTF-8 bytes for streaming output
+  size_t pending_output_len;
   bool is_encrypt;
   bool finalized;
 } JSNodeCipher;

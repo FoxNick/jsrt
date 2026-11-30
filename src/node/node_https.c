@@ -4,13 +4,7 @@
 #include <unistd.h>
 #include <uv.h>
 #include "node_modules.h"
-
-// Platform-specific includes for OpenSSL
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
+#include "../crypto/crypto.h"
 
 // HTTPS module implementation with full SSL/TLS server support
 // This provides Node.js-compatible HTTPS server functionality with certificate loading
@@ -71,115 +65,49 @@ static JSValue js_request_write(JSContext* ctx, JSValueConst this_val, int argc,
 static JSValue js_request_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_request_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
-// Load OpenSSL functions dynamically for SSL/TLS support
+// Load OpenSSL functions statically linked for SSL/TLS support
 static int load_ssl_functions(void) {
   if (ssl_initialized) {
     return 1;  // Already loaded
   }
 
-#ifdef _WIN32
-  HMODULE openssl_handle = LoadLibraryA("libssl-3.dll");
-  if (!openssl_handle) {
-    openssl_handle = LoadLibraryA("libssl-1_1.dll");
-  }
-  if (!openssl_handle) {
-    openssl_handle = LoadLibraryA("libssl.dll");
-  }
-  if (!openssl_handle) {
-    return 0;  // OpenSSL not available
-  }
-
-  // Load SSL functions
-  ssl_funcs.SSL_library_init = (void* (*)(void))GetProcAddress(openssl_handle, "SSL_library_init");
-  ssl_funcs.SSL_load_error_strings = (void (*)(void))GetProcAddress(openssl_handle, "SSL_load_error_strings");
-  ssl_funcs.TLS_server_method = (void* (*)(void))GetProcAddress(openssl_handle, "TLS_server_method");
-  ssl_funcs.TLS_client_method = (void* (*)(void))GetProcAddress(openssl_handle, "TLS_client_method");
-  ssl_funcs.SSL_CTX_new = (void* (*)(const void*))GetProcAddress(openssl_handle, "SSL_CTX_new");
-  ssl_funcs.SSL_CTX_free = (void (*)(void*))GetProcAddress(openssl_handle, "SSL_CTX_free");
-  ssl_funcs.SSL_new = (void* (*)(void*))GetProcAddress(openssl_handle, "SSL_new");
-  ssl_funcs.SSL_free = (void (*)(void*))GetProcAddress(openssl_handle, "SSL_free");
-  ssl_funcs.SSL_set_fd = (int (*)(void*, int))GetProcAddress(openssl_handle, "SSL_set_fd");
-  ssl_funcs.SSL_accept = (int (*)(void*))GetProcAddress(openssl_handle, "SSL_accept");
-  ssl_funcs.SSL_connect = (int (*)(void*))GetProcAddress(openssl_handle, "SSL_connect");
-  ssl_funcs.SSL_read = (int (*)(void*, void*, int))GetProcAddress(openssl_handle, "SSL_read");
-  ssl_funcs.SSL_write = (int (*)(void*, const void*, int))GetProcAddress(openssl_handle, "SSL_write");
-  ssl_funcs.SSL_shutdown = (int (*)(void*))GetProcAddress(openssl_handle, "SSL_shutdown");
-  ssl_funcs.SSL_get_error = (int (*)(const void*, int))GetProcAddress(openssl_handle, "SSL_get_error");
-  ssl_funcs.SSL_CTX_set_verify = (void (*)(void*, int, void*))GetProcAddress(openssl_handle, "SSL_CTX_set_verify");
+  // OpenSSL 3.x removed SSL_library_init and SSL_load_error_strings.
+  // Use OPENSSL_init_ssl() instead, which handles both.
+  ssl_funcs.SSL_library_init = NULL;
+  ssl_funcs.SSL_load_error_strings = NULL;
+  ssl_funcs.TLS_server_method = (void* (*)(void))TLS_server_method;
+  ssl_funcs.TLS_client_method = (void* (*)(void))TLS_client_method;
+  ssl_funcs.SSL_CTX_new = (void* (*)(const void*))SSL_CTX_new;
+  ssl_funcs.SSL_CTX_free = (void (*)(void*))SSL_CTX_free;
+  ssl_funcs.SSL_new = (void* (*)(void*))SSL_new;
+  ssl_funcs.SSL_free = (void (*)(void*))SSL_free;
+  ssl_funcs.SSL_set_fd = (int (*)(void*, int))SSL_set_fd;
+  ssl_funcs.SSL_accept = (int (*)(void*))SSL_accept;
+  ssl_funcs.SSL_connect = (int (*)(void*))SSL_connect;
+  ssl_funcs.SSL_read = (int (*)(void*, void*, int))SSL_read;
+  ssl_funcs.SSL_write = (int (*)(void*, const void*, int))SSL_write;
+  ssl_funcs.SSL_shutdown = (int (*)(void*))SSL_shutdown;
+  ssl_funcs.SSL_get_error = (int (*)(const void*, int))SSL_get_error;
+  ssl_funcs.SSL_CTX_set_verify = (void (*)(void*, int, void*))SSL_CTX_set_verify;
   ssl_funcs.SSL_CTX_use_certificate_file =
-      (int (*)(void*, const char*, int))GetProcAddress(openssl_handle, "SSL_CTX_use_certificate_file");
+      (int (*)(void*, const char*, int))SSL_CTX_use_certificate_file;
   ssl_funcs.SSL_CTX_use_PrivateKey_file =
-      (int (*)(void*, const char*, int))GetProcAddress(openssl_handle, "SSL_CTX_use_PrivateKey_file");
+      (int (*)(void*, const char*, int))SSL_CTX_use_PrivateKey_file;
   ssl_funcs.SSL_CTX_check_private_key =
-      (int (*)(const void*))GetProcAddress(openssl_handle, "SSL_CTX_check_private_key");
+      (int (*)(const void*))SSL_CTX_check_private_key;
   ssl_funcs.SSL_CTX_use_certificate_chain_file =
-      (int (*)(void*, const char*))GetProcAddress(openssl_handle, "SSL_CTX_use_certificate_chain_file");
-  ssl_funcs.BIO_new_mem_buf = (void* (*)(const void*, int))GetProcAddress(openssl_handle, "BIO_new_mem_buf");
+      (int (*)(void*, const char*))SSL_CTX_use_certificate_chain_file;
+  ssl_funcs.BIO_new_mem_buf = (void* (*)(const void*, int))BIO_new_mem_buf;
   ssl_funcs.PEM_read_bio_X509 =
-      (void* (*)(void*, void**, void*, void*))GetProcAddress(openssl_handle, "PEM_read_bio_X509");
+      (void* (*)(void*, void**, void*, void*))PEM_read_bio_X509;
   ssl_funcs.PEM_read_bio_PrivateKey =
-      (void* (*)(void*, void**, void*, void*))GetProcAddress(openssl_handle, "PEM_read_bio_PrivateKey");
-  ssl_funcs.SSL_CTX_use_certificate = (int (*)(void*, void*))GetProcAddress(openssl_handle, "SSL_CTX_use_certificate");
-  ssl_funcs.SSL_CTX_use_PrivateKey = (int (*)(void*, void*))GetProcAddress(openssl_handle, "SSL_CTX_use_PrivateKey");
-  ssl_funcs.BIO_free = (void (*)(void*))GetProcAddress(openssl_handle, "BIO_free");
+      (void* (*)(void*, void**, void*, void*))PEM_read_bio_PrivateKey;
+  ssl_funcs.SSL_CTX_use_certificate = (int (*)(void*, void*))SSL_CTX_use_certificate;
+  ssl_funcs.SSL_CTX_use_PrivateKey = (int (*)(void*, void*))SSL_CTX_use_PrivateKey;
+  ssl_funcs.BIO_free = (void (*)(void*))BIO_free;
 
-#else
-  void* openssl_handle = dlopen("libssl.so.3", RTLD_LAZY);
-  if (!openssl_handle) {
-    openssl_handle = dlopen("libssl.so.1.1", RTLD_LAZY);
-  }
-  if (!openssl_handle) {
-    openssl_handle = dlopen("libssl.so", RTLD_LAZY);
-  }
-  if (!openssl_handle) {
-    return 0;  // OpenSSL not available
-  }
-
-  // Load SSL functions
-  ssl_funcs.SSL_library_init = (void* (*)(void))dlsym(openssl_handle, "SSL_library_init");
-  ssl_funcs.SSL_load_error_strings = (void (*)(void))dlsym(openssl_handle, "SSL_load_error_strings");
-  ssl_funcs.TLS_server_method = (void* (*)(void))dlsym(openssl_handle, "TLS_server_method");
-  ssl_funcs.TLS_client_method = (void* (*)(void))dlsym(openssl_handle, "TLS_client_method");
-  ssl_funcs.SSL_CTX_new = (void* (*)(const void*))dlsym(openssl_handle, "SSL_CTX_new");
-  ssl_funcs.SSL_CTX_free = (void (*)(void*))dlsym(openssl_handle, "SSL_CTX_free");
-  ssl_funcs.SSL_new = (void* (*)(void*))dlsym(openssl_handle, "SSL_new");
-  ssl_funcs.SSL_free = (void (*)(void*))dlsym(openssl_handle, "SSL_free");
-  ssl_funcs.SSL_set_fd = (int (*)(void*, int))dlsym(openssl_handle, "SSL_set_fd");
-  ssl_funcs.SSL_accept = (int (*)(void*))dlsym(openssl_handle, "SSL_accept");
-  ssl_funcs.SSL_connect = (int (*)(void*))dlsym(openssl_handle, "SSL_connect");
-  ssl_funcs.SSL_read = (int (*)(void*, void*, int))dlsym(openssl_handle, "SSL_read");
-  ssl_funcs.SSL_write = (int (*)(void*, const void*, int))dlsym(openssl_handle, "SSL_write");
-  ssl_funcs.SSL_shutdown = (int (*)(void*))dlsym(openssl_handle, "SSL_shutdown");
-  ssl_funcs.SSL_get_error = (int (*)(const void*, int))dlsym(openssl_handle, "SSL_get_error");
-  ssl_funcs.SSL_CTX_set_verify = (void (*)(void*, int, void*))dlsym(openssl_handle, "SSL_CTX_set_verify");
-  ssl_funcs.SSL_CTX_use_certificate_file =
-      (int (*)(void*, const char*, int))dlsym(openssl_handle, "SSL_CTX_use_certificate_file");
-  ssl_funcs.SSL_CTX_use_PrivateKey_file =
-      (int (*)(void*, const char*, int))dlsym(openssl_handle, "SSL_CTX_use_PrivateKey_file");
-  ssl_funcs.SSL_CTX_check_private_key = (int (*)(const void*))dlsym(openssl_handle, "SSL_CTX_check_private_key");
-  ssl_funcs.SSL_CTX_use_certificate_chain_file =
-      (int (*)(void*, const char*))dlsym(openssl_handle, "SSL_CTX_use_certificate_chain_file");
-  ssl_funcs.BIO_new_mem_buf = (void* (*)(const void*, int))dlsym(openssl_handle, "BIO_new_mem_buf");
-  ssl_funcs.PEM_read_bio_X509 = (void* (*)(void*, void**, void*, void*))dlsym(openssl_handle, "PEM_read_bio_X509");
-  ssl_funcs.PEM_read_bio_PrivateKey =
-      (void* (*)(void*, void**, void*, void*))dlsym(openssl_handle, "PEM_read_bio_PrivateKey");
-  ssl_funcs.SSL_CTX_use_certificate = (int (*)(void*, void*))dlsym(openssl_handle, "SSL_CTX_use_certificate");
-  ssl_funcs.SSL_CTX_use_PrivateKey = (int (*)(void*, void*))dlsym(openssl_handle, "SSL_CTX_use_PrivateKey");
-  ssl_funcs.BIO_free = (void (*)(void*))dlsym(openssl_handle, "BIO_free");
-#endif
-
-  // Check if essential functions were loaded
-  if (!ssl_funcs.SSL_CTX_new || !ssl_funcs.TLS_server_method) {
-    return 0;  // Essential functions not available
-  }
-
-  // Initialize SSL library if available
-  if (ssl_funcs.SSL_library_init) {
-    ssl_funcs.SSL_library_init();
-  }
-  if (ssl_funcs.SSL_load_error_strings) {
-    ssl_funcs.SSL_load_error_strings();
-  }
+  // Initialize SSL library (OpenSSL 3.x way)
+  OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS, NULL);
 
   ssl_initialized = 1;
   return 1;

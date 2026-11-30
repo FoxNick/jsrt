@@ -193,7 +193,35 @@ char* jsrt_resolve_relative_path(const char* base_path, const char* relative_pat
 
   MODULE_DEBUG_RESOLVER("Resolving '%s' relative to '%s'", relative_path, base_path);
 
-  char* base_dir = jsrt_get_parent_directory(base_path);
+  // Normalize a file:// URL base into a plain filesystem path before computing
+  // the parent directory. ESM modules are loaded with a `file://` URL as their
+  // resolved_path which may carry (a) redundant slashes (file:////<abs>) and
+  // (b) a cache-busting `?v=<hash>` query (drpy-node's loadEsmWithHash). Passing
+  // such a URL straight to jsrt_get_parent_directory() made `../` climb inside
+  // the URL string and produced bogus paths like
+  //   <cwd>/file:////<cwd>/spider/catLib/crypto-js.js
+  // (Cat source alist.js: import "../../libs_drpy/drpyCustom.js"). Node resolves
+  // relative imports against the URL's path component, so strip scheme/query.
+  char* normalized_base = NULL;
+  const char* effective_base = base_path;
+  if (strncmp(base_path, "file://", 7) == 0) {
+    const char* p = base_path + 7;
+    // Collapse any leading redundant slashes (file:/// and file://// both -> /)
+    while (*p == '/') p++;
+    // Strip query/fragment: they belong to the URL, not the filesystem path.
+    size_t path_len = 0;
+    while (p[path_len] && p[path_len] != '?' && p[path_len] != '#') path_len++;
+    normalized_base = (char*)malloc(path_len + 2);
+    if (!normalized_base) return NULL;
+    normalized_base[0] = '/';  // restore a single leading separator
+    memcpy(normalized_base + 1, p, path_len);
+    normalized_base[path_len + 1] = '\0';
+    effective_base = normalized_base;
+    MODULE_DEBUG_RESOLVER("Normalized file:// base '%s' -> '%s'", base_path, effective_base);
+  }
+
+  char* base_dir = jsrt_get_parent_directory(effective_base);
+  free(normalized_base);
   if (!base_dir)
     return NULL;
 

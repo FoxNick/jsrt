@@ -77,7 +77,12 @@ const char* jsrt_crypto_rsa_hash_algorithm_to_string(jsrt_rsa_hash_algorithm_t h
 bool jsrt_crypto_is_rsa_algorithm_supported(jsrt_rsa_algorithm_t alg);
 bool jsrt_crypto_is_rsa_hash_supported(jsrt_rsa_hash_algorithm_t hash_alg);
 
+// Raw RSA (privateEncrypt / publicDecrypt)
+int jsrt_crypto_rsa_private_encrypt(void* pkey, const uint8_t* data, size_t data_len, uint8_t** out, size_t* out_len);
+int jsrt_crypto_rsa_public_decrypt(void* pkey, const uint8_t* data, size_t data_len, uint8_t** out, size_t* out_len);
+
 // Memory management
+void jsrt_crypto_rsa_free_key(void* pkey);
 void jsrt_crypto_rsa_keypair_free(jsrt_rsa_keypair_t* keypair);
 void jsrt_crypto_rsa_params_free(jsrt_rsa_params_t* params);
 

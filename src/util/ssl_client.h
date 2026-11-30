@@ -39,6 +39,10 @@ typedef struct {
   jsrt_ssl_functions_t* ssl_funcs;
   void* ssl_ctx;
   void* ssl;
+  // When true, this client owns ssl_ctx and frees it in jsrt_ssl_client_free.
+  // When false, ssl_ctx is the process-level shared SSL_CTX and must not be
+  // freed per-connection (it is released in jsrt_ssl_global_cleanup).
+  bool owns_ssl_ctx;
   bool initialized;
 } jsrt_ssl_client_t;
 

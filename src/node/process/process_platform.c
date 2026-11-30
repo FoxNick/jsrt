@@ -71,7 +71,18 @@ int jsrt_gettimeofday(struct timeval* tv, void* tz) {
 }
 
 char* jsrt_getcwd(char* buf, size_t size) {
-  return getcwd(buf, size);
+  char* result = getcwd(buf, size);
+  if (result == NULL) {
+    // Android sandbox fallback: try /proc/self/cwd
+    ssize_t len = readlink("/proc/self/cwd", buf, size - 1);
+    if (len > 0) {
+      buf[len] = '\0';
+      return buf;
+    }
+    // Final fallback: return empty string
+    if (size > 0) { buf[0] = '\0'; return buf; }
+  }
+  return result;
 }
 
 int jsrt_chdir(const char* path) {

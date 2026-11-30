@@ -44,6 +44,7 @@ JSValue jsrt_module_find_source_map(JSContext* ctx, JSValueConst this_val, int a
 JSValue jsrt_module_get_source_maps_support(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue jsrt_module_set_source_maps_support(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue jsrt_module_register_hooks(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue jsrt_module_register(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // Package.json utilities
 JSValue jsrt_module_find_package_json(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

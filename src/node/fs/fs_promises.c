@@ -17,6 +17,8 @@ typedef struct {
   char* path2;         // Secondary path for operations like rename/link (owned)
   void* buffer;        // Buffer data (owned if allocated)
   size_t buffer_size;  // Buffer size
+  bool buffer_is_jsvalue;  // true if buffer holds a JS_DupValue'd JSValue
+                           // (readv/writev) that must be freed with JS_FreeValue
   int flags;           // Operation flags
   int mode;            // File mode
   int64_t offset;      // File offset for read/write
@@ -57,8 +59,13 @@ static void fs_promise_work_free(fs_promise_work_t* work) {
     free(work->path);
   if (work->path2)
     free(work->path2);
-  if (work->buffer)
+  if (work->buffer) {
+    if (work->buffer_is_jsvalue) {
+      // readv/writev store a JS_DupValue'd array here; drop that reference.
+      JS_FreeValue(work->ctx, *(JSValue*)work->buffer);
+    }
     free(work->buffer);
+  }
 
   free(work);
 }
@@ -577,6 +584,12 @@ static JSValue create_stats_object_from_uv(JSContext* ctx, const uv_stat_t* st) 
   JS_SetPropertyStr(ctx, stats_obj, "size", JS_NewInt64(ctx, st->st_size));
   JS_SetPropertyStr(ctx, stats_obj, "blksize", JS_NewInt64(ctx, st->st_blksize));
   JS_SetPropertyStr(ctx, stats_obj, "blocks", JS_NewInt64(ctx, st->st_blocks));
+
+  // Time properties (as Date objects, like Node.js)
+  JS_SetPropertyStr(ctx, stats_obj, "atime", JS_NewDate(ctx, st->st_atim.tv_sec * 1000.0 + st->st_atim.tv_nsec / 1000000.0));
+  JS_SetPropertyStr(ctx, stats_obj, "mtime", JS_NewDate(ctx, st->st_mtim.tv_sec * 1000.0 + st->st_mtim.tv_nsec / 1000000.0));
+  JS_SetPropertyStr(ctx, stats_obj, "ctime", JS_NewDate(ctx, st->st_ctim.tv_sec * 1000.0 + st->st_ctim.tv_nsec / 1000000.0));
+  JS_SetPropertyStr(ctx, stats_obj, "birthtime", JS_NewDate(ctx, st->st_birthtim.tv_sec * 1000.0 + st->st_birthtim.tv_nsec / 1000000.0));
 
   // Store mode for helper methods
   JS_SetPropertyStr(ctx, stats_obj, "_mode", JS_NewInt32(ctx, st->st_mode));
@@ -1197,7 +1210,8 @@ static JSValue filehandle_writeFile(JSContext* ctx, JSValueConst this_val, int a
         }
       }
     } else {
-      JS_GetException(ctx);
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
       size_t size;
       uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
       if (buf) {
@@ -1305,7 +1319,8 @@ static JSValue filehandle_appendFile(JSContext* ctx, JSValueConst this_val, int 
         }
       }
     } else {
-      JS_GetException(ctx);
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
       size_t size;
       uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
       if (buf) {
@@ -1483,6 +1498,7 @@ static JSValue filehandle_readv(JSContext* ctx, JSValueConst this_val, int argc,
     return JS_ThrowOutOfMemory(ctx);
   }
   *(JSValue*)work->buffer = JS_DupValue(ctx, argv[0]);
+  work->buffer_is_jsvalue = true;
   work->buffer_size = buffer_count;
 
   // Parse optional position (defaults to current position -1)
@@ -1608,6 +1624,7 @@ static JSValue filehandle_writev(JSContext* ctx, JSValueConst this_val, int argc
     return JS_ThrowOutOfMemory(ctx);
   }
   *(JSValue*)work->buffer = JS_DupValue(ctx, argv[0]);
+  work->buffer_is_jsvalue = true;
   work->buffer_size = buffer_count;
 
   // Parse optional position (defaults to current position -1)
@@ -2586,7 +2603,9 @@ JSValue js_fs_promises_lchmod(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_EXCEPTION;
   }
 
-  JSValue error = create_fs_error(ctx, UV_ENOSYS, "lchmod", JS_ToCString(ctx, argv[0]));
+  const char* path_str = JS_ToCString(ctx, argv[0]);
+  JSValue error = create_fs_error(ctx, UV_ENOSYS, "lchmod", path_str);
+  JS_FreeCString(ctx, path_str);
   JSValue ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, &error);
   JS_FreeValue(ctx, error);
   JS_FreeValue(ctx, ret);
@@ -2871,20 +2890,30 @@ typedef struct {
   uint8_t* buffer;
   size_t size;
   size_t bytes_read;
+  char* encoding;  // Encoding option (e.g. "utf-8", "utf8"). NULL means return ArrayBuffer
 } readfile_promise_work_t;
 
 static void readfile_promise_close_cb(uv_fs_t* req) {
   readfile_promise_work_t* work = (readfile_promise_work_t*)req;
   JSContext* ctx = work->base.ctx;
 
-  // Create ArrayBuffer with the data (handles empty buffer)
-  JSValue buffer = JS_NewArrayBufferCopy(ctx, work->buffer ? work->buffer : (const uint8_t*)"", work->bytes_read);
-  JSValue ret = JS_Call(ctx, work->base.resolve, JS_UNDEFINED, 1, &buffer);
+  // Return string if encoding is set, otherwise ArrayBuffer (like Node.js)
+  JSValue result;
+  if (work->encoding && (strcmp(work->encoding, "utf-8") == 0 || strcmp(work->encoding, "utf8") == 0)) {
+    result = JS_NewStringLen(ctx, work->buffer ? (const char*)work->buffer : "", work->bytes_read);
+  } else {
+    result = JS_NewArrayBufferCopy(ctx, work->buffer ? work->buffer : (const uint8_t*)"", work->bytes_read);
+  }
+  JSValue ret = JS_Call(ctx, work->base.resolve, JS_UNDEFINED, 1, &result);
   JS_FreeValue(ctx, ret);
-  JS_FreeValue(ctx, buffer);
+  JS_FreeValue(ctx, result);
 
   if (work->buffer) {
     free(work->buffer);
+  }
+  if (work->encoding) {
+    free(work->encoding);
+    work->encoding = NULL;
   }
   fs_promise_work_free(&work->base);
 }
@@ -3029,6 +3058,29 @@ JSValue js_fs_promises_readFile(JSContext* ctx, JSValueConst this_val, int argc,
   work->base.path = strdup(path);
   JS_FreeCString(ctx, path);
 
+  // Parse encoding option (second argument can be a string encoding or an options object)
+  work->encoding = NULL;
+  if (argc >= 2) {
+    if (JS_IsString(argv[1])) {
+      const char* enc = JS_ToCString(ctx, argv[1]);
+      if (enc) {
+        work->encoding = strdup(enc);
+        JS_FreeCString(ctx, enc);
+      }
+    } else {
+      // Options object: { encoding: 'utf-8' }
+      JSValue enc_val = JS_GetPropertyStr(ctx, argv[1], "encoding");
+      if (JS_IsString(enc_val)) {
+        const char* enc = JS_ToCString(ctx, enc_val);
+        if (enc) {
+          work->encoding = strdup(enc);
+          JS_FreeCString(ctx, enc);
+        }
+      }
+      JS_FreeValue(ctx, enc_val);
+    }
+  }
+
   uv_loop_t* loop = fs_get_uv_loop(ctx);
   int result = uv_fs_open(loop, (uv_fs_t*)&work->base.req, work->base.path, O_RDONLY, 0, readfile_promise_open_cb);
 
@@ -3037,6 +3089,7 @@ JSValue js_fs_promises_readFile(JSContext* ctx, JSValueConst this_val, int argc,
     JSValue ret = JS_Call(ctx, work->base.reject, JS_UNDEFINED, 1, &error);
     JS_FreeValue(ctx, error);
     JS_FreeValue(ctx, ret);
+    if (work->encoding) free(work->encoding);
     fs_promise_work_free(&work->base);
   }
 

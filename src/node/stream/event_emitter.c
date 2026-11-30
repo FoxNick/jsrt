@@ -156,10 +156,47 @@ void stream_emit(JSContext* ctx, JSValueConst stream_obj, const char* event_name
   JS_FreeValue(ctx, result);
 }
 
+// Helper: End all pipe destinations when source stream ends
+// This replaces the JS_Eval approach which had reliability issues
+void stream_end_pipes(JSContext* ctx, JSStreamData* stream) {
+  if (stream->pipe_destinations == NULL || stream->pipe_count == 0) {
+    return;
+  }
+  for (size_t i = 0; i < stream->pipe_count; i++) {
+    JSValue dest = stream->pipe_destinations[i];
+    JSValue end_method = JS_GetPropertyStr(ctx, dest, "end");
+    if (JS_IsFunction(ctx, end_method)) {
+      JSValue ret = JS_Call(ctx, end_method, dest, 0, NULL);
+      JS_FreeValue(ctx, ret);
+    }
+    JS_FreeValue(ctx, end_method);
+  }
+}
+
+// Helper: ensure _emitter exists on a stream object, auto-initializing if needed
+// This handles the Stream.call(this) pattern where the constructor didn't run
+static JSValue js_stream_ensure_emitter(JSContext* ctx, JSValueConst this_val) {
+  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
+  if (!JS_IsUndefined(emitter)) {
+    return emitter;  // Already exists, return it (caller owns the ref)
+  }
+  JS_FreeValue(ctx, emitter);
+
+  // Auto-initialize the EventEmitter on this object
+  JSValue init_result = init_stream_event_emitter(ctx, this_val);
+  if (JS_IsException(init_result)) {
+    return JS_EXCEPTION;
+  }
+  JS_FreeValue(ctx, init_result);
+
+  // Return the newly created emitter
+  return JS_GetPropertyStr(ctx, this_val, "_emitter");
+}
+
 // Wrapper methods for EventEmitter on streams
 JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -168,6 +205,23 @@ JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueCon
   JSValue result = JS_Call(ctx, on_method, emitter, argc, argv);
   JS_FreeValue(ctx, on_method);
   JS_FreeValue(ctx, emitter);
+
+  // If listening for 'data', auto-resume the stream (Node.js flowing mode)
+  if (!JS_IsException(result) && argc >= 1 && JS_IsString(argv[0])) {
+    const char* event_name = JS_ToCString(ctx, argv[0]);
+    if (event_name && strcmp(event_name, "data") == 0) {
+      JS_FreeCString(ctx, event_name);
+      // Check if this is a readable stream and resume it
+      JSValue resume_method = JS_GetPropertyStr(ctx, this_val, "resume");
+      if (JS_IsFunction(ctx, resume_method)) {
+        JSValue resume_ret = JS_Call(ctx, resume_method, this_val, 0, NULL);
+        JS_FreeValue(ctx, resume_ret);
+      }
+      JS_FreeValue(ctx, resume_method);
+    } else if (event_name) {
+      JS_FreeCString(ctx, event_name);
+    }
+  }
 
   // Return this for chaining
   if (!JS_IsException(result)) {
@@ -178,8 +232,8 @@ JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueCon
 }
 
 JSValue js_stream_once(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -197,8 +251,8 @@ JSValue js_stream_once(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
 }
 
 JSValue js_stream_emit(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -211,8 +265,8 @@ JSValue js_stream_emit(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
 }
 
 JSValue js_stream_off(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -230,8 +284,8 @@ JSValue js_stream_off(JSContext* ctx, JSValueConst this_val, int argc, JSValueCo
 }
 
 JSValue js_stream_remove_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -249,8 +303,8 @@ JSValue js_stream_remove_listener(JSContext* ctx, JSValueConst this_val, int arg
 }
 
 JSValue js_stream_add_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -268,8 +322,8 @@ JSValue js_stream_add_listener(JSContext* ctx, JSValueConst this_val, int argc, 
 }
 
 JSValue js_stream_remove_all_listeners(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }
@@ -287,8 +341,8 @@ JSValue js_stream_remove_all_listeners(JSContext* ctx, JSValueConst this_val, in
 }
 
 JSValue js_stream_listener_count(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue emitter = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (JS_IsUndefined(emitter)) {
+  JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
+  if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
     JS_FreeValue(ctx, emitter);
     return JS_ThrowTypeError(ctx, "Stream has no EventEmitter");
   }

@@ -1,17 +1,17 @@
 #include "crypto_subtle.h"
 
-// Platform-specific includes for dynamic loading
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
 
 #include "../util/debug.h"
+#include "../util/jsutils.h"
+
+// Free callback for ArrayBuffers wrapping malloc'd crypto results (RSA uses malloc).
+static void jsrt_subtle_buf_free(JSRuntime* rt, void* opaque, void* ptr) {
+  (void)rt; (void)opaque;
+  free(ptr);
+}
 #include "crypto.h"
 #include "crypto_digest.h"
 #include "crypto_ec.h"
@@ -20,14 +20,7 @@
 #include "crypto_rsa.h"
 #include "crypto_symmetric.h"
 
-// Cross-platform dynamic loading abstractions
-#ifdef _WIN32
-extern HMODULE openssl_handle;
-#define JSRT_DLSYM(handle, name) ((void*)GetProcAddress(handle, name))
-#else
-
-#define JSRT_DLSYM(handle, name) dlsym(handle, name)
-#endif
+// openssl_handle and JSRT_DLSYM are provided by crypto.h
 
 // Base64URL encoding table (RFC 7515 - differs from standard Base64)
 static const char base64url_encode_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -131,6 +124,7 @@ static const struct {
   const char* name;
   jsrt_crypto_algorithm_t algorithm;
 } algorithm_map[] = {{"SHA-1", JSRT_CRYPTO_ALG_SHA1},
+                     {"SHA-224", JSRT_CRYPTO_ALG_SHA224},
                      {"SHA-256", JSRT_CRYPTO_ALG_SHA256},
                      {"SHA-384", JSRT_CRYPTO_ALG_SHA384},
                      {"SHA-512", JSRT_CRYPTO_ALG_SHA512},
@@ -198,6 +192,7 @@ bool jsrt_crypto_is_algorithm_supported(jsrt_crypto_algorithm_t alg) {
   switch (alg) {
     // Digest algorithms
     case JSRT_CRYPTO_ALG_SHA1:
+    case JSRT_CRYPTO_ALG_SHA224:
     case JSRT_CRYPTO_ALG_SHA256:
     case JSRT_CRYPTO_ALG_SHA384:
     case JSRT_CRYPTO_ALG_SHA512:
@@ -296,12 +291,14 @@ static JSValue create_resolved_promise(JSContext* ctx, JSValue value) {
 
   if (JS_IsUndefined(promise_ctor)) {
     // Fallback: return value directly if Promise is not available
-    return JS_DupValue(ctx, value);
+    JS_FreeValue(ctx, value);
+    return JS_UNDEFINED;
   }
 
   JSValue resolve_func = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
   JSValue promise = JS_Call(ctx, resolve_func, promise_ctor, 1, &value);
 
+  JS_FreeValue(ctx, value);
   JS_FreeValue(ctx, promise_ctor);
   JS_FreeValue(ctx, resolve_func);
 
@@ -316,12 +313,14 @@ static JSValue create_rejected_promise(JSContext* ctx, JSValue error) {
 
   if (JS_IsUndefined(promise_ctor)) {
     // Fallback: throw error directly if Promise is not available
-    return JS_Throw(ctx, JS_DupValue(ctx, error));
+    JS_Throw(ctx, error);
+    return JS_EXCEPTION;
   }
 
   JSValue reject_func = JS_GetPropertyStr(ctx, promise_ctor, "reject");
   JSValue promise = JS_Call(ctx, reject_func, promise_ctor, 1, &error);
 
+  JS_FreeValue(ctx, error);
   JS_FreeValue(ctx, promise_ctor);
   JS_FreeValue(ctx, reject_func);
 
@@ -347,40 +346,9 @@ JSValue jsrt_subtle_digest(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     return create_rejected_promise(ctx, error);
   }
 
-  // Get data to hash - handle both ArrayBuffer and TypedArray
-  size_t data_size;
-  uint8_t* data = NULL;
-
-  // Try ArrayBuffer first
-  data = JS_GetArrayBuffer(ctx, &data_size, argv[1]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[1], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      // This is a TypedArray
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        data = buffer_data + offset;
-        data_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!data) {
+  // Get data to hash - accept ArrayBuffer / TypedArray / DataView uniformly
+  jsrt_str_t data;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &data))) {
     JSValue error = jsrt_crypto_throw_error(ctx, "TypeError", "Data must be an ArrayBuffer or TypedArray");
     return create_rejected_promise(ctx, error);
   }
@@ -389,7 +357,7 @@ JSValue jsrt_subtle_digest(JSContext* ctx, JSValueConst this_val, int argc, JSVa
   uint8_t* digest_output;
   size_t digest_length;
 
-  int digest_result = jsrt_crypto_digest_data(alg, data, data_size, &digest_output, &digest_length);
+  int digest_result = jsrt_crypto_digest_data(alg, data.start, data.length, &digest_output, &digest_length);
 
   if (digest_result != 0) {
     JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Digest operation failed");
@@ -445,39 +413,9 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     return create_rejected_promise(ctx, error);
   }
 
-  // Get plaintext data (third argument) - handle both ArrayBuffer and TypedArray
-  size_t plaintext_size;
-  uint8_t* plaintext_data = NULL;
-
-  // Try ArrayBuffer first
-  plaintext_data = JS_GetArrayBuffer(ctx, &plaintext_size, argv[2]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!plaintext_data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[2], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[2], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[2], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        plaintext_data = buffer_data + offset;
-        plaintext_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!plaintext_data) {
+  // Get plaintext data (third argument) - accept ArrayBuffer / TypedArray / DataView uniformly
+  jsrt_str_t plaintext;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[2], &plaintext))) {
     JS_FreeValue(ctx, key_data_val);
     JSValue error = jsrt_crypto_throw_error(ctx, "TypeError", "Data must be an ArrayBuffer or TypedArray");
     return create_rejected_promise(ctx, error);
@@ -493,38 +431,15 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
       return create_rejected_promise(ctx, error);
     }
 
-    size_t iv_size;
-    uint8_t* iv_data = NULL;
-
-    // Try ArrayBuffer first
-    iv_data = JS_GetArrayBuffer(ctx, &iv_size, iv_val);
-
-    // If not ArrayBuffer, try TypedArray
-    if (!iv_data) {
-      JSValue iv_buffer_val = JS_GetPropertyStr(ctx, iv_val, "buffer");
-      JSValue iv_byteOffset_val = JS_GetPropertyStr(ctx, iv_val, "byteOffset");
-      JSValue iv_byteLength_val = JS_GetPropertyStr(ctx, iv_val, "byteLength");
-
-      if (!JS_IsUndefined(iv_buffer_val) && !JS_IsUndefined(iv_byteOffset_val) && !JS_IsUndefined(iv_byteLength_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, iv_buffer_val);
-
-        if (buffer_data) {
-          uint32_t offset, length;
-          JS_ToUint32(ctx, &offset, iv_byteOffset_val);
-          JS_ToUint32(ctx, &length, iv_byteLength_val);
-
-          iv_data = buffer_data + offset;
-          iv_size = length;
-        }
-      }
-
-      JS_FreeValue(ctx, iv_buffer_val);
-      JS_FreeValue(ctx, iv_byteOffset_val);
-      JS_FreeValue(ctx, iv_byteLength_val);
+    jsrt_str_t iv;
+    if (JS_IsException(jsrt_typed_array_data(ctx, iv_val, &iv))) {
+      JS_FreeValue(ctx, key_data_val);
+      JS_FreeValue(ctx, iv_val);
+      JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid IV for AES-CBC");
+      return create_rejected_promise(ctx, error);
     }
 
-    if (!iv_data || iv_size != JSRT_AES_CBC_IV_SIZE) {
+    if (iv.length != JSRT_AES_CBC_IV_SIZE) {
       JS_FreeValue(ctx, key_data_val);
       JS_FreeValue(ctx, iv_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid IV for AES-CBC");
@@ -543,13 +458,13 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params->algorithm = JSRT_SYMMETRIC_AES_CBC;
     params->key_data = key_data;
     params->key_length = key_data_size;
-    params->params.cbc.iv = iv_data;
-    params->params.cbc.iv_length = iv_size;
+    params->params.cbc.iv = (uint8_t*)iv.start;
+    params->params.cbc.iv_length = iv.length;
 
     // Perform encryption
     uint8_t* ciphertext_data;
     size_t ciphertext_size;
-    int result = jsrt_crypto_aes_encrypt(params, plaintext_data, plaintext_size, &ciphertext_data, &ciphertext_size);
+    int result = jsrt_crypto_aes_encrypt(params, plaintext.start, plaintext.length, &ciphertext_data, &ciphertext_size);
 
     // Clean up
     free(params);
@@ -576,38 +491,8 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
       return create_rejected_promise(ctx, error);
     }
 
-    size_t iv_size;
-    uint8_t* iv_data = NULL;
-
-    // Try ArrayBuffer first
-    iv_data = JS_GetArrayBuffer(ctx, &iv_size, iv_val);
-
-    // If not ArrayBuffer, try TypedArray
-    if (!iv_data) {
-      JSValue iv_buffer_val = JS_GetPropertyStr(ctx, iv_val, "buffer");
-      JSValue iv_byteOffset_val = JS_GetPropertyStr(ctx, iv_val, "byteOffset");
-      JSValue iv_byteLength_val = JS_GetPropertyStr(ctx, iv_val, "byteLength");
-
-      if (!JS_IsUndefined(iv_buffer_val) && !JS_IsUndefined(iv_byteOffset_val) && !JS_IsUndefined(iv_byteLength_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, iv_buffer_val);
-
-        if (buffer_data) {
-          uint32_t offset, length;
-          JS_ToUint32(ctx, &offset, iv_byteOffset_val);
-          JS_ToUint32(ctx, &length, iv_byteLength_val);
-
-          iv_data = buffer_data + offset;
-          iv_size = length;
-        }
-      }
-
-      JS_FreeValue(ctx, iv_buffer_val);
-      JS_FreeValue(ctx, iv_byteOffset_val);
-      JS_FreeValue(ctx, iv_byteLength_val);
-    }
-
-    if (!iv_data) {
+    jsrt_str_t iv;
+    if (JS_IsException(jsrt_typed_array_data(ctx, iv_val, &iv))) {
       JS_FreeValue(ctx, key_data_val);
       JS_FreeValue(ctx, iv_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid IV for AES-GCM");
@@ -616,38 +501,11 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
     // Get optional additionalData
     JSValue additionalData_val = JS_GetPropertyStr(ctx, argv[0], "additionalData");
-    uint8_t* additional_data = NULL;
-    size_t additional_data_size = 0;
+    jsrt_str_t additional_data = {NULL, 0};
 
     if (!JS_IsUndefined(additionalData_val) && !JS_IsNull(additionalData_val)) {
-      // Try ArrayBuffer first
-      additional_data = JS_GetArrayBuffer(ctx, &additional_data_size, additionalData_val);
-
-      // If not ArrayBuffer, try TypedArray
-      if (!additional_data) {
-        JSValue aad_buffer_val = JS_GetPropertyStr(ctx, additionalData_val, "buffer");
-        JSValue aad_byteOffset_val = JS_GetPropertyStr(ctx, additionalData_val, "byteOffset");
-        JSValue aad_byteLength_val = JS_GetPropertyStr(ctx, additionalData_val, "byteLength");
-
-        if (!JS_IsUndefined(aad_buffer_val) && !JS_IsUndefined(aad_byteOffset_val) &&
-            !JS_IsUndefined(aad_byteLength_val)) {
-          size_t buffer_size;
-          uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, aad_buffer_val);
-
-          if (buffer_data) {
-            uint32_t offset, length;
-            JS_ToUint32(ctx, &offset, aad_byteOffset_val);
-            JS_ToUint32(ctx, &length, aad_byteLength_val);
-
-            additional_data = buffer_data + offset;
-            additional_data_size = length;
-          }
-        }
-
-        JS_FreeValue(ctx, aad_buffer_val);
-        JS_FreeValue(ctx, aad_byteOffset_val);
-        JS_FreeValue(ctx, aad_byteLength_val);
-      }
+      // additionalData is optional - only fail silently if not a typed array
+      jsrt_typed_array_data(ctx, additionalData_val, &additional_data);
     }
 
     // Get optional tagLength (default to 16 bytes)
@@ -674,16 +532,16 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params->algorithm = JSRT_SYMMETRIC_AES_GCM;
     params->key_data = key_data;
     params->key_length = key_data_size;
-    params->params.gcm.iv = iv_data;
-    params->params.gcm.iv_length = iv_size;
-    params->params.gcm.additional_data = additional_data;
-    params->params.gcm.additional_data_length = additional_data_size;
+    params->params.gcm.iv = (uint8_t*)iv.start;
+    params->params.gcm.iv_length = iv.length;
+    params->params.gcm.additional_data = (uint8_t*)additional_data.start;
+    params->params.gcm.additional_data_length = additional_data.length;
     params->params.gcm.tag_length = tag_length;
 
     // Perform encryption
     uint8_t* ciphertext_data;
     size_t ciphertext_size;
-    int result = jsrt_crypto_aes_encrypt(params, plaintext_data, plaintext_size, &ciphertext_data, &ciphertext_size);
+    int result = jsrt_crypto_aes_encrypt(params, plaintext.start, plaintext.length, &ciphertext_data, &ciphertext_size);
 
     // Clean up
     free(params);
@@ -713,30 +571,8 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Get counter data
-    size_t counter_size;
-    uint8_t* counter_data = JS_GetArrayBuffer(ctx, &counter_size, counter_val);
-    if (!counter_data) {
-      // Try TypedArray
-      JSValue counter_buffer_val = JS_GetPropertyStr(ctx, counter_val, "buffer");
-      if (!JS_IsUndefined(counter_buffer_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, counter_buffer_val);
-        if (buffer_data) {
-          JSValue offset_val = JS_GetPropertyStr(ctx, counter_val, "byteOffset");
-          JSValue length_val = JS_GetPropertyStr(ctx, counter_val, "byteLength");
-          uint32_t offset = 0, length = 0;
-          JS_ToUint32(ctx, &offset, offset_val);
-          JS_ToUint32(ctx, &length, length_val);
-          counter_data = buffer_data + offset;
-          counter_size = length;
-          JS_FreeValue(ctx, offset_val);
-          JS_FreeValue(ctx, length_val);
-        }
-        JS_FreeValue(ctx, counter_buffer_val);
-      }
-    }
-
-    if (!counter_data) {
+    jsrt_str_t counter;
+    if (JS_IsException(jsrt_typed_array_data(ctx, counter_val, &counter))) {
       JS_FreeValue(ctx, counter_val);
       JS_FreeValue(ctx, key_data_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid counter parameter");
@@ -744,7 +580,7 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Validate counter size (should be 16 bytes for AES)
-    if (counter_size != 16) {
+    if (counter.length != 16) {
       JS_FreeValue(ctx, counter_val);
       JS_FreeValue(ctx, key_data_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Counter must be 16 bytes");
@@ -764,14 +600,14 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params->algorithm = JSRT_SYMMETRIC_AES_CTR;
     params->key_data = key_data;
     params->key_length = key_data_size;
-    params->params.ctr.counter = counter_data;
-    params->params.ctr.counter_length = counter_size;
+    params->params.ctr.counter = (uint8_t*)counter.start;
+    params->params.ctr.counter_length = counter.length;
     params->params.ctr.length = counter_length_bits;
 
     // Perform encryption
     uint8_t* ciphertext_data;
     size_t ciphertext_size;
-    int result = jsrt_crypto_aes_encrypt(params, plaintext_data, plaintext_size, &ciphertext_data, &ciphertext_size);
+    int result = jsrt_crypto_aes_encrypt(params, plaintext.start, plaintext.length, &ciphertext_data, &ciphertext_size);
 
     // Clean up
     free(params);
@@ -801,6 +637,7 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
       // Hash is an object with name property
       JSValue hash_name_val = JS_GetPropertyStr(ctx, hash_val, "name");
       hash_name = JS_ToCString(ctx, hash_name_val);
+      JS_FreeValue(ctx, hash_name_val);
     }
 
     jsrt_rsa_hash_algorithm_t hash_alg = jsrt_crypto_parse_rsa_hash_algorithm(hash_name);
@@ -814,31 +651,11 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
     // Get optional label parameter
     JSValue label_val = JS_GetPropertyStr(ctx, argv[0], "label");
-    uint8_t* label_data = NULL;
-    size_t label_size = 0;
+    jsrt_str_t label = {NULL, 0};
 
     if (!JS_IsUndefined(label_val) && !JS_IsNull(label_val)) {
-      label_data = JS_GetArrayBuffer(ctx, &label_size, label_val);
-      if (!label_data) {
-        // Try TypedArray
-        JSValue label_buffer_val = JS_GetPropertyStr(ctx, label_val, "buffer");
-        if (!JS_IsUndefined(label_buffer_val)) {
-          size_t buffer_size;
-          uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, label_buffer_val);
-          if (buffer_data) {
-            JSValue offset_val = JS_GetPropertyStr(ctx, label_val, "byteOffset");
-            JSValue length_val = JS_GetPropertyStr(ctx, label_val, "byteLength");
-            uint32_t offset = 0, length = 0;
-            JS_ToUint32(ctx, &offset, offset_val);
-            JS_ToUint32(ctx, &length, length_val);
-            label_data = buffer_data + offset;
-            label_size = length;
-            JS_FreeValue(ctx, offset_val);
-            JS_FreeValue(ctx, length_val);
-          }
-          JS_FreeValue(ctx, label_buffer_val);
-        }
-      }
+      // label is optional - only fail silently if not a typed array
+      jsrt_typed_array_data(ctx, label_val, &label);
     }
 
     // Get key type to determine if it's public or private key
@@ -867,13 +684,13 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params.algorithm = JSRT_RSA_OAEP;
     params.hash_algorithm = hash_alg;
     params.rsa_key = rsa_key;  // Use the actual EVP_PKEY
-    params.params.oaep.label = label_data;
-    params.params.oaep.label_length = label_size;
+    params.params.oaep.label = (uint8_t*)label.start;
+    params.params.oaep.label_length = label.length;
 
     // Perform RSA encryption
     uint8_t* ciphertext_data = NULL;
     size_t ciphertext_size = 0;
-    int result = jsrt_crypto_rsa_encrypt(&params, plaintext_data, plaintext_size, &ciphertext_data, &ciphertext_size);
+    int result = jsrt_crypto_rsa_encrypt(&params, plaintext.start, plaintext.length, &ciphertext_data, &ciphertext_size);
 
     // Cleanup
     JS_FreeCString(ctx, hash_name);
@@ -883,11 +700,9 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
     // Free the created EVP_PKEY
     if (rsa_key) {
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_key);
-        }
+      void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_key);
       }
     }
 
@@ -897,7 +712,7 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Create result ArrayBuffer
-    JSValue result_buffer = JS_NewArrayBuffer(ctx, ciphertext_data, ciphertext_size, NULL, NULL, 0);
+    JSValue result_buffer = JS_NewArrayBuffer(ctx, ciphertext_data, ciphertext_size, jsrt_subtle_buf_free, NULL, 0);
     return create_resolved_promise(ctx, result_buffer);
   }
 
@@ -920,7 +735,7 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     // Perform RSA encryption
     uint8_t* ciphertext_data = NULL;
     size_t ciphertext_size = 0;
-    int result = jsrt_crypto_rsa_encrypt(&params, plaintext_data, plaintext_size, &ciphertext_data, &ciphertext_size);
+    int result = jsrt_crypto_rsa_encrypt(&params, plaintext.start, plaintext.length, &ciphertext_data, &ciphertext_size);
 
     // Cleanup
     JS_FreeValue(ctx, key_data_val);
@@ -928,15 +743,13 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     // Free the created EVP_PKEY
     if (rsa_key) {
 #ifdef _WIN32
-      extern HMODULE openssl_handle;
+      // openssl_handle provided by crypto.h
 #else
-      extern void* openssl_handle;
+      // openssl_handle provided by crypto.h
 #endif
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_key);
-        }
+      void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_key);
       }
     }
 
@@ -946,7 +759,7 @@ JSValue jsrt_subtle_encrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Return the ciphertext as ArrayBuffer
-    JSValue result_buffer = JS_NewArrayBuffer(ctx, ciphertext_data, ciphertext_size, NULL, NULL, 0);
+    JSValue result_buffer = JS_NewArrayBuffer(ctx, ciphertext_data, ciphertext_size, jsrt_subtle_buf_free, NULL, 0);
     return create_resolved_promise(ctx, result_buffer);
   }
 
@@ -996,39 +809,9 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     return create_rejected_promise(ctx, error);
   }
 
-  // Get ciphertext data (third argument) - handle both ArrayBuffer and TypedArray
-  size_t ciphertext_size;
-  uint8_t* ciphertext_data = NULL;
-
-  // Try ArrayBuffer first
-  ciphertext_data = JS_GetArrayBuffer(ctx, &ciphertext_size, argv[2]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!ciphertext_data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[2], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[2], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[2], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        ciphertext_data = buffer_data + offset;
-        ciphertext_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!ciphertext_data) {
+  // Get ciphertext data (third argument) - accept ArrayBuffer / TypedArray / DataView uniformly
+  jsrt_str_t ciphertext;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[2], &ciphertext))) {
     JS_FreeValue(ctx, key_data_val);
     JSValue error = jsrt_crypto_throw_error(ctx, "TypeError", "Data must be an ArrayBuffer or TypedArray");
     return create_rejected_promise(ctx, error);
@@ -1044,38 +827,15 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
       return create_rejected_promise(ctx, error);
     }
 
-    size_t iv_size;
-    uint8_t* iv_data = NULL;
-
-    // Try ArrayBuffer first
-    iv_data = JS_GetArrayBuffer(ctx, &iv_size, iv_val);
-
-    // If not ArrayBuffer, try TypedArray
-    if (!iv_data) {
-      JSValue iv_buffer_val = JS_GetPropertyStr(ctx, iv_val, "buffer");
-      JSValue iv_byteOffset_val = JS_GetPropertyStr(ctx, iv_val, "byteOffset");
-      JSValue iv_byteLength_val = JS_GetPropertyStr(ctx, iv_val, "byteLength");
-
-      if (!JS_IsUndefined(iv_buffer_val) && !JS_IsUndefined(iv_byteOffset_val) && !JS_IsUndefined(iv_byteLength_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, iv_buffer_val);
-
-        if (buffer_data) {
-          uint32_t offset, length;
-          JS_ToUint32(ctx, &offset, iv_byteOffset_val);
-          JS_ToUint32(ctx, &length, iv_byteLength_val);
-
-          iv_data = buffer_data + offset;
-          iv_size = length;
-        }
-      }
-
-      JS_FreeValue(ctx, iv_buffer_val);
-      JS_FreeValue(ctx, iv_byteOffset_val);
-      JS_FreeValue(ctx, iv_byteLength_val);
+    jsrt_str_t iv;
+    if (JS_IsException(jsrt_typed_array_data(ctx, iv_val, &iv))) {
+      JS_FreeValue(ctx, key_data_val);
+      JS_FreeValue(ctx, iv_val);
+      JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid IV for AES-CBC");
+      return create_rejected_promise(ctx, error);
     }
 
-    if (!iv_data || iv_size != JSRT_AES_CBC_IV_SIZE) {
+    if (iv.length != JSRT_AES_CBC_IV_SIZE) {
       JS_FreeValue(ctx, key_data_val);
       JS_FreeValue(ctx, iv_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid IV for AES-CBC");
@@ -1094,13 +854,13 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params->algorithm = JSRT_SYMMETRIC_AES_CBC;
     params->key_data = key_data;
     params->key_length = key_data_size;
-    params->params.cbc.iv = iv_data;
-    params->params.cbc.iv_length = iv_size;
+    params->params.cbc.iv = (uint8_t*)iv.start;
+    params->params.cbc.iv_length = iv.length;
 
     // Perform decryption
     uint8_t* plaintext_data;
     size_t plaintext_size;
-    int result = jsrt_crypto_aes_decrypt(params, ciphertext_data, ciphertext_size, &plaintext_data, &plaintext_size);
+    int result = jsrt_crypto_aes_decrypt(params, ciphertext.start, ciphertext.length, &plaintext_data, &plaintext_size);
 
     // Clean up
     free(params);
@@ -1127,38 +887,8 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
       return create_rejected_promise(ctx, error);
     }
 
-    size_t iv_size;
-    uint8_t* iv_data = NULL;
-
-    // Try ArrayBuffer first
-    iv_data = JS_GetArrayBuffer(ctx, &iv_size, iv_val);
-
-    // If not ArrayBuffer, try TypedArray
-    if (!iv_data) {
-      JSValue iv_buffer_val = JS_GetPropertyStr(ctx, iv_val, "buffer");
-      JSValue iv_byteOffset_val = JS_GetPropertyStr(ctx, iv_val, "byteOffset");
-      JSValue iv_byteLength_val = JS_GetPropertyStr(ctx, iv_val, "byteLength");
-
-      if (!JS_IsUndefined(iv_buffer_val) && !JS_IsUndefined(iv_byteOffset_val) && !JS_IsUndefined(iv_byteLength_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, iv_buffer_val);
-
-        if (buffer_data) {
-          uint32_t offset, length;
-          JS_ToUint32(ctx, &offset, iv_byteOffset_val);
-          JS_ToUint32(ctx, &length, iv_byteLength_val);
-
-          iv_data = buffer_data + offset;
-          iv_size = length;
-        }
-      }
-
-      JS_FreeValue(ctx, iv_buffer_val);
-      JS_FreeValue(ctx, iv_byteOffset_val);
-      JS_FreeValue(ctx, iv_byteLength_val);
-    }
-
-    if (!iv_data) {
+    jsrt_str_t iv;
+    if (JS_IsException(jsrt_typed_array_data(ctx, iv_val, &iv))) {
       JS_FreeValue(ctx, key_data_val);
       JS_FreeValue(ctx, iv_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid IV for AES-GCM");
@@ -1167,38 +897,11 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
     // Get optional additionalData
     JSValue additionalData_val = JS_GetPropertyStr(ctx, argv[0], "additionalData");
-    uint8_t* additional_data = NULL;
-    size_t additional_data_size = 0;
+    jsrt_str_t additional_data = {NULL, 0};
 
     if (!JS_IsUndefined(additionalData_val) && !JS_IsNull(additionalData_val)) {
-      // Try ArrayBuffer first
-      additional_data = JS_GetArrayBuffer(ctx, &additional_data_size, additionalData_val);
-
-      // If not ArrayBuffer, try TypedArray
-      if (!additional_data) {
-        JSValue aad_buffer_val = JS_GetPropertyStr(ctx, additionalData_val, "buffer");
-        JSValue aad_byteOffset_val = JS_GetPropertyStr(ctx, additionalData_val, "byteOffset");
-        JSValue aad_byteLength_val = JS_GetPropertyStr(ctx, additionalData_val, "byteLength");
-
-        if (!JS_IsUndefined(aad_buffer_val) && !JS_IsUndefined(aad_byteOffset_val) &&
-            !JS_IsUndefined(aad_byteLength_val)) {
-          size_t buffer_size;
-          uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, aad_buffer_val);
-
-          if (buffer_data) {
-            uint32_t offset, length;
-            JS_ToUint32(ctx, &offset, aad_byteOffset_val);
-            JS_ToUint32(ctx, &length, aad_byteLength_val);
-
-            additional_data = buffer_data + offset;
-            additional_data_size = length;
-          }
-        }
-
-        JS_FreeValue(ctx, aad_buffer_val);
-        JS_FreeValue(ctx, aad_byteOffset_val);
-        JS_FreeValue(ctx, aad_byteLength_val);
-      }
+      // additionalData is optional - only fail silently if not a typed array
+      jsrt_typed_array_data(ctx, additionalData_val, &additional_data);
     }
 
     // Get optional tagLength (default to 16 bytes)
@@ -1225,16 +928,16 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params->algorithm = JSRT_SYMMETRIC_AES_GCM;
     params->key_data = key_data;
     params->key_length = key_data_size;
-    params->params.gcm.iv = iv_data;
-    params->params.gcm.iv_length = iv_size;
-    params->params.gcm.additional_data = additional_data;
-    params->params.gcm.additional_data_length = additional_data_size;
+    params->params.gcm.iv = (uint8_t*)iv.start;
+    params->params.gcm.iv_length = iv.length;
+    params->params.gcm.additional_data = (uint8_t*)additional_data.start;
+    params->params.gcm.additional_data_length = additional_data.length;
     params->params.gcm.tag_length = tag_length;
 
     // Perform decryption
     uint8_t* plaintext_data;
     size_t plaintext_size;
-    int result = jsrt_crypto_aes_decrypt(params, ciphertext_data, ciphertext_size, &plaintext_data, &plaintext_size);
+    int result = jsrt_crypto_aes_decrypt(params, ciphertext.start, ciphertext.length, &plaintext_data, &plaintext_size);
 
     // Clean up
     free(params);
@@ -1264,30 +967,8 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Get counter data
-    size_t counter_size;
-    uint8_t* counter_data = JS_GetArrayBuffer(ctx, &counter_size, counter_val);
-    if (!counter_data) {
-      // Try TypedArray
-      JSValue counter_buffer_val = JS_GetPropertyStr(ctx, counter_val, "buffer");
-      if (!JS_IsUndefined(counter_buffer_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, counter_buffer_val);
-        if (buffer_data) {
-          JSValue offset_val = JS_GetPropertyStr(ctx, counter_val, "byteOffset");
-          JSValue length_val = JS_GetPropertyStr(ctx, counter_val, "byteLength");
-          uint32_t offset = 0, length = 0;
-          JS_ToUint32(ctx, &offset, offset_val);
-          JS_ToUint32(ctx, &length, length_val);
-          counter_data = buffer_data + offset;
-          counter_size = length;
-          JS_FreeValue(ctx, offset_val);
-          JS_FreeValue(ctx, length_val);
-        }
-        JS_FreeValue(ctx, counter_buffer_val);
-      }
-    }
-
-    if (!counter_data) {
+    jsrt_str_t counter;
+    if (JS_IsException(jsrt_typed_array_data(ctx, counter_val, &counter))) {
       JS_FreeValue(ctx, counter_val);
       JS_FreeValue(ctx, key_data_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid counter parameter");
@@ -1295,7 +976,7 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Validate counter size (should be 16 bytes for AES)
-    if (counter_size != 16) {
+    if (counter.length != 16) {
       JS_FreeValue(ctx, counter_val);
       JS_FreeValue(ctx, key_data_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Counter must be 16 bytes");
@@ -1315,14 +996,14 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params->algorithm = JSRT_SYMMETRIC_AES_CTR;
     params->key_data = key_data;
     params->key_length = key_data_size;
-    params->params.ctr.counter = counter_data;
-    params->params.ctr.counter_length = counter_size;
+    params->params.ctr.counter = (uint8_t*)counter.start;
+    params->params.ctr.counter_length = counter.length;
     params->params.ctr.length = counter_length_bits;
 
     // Perform decryption
     uint8_t* plaintext_data;
     size_t plaintext_size;
-    int result = jsrt_crypto_aes_decrypt(params, ciphertext_data, ciphertext_size, &plaintext_data, &plaintext_size);
+    int result = jsrt_crypto_aes_decrypt(params, ciphertext.start, ciphertext.length, &plaintext_data, &plaintext_size);
 
     // Clean up
     free(params);
@@ -1352,6 +1033,7 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
       // Hash is an object with name property
       JSValue hash_name_val = JS_GetPropertyStr(ctx, hash_val, "name");
       hash_name = JS_ToCString(ctx, hash_name_val);
+      JS_FreeValue(ctx, hash_name_val);
     }
 
     jsrt_rsa_hash_algorithm_t hash_alg = jsrt_crypto_parse_rsa_hash_algorithm(hash_name);
@@ -1365,31 +1047,11 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
     // Get optional label parameter
     JSValue label_val = JS_GetPropertyStr(ctx, argv[0], "label");
-    uint8_t* label_data = NULL;
-    size_t label_size = 0;
+    jsrt_str_t label = {NULL, 0};
 
     if (!JS_IsUndefined(label_val) && !JS_IsNull(label_val)) {
-      label_data = JS_GetArrayBuffer(ctx, &label_size, label_val);
-      if (!label_data) {
-        // Try TypedArray
-        JSValue label_buffer_val = JS_GetPropertyStr(ctx, label_val, "buffer");
-        if (!JS_IsUndefined(label_buffer_val)) {
-          size_t buffer_size;
-          uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, label_buffer_val);
-          if (buffer_data) {
-            JSValue offset_val = JS_GetPropertyStr(ctx, label_val, "byteOffset");
-            JSValue length_val = JS_GetPropertyStr(ctx, label_val, "byteLength");
-            uint32_t offset = 0, length = 0;
-            JS_ToUint32(ctx, &offset, offset_val);
-            JS_ToUint32(ctx, &length, length_val);
-            label_data = buffer_data + offset;
-            label_size = length;
-            JS_FreeValue(ctx, offset_val);
-            JS_FreeValue(ctx, length_val);
-          }
-          JS_FreeValue(ctx, label_buffer_val);
-        }
-      }
+      // label is optional - only fail silently if not a typed array
+      jsrt_typed_array_data(ctx, label_val, &label);
     }
 
     // Get key type to determine if it's public or private key
@@ -1418,13 +1080,13 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     params.algorithm = JSRT_RSA_OAEP;
     params.hash_algorithm = hash_alg;
     params.rsa_key = rsa_key;  // Use the actual EVP_PKEY
-    params.params.oaep.label = label_data;
-    params.params.oaep.label_length = label_size;
+    params.params.oaep.label = (uint8_t*)label.start;
+    params.params.oaep.label_length = label.length;
 
     // Perform RSA decryption
     uint8_t* plaintext_data = NULL;
     size_t plaintext_size = 0;
-    int result = jsrt_crypto_rsa_decrypt(&params, ciphertext_data, ciphertext_size, &plaintext_data, &plaintext_size);
+    int result = jsrt_crypto_rsa_decrypt(&params, ciphertext.start, ciphertext.length, &plaintext_data, &plaintext_size);
 
     // Cleanup
     JS_FreeCString(ctx, hash_name);
@@ -1434,11 +1096,9 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
     // Free the created EVP_PKEY
     if (rsa_key) {
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_key);
-        }
+      void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_key);
       }
     }
 
@@ -1448,7 +1108,7 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Create result ArrayBuffer
-    JSValue result_buffer = JS_NewArrayBuffer(ctx, plaintext_data, plaintext_size, NULL, NULL, 0);
+    JSValue result_buffer = JS_NewArrayBuffer(ctx, plaintext_data, plaintext_size, jsrt_subtle_buf_free, NULL, 0);
     return create_resolved_promise(ctx, result_buffer);
   }
 
@@ -1471,7 +1131,7 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     // Perform RSA decryption
     uint8_t* plaintext_data = NULL;
     size_t plaintext_size = 0;
-    int result = jsrt_crypto_rsa_decrypt(&params, ciphertext_data, ciphertext_size, &plaintext_data, &plaintext_size);
+    int result = jsrt_crypto_rsa_decrypt(&params, ciphertext.start, ciphertext.length, &plaintext_data, &plaintext_size);
 
     // Cleanup
     JS_FreeValue(ctx, key_data_val);
@@ -1479,15 +1139,13 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     // Free the created EVP_PKEY
     if (rsa_key) {
 #ifdef _WIN32
-      extern HMODULE openssl_handle;
+      // openssl_handle provided by crypto.h
 #else
-      extern void* openssl_handle;
+      // openssl_handle provided by crypto.h
 #endif
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_key);
-        }
+      void (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_key);
       }
     }
 
@@ -1497,7 +1155,7 @@ JSValue jsrt_subtle_decrypt(JSContext* ctx, JSValueConst this_val, int argc, JSV
     }
 
     // Create result ArrayBuffer
-    JSValue result_buffer = JS_NewArrayBuffer(ctx, plaintext_data, plaintext_size, NULL, NULL, 0);
+    JSValue result_buffer = JS_NewArrayBuffer(ctx, plaintext_data, plaintext_size, jsrt_subtle_buf_free, NULL, 0);
     return create_resolved_promise(ctx, result_buffer);
   }
 
@@ -1550,39 +1208,9 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     return create_rejected_promise(ctx, error);
   }
 
-  // Get data to sign - handle both ArrayBuffer and TypedArray
-  size_t data_size;
-  uint8_t* data = NULL;
-
-  // Try ArrayBuffer first
-  data = JS_GetArrayBuffer(ctx, &data_size, argv[2]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[2], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[2], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[2], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        data = buffer_data + offset;
-        data_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!data) {
+  // Get data to sign - accept ArrayBuffer / TypedArray / DataView uniformly
+  jsrt_str_t data;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[2], &data))) {
     JS_FreeValue(ctx, key_data_val);
     JSValue error = jsrt_crypto_throw_error(ctx, "TypeError", "Data must be an ArrayBuffer or TypedArray");
     return create_rejected_promise(ctx, error);
@@ -1622,7 +1250,7 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     // Perform HMAC signing
     uint8_t* signature_data;
     size_t signature_size;
-    int result = jsrt_crypto_hmac_sign(params, data, data_size, &signature_data, &signature_size);
+    int result = jsrt_crypto_hmac_sign(params, data.start, data.length, &signature_data, &signature_size);
 
     // Clean up
     free(params);
@@ -1662,17 +1290,15 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     // Perform RSA signature
     uint8_t* signature_data = NULL;
     size_t signature_size = 0;
-    int sign_result = jsrt_crypto_rsa_sign(&params, data, data_size, &signature_data, &signature_size);
+    int sign_result = jsrt_crypto_rsa_sign(&params, data.start, data.length, &signature_data, &signature_size);
 
     // Cleanup the RSA key
     if (rsa_private_key) {
       // Note: Need to add proper OpenSSL EVP_PKEY_free here
 
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_private_key);
-        }
+      void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_private_key);
       }
     }
 
@@ -1684,7 +1310,7 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     }
 
     // Create result ArrayBuffer
-    JSValue result_buffer = JS_NewArrayBuffer(ctx, signature_data, signature_size, NULL, NULL, 0);
+    JSValue result_buffer = JS_NewArrayBuffer(ctx, signature_data, signature_size, jsrt_subtle_buf_free, NULL, 0);
     return create_resolved_promise(ctx, result_buffer);
   }
 
@@ -1724,15 +1350,13 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     // Perform RSA-PSS signature
     uint8_t* signature_data = NULL;
     size_t signature_size = 0;
-    int sign_result = jsrt_crypto_rsa_sign(&params, data, data_size, &signature_data, &signature_size);
+    int sign_result = jsrt_crypto_rsa_sign(&params, data.start, data.length, &signature_data, &signature_size);
 
     // Cleanup the RSA key
     if (rsa_private_key) {
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_private_key);
-        }
+      void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_private_key);
       }
     }
 
@@ -1756,12 +1380,10 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     const unsigned char* key_ptr = key_data;
     void* ec_private_key = NULL;
 
-    if (openssl_handle) {
-      void* (*d2i_AutoPrivateKey)(void** a, const unsigned char** pp, long length) =
-          JSRT_DLSYM(openssl_handle, "d2i_AutoPrivateKey");
-      if (d2i_AutoPrivateKey) {
-        ec_private_key = d2i_AutoPrivateKey(NULL, &key_ptr, key_data_size);
-      }
+    void* (*d2i_AutoPrivateKey)(void** a, const unsigned char** pp, long length) =
+        JSRT_DLSYM(openssl_handle, "d2i_AutoPrivateKey");
+    if (d2i_AutoPrivateKey) {
+      ec_private_key = d2i_AutoPrivateKey(NULL, &key_ptr, key_data_size);
     }
 
     if (!ec_private_key) {
@@ -1774,6 +1396,7 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     // Get hash algorithm from parameters
     JSValue hash_val = JS_GetPropertyStr(ctx, argv[0], "hash");
     const char* hash_name = JS_ToCString(ctx, hash_val);
+    bool hash_name_allocated = (hash_name != NULL);
     if (!hash_name) {
       hash_name = "SHA-256";  // Default
     }
@@ -1783,10 +1406,10 @@ JSValue jsrt_subtle_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     ecdsa_params.hash = hash_name;
 
     // Perform ECDSA signature
-    JSValue signature_result = jsrt_ec_sign(ctx, ec_private_key, data, data_size, &ecdsa_params);
+    JSValue signature_result = jsrt_ec_sign(ctx, ec_private_key, data.start, data.length, &ecdsa_params);
 
     // Cleanup
-    if (hash_name && strcmp(hash_name, "SHA-256") != 0) {
+    if (hash_name_allocated) {
       JS_FreeCString(ctx, hash_name);
     }
     JS_FreeValue(ctx, hash_val);
@@ -1851,77 +1474,17 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     return create_rejected_promise(ctx, error);
   }
 
-  // Get signature to verify - handle both ArrayBuffer and TypedArray (third argument)
-  size_t signature_size;
-  uint8_t* signature_data = NULL;
-
-  // Try ArrayBuffer first
-  signature_data = JS_GetArrayBuffer(ctx, &signature_size, argv[2]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!signature_data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[2], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[2], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[2], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        signature_data = buffer_data + offset;
-        signature_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!signature_data) {
+  // Get signature to verify - accept ArrayBuffer / TypedArray / DataView uniformly (third argument)
+  jsrt_str_t signature;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[2], &signature))) {
     JS_FreeValue(ctx, key_data_val);
     JSValue error = jsrt_crypto_throw_error(ctx, "TypeError", "Signature must be an ArrayBuffer or TypedArray");
     return create_rejected_promise(ctx, error);
   }
 
-  // Get data to verify - handle both ArrayBuffer and TypedArray (fourth argument)
-  size_t data_size;
-  uint8_t* data = NULL;
-
-  // Try ArrayBuffer first
-  data = JS_GetArrayBuffer(ctx, &data_size, argv[3]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[3], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[3], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[3], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        data = buffer_data + offset;
-        data_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!data) {
+  // Get data to verify - accept ArrayBuffer / TypedArray / DataView uniformly (fourth argument)
+  jsrt_str_t data;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[3], &data))) {
     JS_FreeValue(ctx, key_data_val);
     JSValue error = jsrt_crypto_throw_error(ctx, "TypeError", "Data must be an ArrayBuffer or TypedArray");
     return create_rejected_promise(ctx, error);
@@ -1959,7 +1522,7 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     params->key_length = key_data_size;
 
     // Perform HMAC verification
-    bool verification_result = jsrt_crypto_hmac_verify(params, data, data_size, signature_data, signature_size);
+    bool verification_result = jsrt_crypto_hmac_verify(params, data.start, data.length, signature.start, signature.length);
 
     // Clean up
     free(params);
@@ -1987,15 +1550,13 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     params.hash_algorithm = JSRT_RSA_HASH_SHA256;  // Default to SHA-256
 
     // Perform RSA signature verification
-    bool verification_result = jsrt_crypto_rsa_verify(&params, data, data_size, signature_data, signature_size);
+    bool verification_result = jsrt_crypto_rsa_verify(&params, data.start, data.length, signature.start, signature.length);
 
     // Cleanup the RSA key
     if (rsa_public_key) {
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_public_key);
-        }
+      void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_public_key);
       }
     }
 
@@ -2037,15 +1598,13 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     JS_FreeValue(ctx, salt_length_val);
 
     // Perform RSA-PSS signature verification
-    bool verification_result = jsrt_crypto_rsa_verify(&params, data, data_size, signature_data, signature_size);
+    bool verification_result = jsrt_crypto_rsa_verify(&params, data.start, data.length, signature.start, signature.length);
 
     // Cleanup the RSA key
     if (rsa_public_key) {
-      if (openssl_handle) {
-        void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
-        if (EVP_PKEY_free) {
-          EVP_PKEY_free(rsa_public_key);
-        }
+      void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+      if (EVP_PKEY_free) {
+        EVP_PKEY_free(rsa_public_key);
       }
     }
 
@@ -2064,11 +1623,9 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     const unsigned char* key_ptr = key_data;
     void* ec_public_key = NULL;
 
-    if (openssl_handle) {
-      void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
-      if (d2i_PUBKEY) {
-        ec_public_key = d2i_PUBKEY(NULL, &key_ptr, key_data_size);
-      }
+    void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
+    if (d2i_PUBKEY) {
+      ec_public_key = d2i_PUBKEY(NULL, &key_ptr, key_data_size);
     }
 
     if (!ec_public_key) {
@@ -2081,6 +1638,7 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     // Get hash algorithm from parameters
     JSValue hash_val = JS_GetPropertyStr(ctx, argv[0], "hash");
     const char* hash_name = JS_ToCString(ctx, hash_val);
+    bool hash_name_allocated = (hash_name != NULL);
     if (!hash_name) {
       hash_name = "SHA-256";  // Default
     }
@@ -2091,10 +1649,10 @@ JSValue jsrt_subtle_verify(JSContext* ctx, JSValueConst this_val, int argc, JSVa
 
     // Perform ECDSA verification
     JSValue verify_result =
-        jsrt_ec_verify(ctx, ec_public_key, signature_data, signature_size, data, data_size, &ecdsa_params);
+        jsrt_ec_verify(ctx, ec_public_key, signature.start, signature.length, data.start, data.length, &ecdsa_params);
 
     // Cleanup
-    if (hash_name && strcmp(hash_name, "SHA-256") != 0) {
+    if (hash_name_allocated) {
       JS_FreeCString(ctx, hash_name);
     }
     JS_FreeValue(ctx, hash_val);
@@ -2248,13 +1806,12 @@ JSValue jsrt_subtle_generateKey(JSContext* ctx, JSValueConst this_val, int argc,
     JSValue public_exponent_val = JS_GetPropertyStr(ctx, argv[0], "publicExponent");
     uint32_t public_exponent = 65537;  // Default to F4 (0x010001)
     if (!JS_IsUndefined(public_exponent_val)) {
-      // Handle Uint8Array public exponent
-      size_t exp_size;
-      uint8_t* exp_data = JS_GetArrayBuffer(ctx, &exp_size, public_exponent_val);
-      if (exp_data && exp_size <= 4) {
+      // Handle Uint8Array / ArrayBuffer / TypedArray public exponent
+      jsrt_str_t exp;
+      if (!JS_IsException(jsrt_typed_array_data(ctx, public_exponent_val, &exp)) && exp.length <= 4) {
         public_exponent = 0;
-        for (size_t i = 0; i < exp_size; i++) {
-          public_exponent = (public_exponent << 8) | exp_data[i];
+        for (size_t i = 0; i < exp.length; i++) {
+          public_exponent = (public_exponent << 8) | exp.start[i];
         }
       }
     }
@@ -2271,6 +1828,7 @@ JSValue jsrt_subtle_generateKey(JSContext* ctx, JSValueConst this_val, int argc,
       // Hash is an object with name property
       JSValue hash_name_val = JS_GetPropertyStr(ctx, hash_val, "name");
       hash_name = JS_ToCString(ctx, hash_name_val);
+      JS_FreeValue(ctx, hash_name_val);
     }
 
     jsrt_rsa_hash_algorithm_t hash_alg = jsrt_crypto_parse_rsa_hash_algorithm(hash_name);
@@ -2444,33 +2002,14 @@ JSValue jsrt_subtle_importKey(JSContext* ctx, JSValueConst this_val, int argc, J
   }
   JS_FreeCString(ctx, format);
 
-  // Get key data (second argument)
-  size_t key_data_size;
-  uint8_t* key_data = JS_GetArrayBuffer(ctx, &key_data_size, argv[1]);
-  if (!key_data) {
-    // Try TypedArray
-    JSValue key_buffer_val = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    if (!JS_IsUndefined(key_buffer_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, key_buffer_val);
-      if (buffer_data) {
-        JSValue offset_val = JS_GetPropertyStr(ctx, argv[1], "byteOffset");
-        JSValue length_val = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-        uint32_t offset = 0, length = 0;
-        JS_ToUint32(ctx, &offset, offset_val);
-        JS_ToUint32(ctx, &length, length_val);
-        key_data = buffer_data + offset;
-        key_data_size = length;
-        JS_FreeValue(ctx, offset_val);
-        JS_FreeValue(ctx, length_val);
-      }
-      JS_FreeValue(ctx, key_buffer_val);
+  // Get key data (second argument) - accept ArrayBuffer / TypedArray / DataView uniformly
+  // For JWK format, keyData is an object, not binary data, so skip extraction
+  jsrt_str_t key_data = {NULL, 0};
+  if (!is_jwk) {
+    if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &key_data))) {
+      JSValue error = jsrt_crypto_throw_error(ctx, "DataError", "Invalid key data");
+      return create_rejected_promise(ctx, error);
     }
-  }
-
-  if (!key_data && !is_jwk) {
-    JSValue error = jsrt_crypto_throw_error(ctx, "DataError", "Invalid key data");
-    return create_rejected_promise(ctx, error);
   }
 
   // Get algorithm (third argument)
@@ -2494,25 +2033,25 @@ JSValue jsrt_subtle_importKey(JSContext* ctx, JSValueConst this_val, int argc, J
 
   if (is_raw) {
     // Handle raw format (existing logic)
-    uint8_t* key_data_copy = malloc(key_data_size);
+    uint8_t* key_data_copy = malloc(key_data.length);
     if (!key_data_copy) {
       JS_FreeValue(ctx, crypto_key);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to allocate key data");
       return create_rejected_promise(ctx, error);
     }
-    memcpy(key_data_copy, key_data, key_data_size);
+    memcpy(key_data_copy, key_data.start, key_data.length);
 
     JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "secret"));
-    JSValue key_buffer = JS_NewArrayBuffer(ctx, key_data_copy, key_data_size, NULL, NULL, 0);
+    JSValue key_buffer = JS_NewArrayBuffer(ctx, key_data_copy, key_data.length, NULL, NULL, 0);
     JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
 
     return create_resolved_promise(ctx, crypto_key);
   } else if (is_spki) {
     // Handle SPKI format (SubjectPublicKeyInfo for public keys)
-    return jsrt_import_spki_key(ctx, key_data, key_data_size, alg, crypto_key);
+    return jsrt_import_spki_key(ctx, (uint8_t*)key_data.start, key_data.length, alg, crypto_key);
   } else if (is_pkcs8) {
     // Handle PKCS8 format (PKCS#8 for private keys)
-    return jsrt_import_pkcs8_key(ctx, key_data, key_data_size, alg, crypto_key);
+    return jsrt_import_pkcs8_key(ctx, (uint8_t*)key_data.start, key_data.length, alg, crypto_key);
   } else if (is_jwk) {
     // Handle JWK format (JSON Web Key) - keyData should be an object
     if (!JS_IsObject(argv[1])) {
@@ -2664,9 +2203,8 @@ JSValue jsrt_subtle_deriveKey(JSContext* ctx, JSValueConst this_val, int argc, J
       return create_rejected_promise(ctx, error);
     }
 
-    size_t base_key_data_size;
-    uint8_t* base_key_data = JS_GetArrayBuffer(ctx, &base_key_data_size, base_key_data_val);
-    if (!base_key_data) {
+    jsrt_str_t base_key_data;
+    if (JS_IsException(jsrt_typed_array_data(ctx, base_key_data_val, &base_key_data))) {
       JS_FreeValue(ctx, base_key_data_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "InvalidAccessError", "Invalid base key data");
       return create_rejected_promise(ctx, error);
@@ -2681,31 +2219,9 @@ JSValue jsrt_subtle_deriveKey(JSContext* ctx, JSValueConst this_val, int argc, J
       return create_rejected_promise(ctx, error);
     }
 
-    // Get salt data
-    size_t salt_size;
-    uint8_t* salt_data = JS_GetArrayBuffer(ctx, &salt_size, salt_val);
-    if (!salt_data) {
-      // Try TypedArray
-      JSValue salt_buffer_val = JS_GetPropertyStr(ctx, salt_val, "buffer");
-      if (!JS_IsUndefined(salt_buffer_val)) {
-        size_t buffer_size;
-        uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, salt_buffer_val);
-        if (buffer_data) {
-          JSValue offset_val = JS_GetPropertyStr(ctx, salt_val, "byteOffset");
-          JSValue length_val = JS_GetPropertyStr(ctx, salt_val, "byteLength");
-          uint32_t offset = 0, length = 0;
-          JS_ToUint32(ctx, &offset, offset_val);
-          JS_ToUint32(ctx, &length, length_val);
-          salt_data = buffer_data + offset;
-          salt_size = length;
-          JS_FreeValue(ctx, offset_val);
-          JS_FreeValue(ctx, length_val);
-        }
-        JS_FreeValue(ctx, salt_buffer_val);
-      }
-    }
-
-    if (!salt_data) {
+    // Get salt data - accept ArrayBuffer / TypedArray / DataView uniformly
+    jsrt_str_t salt;
+    if (JS_IsException(jsrt_typed_array_data(ctx, salt_val, &salt))) {
       JS_FreeValue(ctx, salt_val);
       JS_FreeValue(ctx, base_key_data_val);
       JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid salt parameter");
@@ -2750,14 +2266,14 @@ JSValue jsrt_subtle_deriveKey(JSContext* ctx, JSValueConst this_val, int argc, J
     // Set up PBKDF2 parameters
     jsrt_pbkdf2_params_t pbkdf2_params = {0};
     pbkdf2_params.hash_algorithm = hash_alg;
-    pbkdf2_params.salt = salt_data;
-    pbkdf2_params.salt_length = salt_size;
+    pbkdf2_params.salt = (uint8_t*)salt.start;
+    pbkdf2_params.salt_length = salt.length;
     pbkdf2_params.iterations = iterations;
 
     // Derive the key
     uint8_t* derived_key_data;
-    int result = jsrt_crypto_pbkdf2_derive_key(&pbkdf2_params, base_key_data, base_key_data_size, key_length_bytes,
-                                               &derived_key_data);
+    int result = jsrt_crypto_pbkdf2_derive_key(&pbkdf2_params, base_key_data.start, base_key_data.length,
+                                               key_length_bytes, &derived_key_data);
 
     // Clean up
     JS_FreeValue(ctx, salt_val);
@@ -2804,9 +2320,8 @@ static JSValue jsrt_subtle_derive_hkdf_bits(JSContext* ctx, JSValueConst algorit
     return create_rejected_promise(ctx, error);
   }
 
-  size_t key_data_size;
-  uint8_t* key_data = JS_GetArrayBuffer(ctx, &key_data_size, key_data_val);
-  if (!key_data) {
+  jsrt_str_t key_data;
+  if (JS_IsException(jsrt_typed_array_data(ctx, key_data_val, &key_data))) {
     JS_FreeValue(ctx, key_data_val);
     JSValue error = jsrt_crypto_throw_error(ctx, "InvalidAccessError", "Invalid key data");
     return create_rejected_promise(ctx, error);
@@ -2850,31 +2365,29 @@ static JSValue jsrt_subtle_derive_hkdf_bits(JSContext* ctx, JSValueConst algorit
   }
   JS_FreeValue(ctx, hash_val);
 
-  // Get salt parameter (optional)
+  // Get salt parameter (optional) - accept ArrayBuffer / TypedArray / DataView
   JSValue salt_val = JS_GetPropertyStr(ctx, algorithm, "salt");
   if (JS_IsObject(salt_val)) {
-    size_t salt_size;
-    uint8_t* salt_data = JS_GetArrayBuffer(ctx, &salt_size, salt_val);
-    if (salt_data && salt_size > 0) {
-      hkdf_params.salt = malloc(salt_size);
+    jsrt_str_t salt;
+    if (!JS_IsException(jsrt_typed_array_data(ctx, salt_val, &salt)) && salt.length > 0) {
+      hkdf_params.salt = malloc(salt.length);
       if (hkdf_params.salt) {
-        memcpy(hkdf_params.salt, salt_data, salt_size);
-        hkdf_params.salt_length = salt_size;
+        memcpy(hkdf_params.salt, salt.start, salt.length);
+        hkdf_params.salt_length = salt.length;
       }
     }
   }
   JS_FreeValue(ctx, salt_val);
 
-  // Get info parameter (optional)
+  // Get info parameter (optional) - accept ArrayBuffer / TypedArray / DataView
   JSValue info_val = JS_GetPropertyStr(ctx, algorithm, "info");
   if (JS_IsObject(info_val)) {
-    size_t info_size;
-    uint8_t* info_data = JS_GetArrayBuffer(ctx, &info_size, info_val);
-    if (info_data && info_size > 0) {
-      hkdf_params.info = malloc(info_size);
+    jsrt_str_t info;
+    if (!JS_IsException(jsrt_typed_array_data(ctx, info_val, &info)) && info.length > 0) {
+      hkdf_params.info = malloc(info.length);
       if (hkdf_params.info) {
-        memcpy(hkdf_params.info, info_data, info_size);
-        hkdf_params.info_length = info_size;
+        memcpy(hkdf_params.info, info.start, info.length);
+        hkdf_params.info_length = info.length;
       }
     }
   }
@@ -2882,7 +2395,7 @@ static JSValue jsrt_subtle_derive_hkdf_bits(JSContext* ctx, JSValueConst algorit
 
   // Perform HKDF
   uint8_t* derived_key = NULL;
-  int result = jsrt_crypto_hkdf_derive_key(&hkdf_params, key_data, key_data_size, length_bytes, &derived_key);
+  int result = jsrt_crypto_hkdf_derive_key(&hkdf_params, key_data.start, key_data.length, length_bytes, &derived_key);
 
   // Cleanup
   JS_FreeValue(ctx, key_data_val);
@@ -2904,9 +2417,92 @@ static JSValue jsrt_subtle_derive_hkdf_bits(JSContext* ctx, JSValueConst algorit
 // Helper function for PBKDF2 deriveBits
 static JSValue jsrt_subtle_derive_pbkdf2_bits(JSContext* ctx, JSValueConst algorithm, JSValueConst base_key,
                                               JSValueConst length_arg) {
-  // TODO: Implement PBKDF2 deriveBits if needed
-  JSValue error = jsrt_crypto_throw_error(ctx, "NotSupportedError", "PBKDF2 deriveBits not yet implemented");
-  return create_rejected_promise(ctx, error);
+  // Get base key data from CryptoKey object
+  JSValue key_data_val = JS_GetPropertyStr(ctx, base_key, "__keyData");
+  if (JS_IsUndefined(key_data_val)) {
+    JS_FreeValue(ctx, key_data_val);
+    JSValue error = jsrt_crypto_throw_error(ctx, "InvalidAccessError", "Invalid base key object");
+    return create_rejected_promise(ctx, error);
+  }
+
+  jsrt_str_t key_data;
+  if (JS_IsException(jsrt_typed_array_data(ctx, key_data_val, &key_data))) {
+    JS_FreeValue(ctx, key_data_val);
+    JSValue error = jsrt_crypto_throw_error(ctx, "InvalidAccessError", "Invalid base key data");
+    return create_rejected_promise(ctx, error);
+  }
+
+  // Get length (in bits) from length_arg
+  uint32_t length_bits = 0;
+  if (JS_IsNumber(length_arg)) {
+    JS_ToUint32(ctx, &length_bits, length_arg);
+  }
+  if (length_bits == 0) {
+    JS_FreeValue(ctx, key_data_val);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "PBKDF2 requires non-zero length");
+    return create_rejected_promise(ctx, error);
+  }
+  size_t length_bytes = length_bits / 8;
+
+  // Get salt from algorithm parameters
+  JSValue salt_val = JS_GetPropertyStr(ctx, algorithm, "salt");
+  if (JS_IsUndefined(salt_val)) {
+    JS_FreeValue(ctx, salt_val);
+    JS_FreeValue(ctx, key_data_val);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "PBKDF2 requires salt parameter");
+    return create_rejected_promise(ctx, error);
+  }
+
+  // Get salt data - accept ArrayBuffer / TypedArray / DataView uniformly
+  jsrt_str_t salt;
+  if (JS_IsException(jsrt_typed_array_data(ctx, salt_val, &salt))) {
+    JS_FreeValue(ctx, salt_val);
+    JS_FreeValue(ctx, key_data_val);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Invalid salt parameter");
+    return create_rejected_promise(ctx, error);
+  }
+
+  // Get iterations from algorithm parameters
+  JSValue iterations_val = JS_GetPropertyStr(ctx, algorithm, "iterations");
+  uint32_t iterations = 1000;  // Default
+  if (!JS_IsUndefined(iterations_val)) {
+    JS_ToUint32(ctx, &iterations, iterations_val);
+  }
+  JS_FreeValue(ctx, iterations_val);
+
+  // Get hash algorithm from algorithm parameters
+  JSValue hash_val = JS_GetPropertyStr(ctx, algorithm, "hash");
+  jsrt_crypto_algorithm_t hash_alg = JSRT_CRYPTO_ALG_SHA256;  // Default
+  if (!JS_IsUndefined(hash_val)) {
+    hash_alg = jsrt_crypto_parse_algorithm(ctx, hash_val);
+  }
+  JS_FreeValue(ctx, hash_val);
+
+  // Set up PBKDF2 parameters
+  jsrt_pbkdf2_params_t pbkdf2_params = {0};
+  pbkdf2_params.hash_algorithm = hash_alg;
+  pbkdf2_params.salt = (uint8_t*)salt.start;
+  pbkdf2_params.salt_length = salt.length;
+  pbkdf2_params.iterations = iterations;
+
+  // Perform PBKDF2 key derivation
+  uint8_t* derived_key = NULL;
+  int result = jsrt_crypto_pbkdf2_derive_key(&pbkdf2_params, key_data.start, key_data.length, length_bytes, &derived_key);
+
+  // Cleanup
+  JS_FreeValue(ctx, salt_val);
+  JS_FreeValue(ctx, key_data_val);
+
+  if (result != 0 || !derived_key) {
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "PBKDF2 key derivation failed");
+    return create_rejected_promise(ctx, error);
+  }
+
+  // Create ArrayBuffer for result
+  JSValue result_buffer = JS_NewArrayBufferCopy(ctx, derived_key, length_bytes);
+  free(derived_key);
+
+  return create_resolved_promise(ctx, result_buffer);
 }
 
 JSValue jsrt_subtle_deriveBits(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -2998,17 +2594,15 @@ JSValue jsrt_subtle_deriveBits(JSContext* ctx, JSValueConst this_val, int argc, 
   void* ec_private_key = NULL;
   void* ec_public_key = NULL;
 
-  if (openssl_handle) {
-    void* (*d2i_AutoPrivateKey)(void** a, const unsigned char** pp, long length) =
-        JSRT_DLSYM(openssl_handle, "d2i_AutoPrivateKey");
-    void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
+  void* (*d2i_AutoPrivateKey)(void** a, const unsigned char** pp, long length) =
+      JSRT_DLSYM(openssl_handle, "d2i_AutoPrivateKey");
+  void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
 
-    if (d2i_AutoPrivateKey) {
-      ec_private_key = d2i_AutoPrivateKey(NULL, &priv_key_ptr, priv_key_data_size);
-    }
-    if (d2i_PUBKEY) {
-      ec_public_key = d2i_PUBKEY(NULL, &pub_key_ptr, pub_key_data_size);
-    }
+  if (d2i_AutoPrivateKey) {
+    ec_private_key = d2i_AutoPrivateKey(NULL, &priv_key_ptr, priv_key_data_size);
+  }
+  if (d2i_PUBKEY) {
+    ec_public_key = d2i_PUBKEY(NULL, &pub_key_ptr, pub_key_data_size);
   }
 
   JS_FreeValue(ctx, priv_key_data_val);
@@ -3064,15 +2658,10 @@ JSValue jsrt_import_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key
                              JSValue crypto_key) {
   // Get OpenSSL handle
 #ifdef _WIN32
-  extern HMODULE openssl_handle;
+  // openssl_handle provided by crypto.h
 #else
-  extern void* openssl_handle;
+  // openssl_handle provided by crypto.h
 #endif
-  if (!openssl_handle) {
-    JS_FreeValue(ctx, crypto_key);
-    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "OpenSSL not available");
-    return create_rejected_promise(ctx, error);
-  }
 
   // Load OpenSSL functions
   void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
@@ -3125,7 +2714,8 @@ JSValue jsrt_import_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key
 
   // Set key properties
   JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "public"));
-  JSValue key_buffer = JS_NewArrayBuffer(ctx, der_copy, der_len, NULL, NULL, 0);
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_copy, der_len);
+  free(der_copy);
   JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
 
   JSRT_Debug("JSRT_Crypto: Successfully imported SPKI public key (%d bytes)", der_len);
@@ -3137,15 +2727,10 @@ JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
                               jsrt_crypto_algorithm_t alg, JSValue crypto_key) {
   // Get OpenSSL handle
 #ifdef _WIN32
-  extern HMODULE openssl_handle;
+  // openssl_handle provided by crypto.h
 #else
-  extern void* openssl_handle;
+  // openssl_handle provided by crypto.h
 #endif
-  if (!openssl_handle) {
-    JS_FreeValue(ctx, crypto_key);
-    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "OpenSSL not available");
-    return create_rejected_promise(ctx, error);
-  }
 
   // Load OpenSSL functions
   void* (*d2i_PrivateKey)(int type, void** a, const unsigned char** pp, long length) =
@@ -3213,7 +2798,8 @@ JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
 
   // Set key properties
   JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "private"));
-  JSValue key_buffer = JS_NewArrayBuffer(ctx, der_copy, der_len, NULL, NULL, 0);
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_copy, der_len);
+  free(der_copy);
   JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
 
   JSRT_Debug("JSRT_Crypto: Successfully imported PKCS8 private key (%d bytes)", der_len);
@@ -3224,14 +2810,10 @@ JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
 JSValue jsrt_export_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size) {
   // Get OpenSSL handle
 #ifdef _WIN32
-  extern HMODULE openssl_handle;
+  // openssl_handle provided by crypto.h
 #else
-  extern void* openssl_handle;
+  // openssl_handle provided by crypto.h
 #endif
-  if (!openssl_handle) {
-    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "OpenSSL not available");
-    return create_rejected_promise(ctx, error);
-  }
 
   // The key_data should already be in DER format from internal storage
   // For SPKI export, we need to convert from our internal DER format to SPKI format
@@ -3255,14 +2837,10 @@ JSValue jsrt_export_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key
 JSValue jsrt_export_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size) {
   // Get OpenSSL handle
 #ifdef _WIN32
-  extern HMODULE openssl_handle;
+  // openssl_handle provided by crypto.h
 #else
-  extern void* openssl_handle;
+  // openssl_handle provided by crypto.h
 #endif
-  if (!openssl_handle) {
-    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "OpenSSL not available");
-    return create_rejected_promise(ctx, error);
-  }
 
   // Load OpenSSL functions for converting DER private key to PKCS8
   void* (*d2i_PrivateKey)(int type, void** a, const unsigned char** pp, long length) =
@@ -3369,13 +2947,10 @@ static uint8_t* base64url_string_to_binary(JSContext* ctx, JSValue str_val, size
 static JSValue jsrt_import_jwk_rsa_key(JSContext* ctx, JSValue jwk_obj, jsrt_crypto_algorithm_t alg, JSValue crypto_key,
                                        bool extractable, JSValue usages) {
 #ifdef _WIN32
-  extern HMODULE openssl_handle;
+  // openssl_handle provided by crypto.h
 #else
-  extern void* openssl_handle;
+  // openssl_handle provided by crypto.h
 #endif
-  if (!openssl_handle) {
-    return jsrt_crypto_throw_error(ctx, "NotSupportedError", "OpenSSL not available");
-  }
 
   // Get required parameters: n (modulus), e (exponent)
   JSValue n_val = JS_GetPropertyStr(ctx, jwk_obj, "n");
@@ -3505,7 +3080,8 @@ static JSValue jsrt_import_jwk_rsa_key(JSContext* ctx, JSValue jwk_obj, jsrt_cry
   JS_SetPropertyStr(ctx, crypto_key, "usages", JS_DupValue(ctx, usages));
 
   // Store the DER data
-  JSValue key_buffer = JS_NewArrayBuffer(ctx, der_copy, der_len, NULL, NULL, 0);
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_copy, der_len);
+  free(der_copy);
   JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
 
   return create_resolved_promise(ctx, crypto_key);
@@ -3515,13 +3091,10 @@ static JSValue jsrt_import_jwk_rsa_key(JSContext* ctx, JSValue jwk_obj, jsrt_cry
 static JSValue jsrt_import_jwk_ec_key(JSContext* ctx, JSValue jwk_obj, jsrt_crypto_algorithm_t alg, JSValue crypto_key,
                                       bool extractable, JSValue usages) {
 #ifdef _WIN32
-  extern HMODULE openssl_handle;
+  // openssl_handle provided by crypto.h
 #else
-  extern void* openssl_handle;
+  // openssl_handle provided by crypto.h
 #endif
-  if (!openssl_handle) {
-    return jsrt_crypto_throw_error(ctx, "NotSupportedError", "OpenSSL not available");
-  }
 
   // Get required parameters: crv (curve), x, y coordinates
   JSValue crv_val = JS_GetPropertyStr(ctx, jwk_obj, "crv");
@@ -3706,7 +3279,8 @@ static JSValue jsrt_import_jwk_ec_key(JSContext* ctx, JSValue jwk_obj, jsrt_cryp
   }
 
   // Store the DER data
-  JSValue key_buffer = JS_NewArrayBuffer(ctx, der_copy, der_len, NULL, NULL, 0);
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_copy, der_len);
+  free(der_copy);
   JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
 
   return create_resolved_promise(ctx, crypto_key);

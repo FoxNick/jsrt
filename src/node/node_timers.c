@@ -41,13 +41,40 @@ static void remove_immediate(uint64_t immediate_id) {
   }
 }
 
+// Release the JS references and heap memory owned by an immediate.
+// Called either from the check callback (after the JS callback ran) or from
+// the uv_close callback (when cleared before ever running).
+static void immediate_release(NodeImmediate* immediate) {
+  JSContext* ctx = immediate->ctx;
+  JS_FreeValue(ctx, immediate->callback);
+  for (int i = 0; i < immediate->argc; i++) {
+    JS_FreeValue(ctx, immediate->args[i]);
+  }
+  free(immediate->args);
+  immediate->args = NULL;
+  free(immediate);
+}
+
+// uv_close is ASYNC: libuv still touches the handle memory after close() returns
+// until this callback fires. The check_handle is embedded in NodeImmediate, so
+// the whole struct must only be freed here, never inline after uv_close(NULL).
+static void immediate_close_callback(uv_handle_t* handle) {
+  NodeImmediate* immediate = (NodeImmediate*)handle->data;
+  if (immediate) {
+    immediate_release(immediate);
+  }
+}
+
 // UV check callback - executes the immediate callback
 static void immediate_check_callback(uv_check_t* check) {
   NodeImmediate* immediate = (NodeImmediate*)check->data;
 
   if (immediate->is_cleared) {
+    // clearImmediate already stopped the handle and scheduled uv_close;
+    // defer all cleanup to immediate_close_callback.
     return;
   }
+  immediate->is_cleared = true;  // mark consumed to prevent any re-entry
 
   JSContext* ctx = immediate->ctx;
 
@@ -60,21 +87,11 @@ static void immediate_check_callback(uv_check_t* check) {
 
   JS_FreeValue(ctx, result);
 
-  // Stop and close the check handle
+  // Stop and close the check handle. Free the struct only from the close
+  // callback -- freeing here would be a use-after-free of the libuv handle.
   uv_check_stop(check);
-  uv_close((uv_handle_t*)check, NULL);
-
-  // Clean up
-  JS_FreeValue(ctx, immediate->callback);
-  for (int i = 0; i < immediate->argc; i++) {
-    JS_FreeValue(ctx, immediate->args[i]);
-  }
-  free(immediate->args);
-
-  // Remove from tracking
   remove_immediate(immediate->immediate_id);
-
-  free(immediate);
+  uv_close((uv_handle_t*)check, immediate_close_callback);
 }
 
 // setImmediate(callback[, ...args])
@@ -138,9 +155,16 @@ static JSValue js_clear_immediate(JSContext* ctx, JSValueConst this_val, int arg
   // Find and clear the immediate
   for (size_t i = 0; i < immediate_count; i++) {
     if (immediates[i] && immediates[i]->immediate_id == immediate_id) {
-      immediates[i]->is_cleared = true;
-      uv_check_stop(&immediates[i]->check_handle);
-      uv_close((uv_handle_t*)&immediates[i]->check_handle, NULL);
+      NodeImmediate* immediate = immediates[i];
+      if (immediate->is_cleared) {
+        break;  // already consumed or cleared
+      }
+      immediate->is_cleared = true;
+      uv_check_stop(&immediate->check_handle);
+      // Remove from tracking now; free the struct + JS refs in the close
+      // callback (uv_close is async, the handle memory is still in use).
+      remove_immediate(immediate_id);
+      uv_close((uv_handle_t*)&immediate->check_handle, immediate_close_callback);
       break;
     }
   }
@@ -185,6 +209,107 @@ static JSValue js_timers_promise_set_immediate(JSContext* ctx, JSValueConst this
   return promise;
 }
 
+// Promise-based setTimeout implementation (timers/promises.setTimeout)
+// Node.js signature: setTimeout(delay[, value]) -> Promise<value>
+static JSValue js_timers_promise_set_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+
+  // Determine delay (default 1ms per Node.js spec)
+  int64_t delay = 1;
+  if (argc > 0 && !JS_IsUndefined(argv[0])) {
+    if (JS_ToInt64(ctx, &delay, argv[0]) != 0) {
+      delay = 1;
+    }
+    if (delay < 0) {
+      delay = 0;
+    }
+  }
+
+  // Optional value to resolve with (default undefined)
+  JSValue value = (argc > 1 && !JS_IsUndefined(argv[1])) ? argv[1] : JS_UNDEFINED;
+
+  // Use a small JS wrapper so we can pass `value` to the resolve callback via
+  // the global setTimeout. This keeps the implementation consistent with
+  // Node.js timers/promises semantics.
+  const char* code =
+      "(function(delay, value) {"
+      "  return new Promise(function(resolve) {"
+      "    setTimeout(function() { resolve(value); }, delay);"
+      "  });"
+      "})";
+
+  JSValue factory = JS_Eval(ctx, code, strlen(code), "<timers/promises.setTimeout>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(factory)) {
+    return factory;
+  }
+
+  JSValue args[2];
+  args[0] = JS_NewInt64(ctx, delay);
+  args[1] = JS_DupValue(ctx, value);
+
+  JSValue result = JS_Call(ctx, factory, JS_UNDEFINED, 2, args);
+
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, args[1]);
+  JS_FreeValue(ctx, factory);
+
+  return result;
+}
+
+// Promise-based setInterval implementation (timers/promises.setInterval)
+// Node.js signature: setInterval(delay[, value]) -> AsyncIterable
+static JSValue js_timers_promise_set_interval(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+
+  int64_t delay = 1;
+  if (argc > 0 && !JS_IsUndefined(argv[0])) {
+    if (JS_ToInt64(ctx, &delay, argv[0]) != 0) {
+      delay = 1;
+    }
+    if (delay < 0) {
+      delay = 0;
+    }
+  }
+
+  JSValue value = (argc > 1 && !JS_IsUndefined(argv[1])) ? argv[1] : JS_UNDEFINED;
+
+  // Build an async iterable that resolves to `value` every `delay` ms.
+  const char* code =
+      "(function(delay, value) {"
+      "  var stopped = false;"
+      "  return {"
+      "    [Symbol.asyncIterator]: function() {"
+      "      return {"
+      "        next: function() {"
+      "          if (stopped) { return Promise.resolve({ value: undefined, done: true }); }"
+      "          return new Promise(function(resolve) {"
+      "            setTimeout(function() { resolve({ value: value, done: false }); }, delay);"
+      "          });"
+      "        },"
+      "        return: function() { stopped = true; return Promise.resolve({ value: undefined, done: true }); }"
+      "      };"
+      "    }"
+      "  };"
+      "})";
+
+  JSValue factory = JS_Eval(ctx, code, strlen(code), "<timers/promises.setInterval>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(factory)) {
+    return factory;
+  }
+
+  JSValue args[2];
+  args[0] = JS_NewInt64(ctx, delay);
+  args[1] = JS_DupValue(ctx, value);
+
+  JSValue result = JS_Call(ctx, factory, JS_UNDEFINED, 2, args);
+
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, args[1]);
+  JS_FreeValue(ctx, factory);
+
+  return result;
+}
+
 // Add Node.js timer globals to global object
 void JSRT_AddNodeTimerGlobals(JSContext* ctx) {
   JSValue global = JS_GetGlobalObject(ctx);
@@ -203,9 +328,24 @@ JSValue JSRT_InitNodeTimers(JSContext* ctx) {
   JS_SetPropertyStr(ctx, timers, "setImmediate", JS_NewCFunction(ctx, js_set_immediate, "setImmediate", 1));
   JS_SetPropertyStr(ctx, timers, "clearImmediate", JS_NewCFunction(ctx, js_clear_immediate, "clearImmediate", 1));
 
+  // Re-export the global timer functions so that `require('timers')` exposes the
+  // full Node.js surface: setTimeout, clearTimeout, setInterval, clearInterval.
+  // These are the same function objects registered as globals by the standard
+  // timer module (see std/timer.c), so behaviour stays identical.
+  JSValue global = JS_GetGlobalObject(ctx);
+  JS_SetPropertyStr(ctx, timers, "setTimeout", JS_GetPropertyStr(ctx, global, "setTimeout"));
+  JS_SetPropertyStr(ctx, timers, "clearTimeout", JS_GetPropertyStr(ctx, global, "clearTimeout"));
+  JS_SetPropertyStr(ctx, timers, "setInterval", JS_GetPropertyStr(ctx, global, "setInterval"));
+  JS_SetPropertyStr(ctx, timers, "clearInterval", JS_GetPropertyStr(ctx, global, "clearInterval"));
+  JS_FreeValue(ctx, global);
+
   // Active timer list tracking (for debugging)
   JSValue active_immediates = JS_NewArray(ctx);
   JS_SetPropertyStr(ctx, timers, "_activeImmediates", active_immediates);
+
+  // timers/promises sub-object (Node.js exposes this as `require('timers').promises`)
+  JSValue promises = JSRT_InitNodeTimersPromises(ctx);
+  JS_SetPropertyStr(ctx, timers, "promises", promises);
 
   return timers;
 }
@@ -217,6 +357,11 @@ int js_node_timers_init(JSContext* ctx, JSModuleDef* m) {
   // Export individual functions
   JS_SetModuleExport(ctx, m, "setImmediate", JS_GetPropertyStr(ctx, timers, "setImmediate"));
   JS_SetModuleExport(ctx, m, "clearImmediate", JS_GetPropertyStr(ctx, timers, "clearImmediate"));
+  JS_SetModuleExport(ctx, m, "setTimeout", JS_GetPropertyStr(ctx, timers, "setTimeout"));
+  JS_SetModuleExport(ctx, m, "clearTimeout", JS_GetPropertyStr(ctx, timers, "clearTimeout"));
+  JS_SetModuleExport(ctx, m, "setInterval", JS_GetPropertyStr(ctx, timers, "setInterval"));
+  JS_SetModuleExport(ctx, m, "clearInterval", JS_GetPropertyStr(ctx, timers, "clearInterval"));
+  JS_SetModuleExport(ctx, m, "promises", JS_GetPropertyStr(ctx, timers, "promises"));
 
   // Export the whole module as default
   JS_SetModuleExport(ctx, m, "default", timers);
@@ -232,6 +377,14 @@ JSValue JSRT_InitNodeTimersPromises(JSContext* ctx) {
   JS_SetPropertyStr(ctx, timers_promises, "setImmediate",
                     JS_NewCFunction(ctx, js_timers_promise_set_immediate, "setImmediate", 1));
 
+  // Promise-based setTimeout
+  JS_SetPropertyStr(ctx, timers_promises, "setTimeout",
+                    JS_NewCFunction(ctx, js_timers_promise_set_timeout, "setTimeout", 2));
+
+  // Promise-based setInterval (returns an async iterable)
+  JS_SetPropertyStr(ctx, timers_promises, "setInterval",
+                    JS_NewCFunction(ctx, js_timers_promise_set_interval, "setInterval", 2));
+
   return timers_promises;
 }
 
@@ -241,6 +394,8 @@ int js_node_timers_promises_init(JSContext* ctx, JSModuleDef* m) {
 
   // Export individual functions
   JS_SetModuleExport(ctx, m, "setImmediate", JS_GetPropertyStr(ctx, timers_promises, "setImmediate"));
+  JS_SetModuleExport(ctx, m, "setTimeout", JS_GetPropertyStr(ctx, timers_promises, "setTimeout"));
+  JS_SetModuleExport(ctx, m, "setInterval", JS_GetPropertyStr(ctx, timers_promises, "setInterval"));
 
   // Export the whole module as default
   JS_SetModuleExport(ctx, m, "default", timers_promises);

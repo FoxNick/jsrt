@@ -108,7 +108,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
     JS_FreeCString(ctx, command);
     if (args)
       free_string_array(args);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
     return child_obj;
   }
 
@@ -119,7 +119,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
     JS_FreeCString(ctx, command);
     if (args)
       free_string_array(args);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
     return JS_ThrowOutOfMemory(ctx);
   }
 
@@ -159,6 +159,8 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   child->args = args;
   child->cwd = options.cwd ? strdup(options.cwd) : NULL;
   child->env = options.env;  // Take ownership
+  options.env = NULL;        // prevent free_spawn_options() from freeing it again
+                             // (ChildProcess finalizer owns it via free_string_array)
   child->uid = options.uid;
   child->gid = options.gid;
 
@@ -168,7 +170,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
     js_free(ctx, child);
     JS_FreeValue(ctx, child_obj);
     JS_FreeCString(ctx, command);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
     return JS_ThrowInternalError(ctx, "Failed to setup stdio pipes");
   }
 
@@ -189,7 +191,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
     js_free(ctx, child);
     JS_FreeValue(ctx, child_obj);
     JS_FreeCString(ctx, command);
-    free_spawn_options(&options);
+    free_spawn_options(ctx, &options);
     return JS_ThrowOutOfMemory(ctx);
   }
   uv_args[0] = (char*)command;
@@ -245,7 +247,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
       // Cleanup before error
       free(uv_args);
       JS_FreeCString(ctx, command);
-      free_spawn_options(&options);
+      free_spawn_options(ctx, &options);
 
       // Create error and emit 'error' event
       JSValue error = JS_NewError(ctx);
@@ -278,7 +280,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
       // Cleanup before error
       free(uv_args);
       JS_FreeCString(ctx, command);
-      free_spawn_options(&options);
+      free_spawn_options(ctx, &options);
 
       // Create error and emit 'error' event
       JSValue error = JS_NewError(ctx);
@@ -313,7 +315,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   // Cleanup temporary args array
   free(uv_args);
   JS_FreeCString(ctx, command);
-  free_spawn_options(&options);
+  free_spawn_options(ctx, &options);
 
   if (result < 0) {
     JSRT_Debug("uv_spawn failed: %s", uv_strerror(result));
@@ -438,7 +440,7 @@ JSValue js_child_process_ref(JSContext* ctx, JSValueConst this_val, int argc, JS
     uv_ref((uv_handle_t*)&child->handle);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 // ChildProcess.unref()
@@ -452,5 +454,5 @@ JSValue js_child_process_unref(JSContext* ctx, JSValueConst this_val, int argc, 
     uv_unref((uv_handle_t*)&child->handle);
   }
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }

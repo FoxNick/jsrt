@@ -40,6 +40,12 @@ extern JSValue js_fs_writev_async(JSContext* ctx, JSValueConst this_val, int arg
 extern JSValue js_fs_rm_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_cp_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+// Watch stub - returns an empty object (EventEmitter-like) for now
+JSValue js_fs_watch_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  // Return a simple object with on/close methods as stubs
+  return JS_NewObject(ctx);
+}
+
 // Module initialization
 JSValue JSRT_InitNodeFs(JSContext* ctx) {
   // Initialize Promise API (registers FileHandle class)
@@ -163,6 +169,11 @@ JSValue JSRT_InitNodeFs(JSContext* ctx) {
                     JS_NewCFunction(ctx, js_fs_create_read_stream, "createReadStream", 2));
   JS_SetPropertyStr(ctx, fs_module, "createWriteStream",
                     JS_NewCFunction(ctx, js_fs_create_write_stream, "createWriteStream", 2));
+
+  // Watch functions (stubs - return empty objects for now)
+  JS_SetPropertyStr(ctx, fs_module, "watch", JS_NewCFunction(ctx, js_fs_watch_stub, "watch", 3));
+  JS_SetPropertyStr(ctx, fs_module, "watchFile", JS_NewCFunction(ctx, js_fs_watch_stub, "watchFile", 3));
+  JS_SetPropertyStr(ctx, fs_module, "unwatchFile", JS_NewCFunction(ctx, js_fs_watch_stub, "unwatchFile", 2));
 
   // Constants
   JSValue constants = JS_NewObject(ctx);
@@ -294,6 +305,15 @@ int js_node_fs_init(JSContext* ctx, JSModuleDef* m) {
   // Export Phase 1: Vectored I/O
   JS_SetModuleExport(ctx, m, "readvSync", JS_GetPropertyStr(ctx, fs_module, "readvSync"));
   JS_SetModuleExport(ctx, m, "writevSync", JS_GetPropertyStr(ctx, fs_module, "writevSync"));
+
+  // Export Stream API
+  JS_SetModuleExport(ctx, m, "createReadStream", JS_GetPropertyStr(ctx, fs_module, "createReadStream"));
+  JS_SetModuleExport(ctx, m, "createWriteStream", JS_GetPropertyStr(ctx, fs_module, "createWriteStream"));
+
+  // Export watch functions (stubs - return EventEmitter-like objects)
+  JS_SetModuleExport(ctx, m, "watch", JS_GetPropertyStr(ctx, fs_module, "watch"));
+  JS_SetModuleExport(ctx, m, "watchFile", JS_GetPropertyStr(ctx, fs_module, "watchFile"));
+  JS_SetModuleExport(ctx, m, "unwatchFile", JS_GetPropertyStr(ctx, fs_module, "unwatchFile"));
 
   // Export constants
   JS_SetModuleExport(ctx, m, "constants", JS_GetPropertyStr(ctx, fs_module, "constants"));

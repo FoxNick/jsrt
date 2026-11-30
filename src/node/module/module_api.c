@@ -139,6 +139,96 @@ void jsrt_module_free_data(JSRuntime* rt, JSRT_ModuleData* data) {
 }
 
 /**
+ * module.register(specifier, parentURL, options) - Node.js ESM customization hooks registration
+ *
+ * Implements Node.js standard module.register() behavior:
+ * 1. Dynamically imports the module at `specifier`
+ * 2. Extracts `load` and `resolve` exports from the module
+ * 3. Registers them as module hooks via jsrt_hook_register()
+ *
+ * The hooks are registered asynchronously after the module loads.
+ * Returns a handle object with a deregister() method for compatibility.
+ */
+static JSValue jsrt_module_deregister_noop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return JS_UNDEFINED;
+}
+
+JSValue jsrt_module_register(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_ThrowTypeError(ctx, "module.register() requires a specifier argument");
+  }
+
+  // Get the specifier (URL or path to the loader module)
+  const char* specifier = JS_ToCString(ctx, argv[0]);
+  if (!specifier) {
+    return JS_ThrowTypeError(ctx, "module.register() specifier must be a string");
+  }
+
+  JSRT_Debug("module.register() called with specifier: %s", specifier);
+
+  // Use JS_Eval to compile an async function that:
+  // 1. Dynamically imports the module at `specifier`
+  // 2. Extracts load/resolve exports from the module namespace
+  // 3. Registers them as hooks via module.registerHooks()
+  //
+  // import() is a syntax-level feature in QuickJS, so we must use JS_Eval
+  // to generate code that contains the import() call.
+  const char* async_code_fmt =
+    "(async function(specifier) {"
+    "  var m = await import(specifier);"
+    "  var opts = {};"
+    "  if (typeof m.resolve === 'function') opts.resolve = m.resolve;"
+    "  if (typeof m.load === 'function') opts.load = m.load;"
+    "  if (opts.resolve || opts.load) {"
+    "    try {"
+    "      var mod = await import('node:module');"
+    "      mod.registerHooks(opts);"
+    "    } catch(e) {"
+    "      console.error('module.register() hook registration failed:', e.message);"
+    "    }"
+    "  }"
+    "  return m;"
+    "})";
+
+  // Compile the async function (returns bytecode)
+  JSValue compiled = JS_Eval(ctx, async_code_fmt, strlen(async_code_fmt), "<register>",
+                             JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (JS_IsException(compiled)) {
+    JS_FreeCString(ctx, specifier);
+    return JS_ThrowInternalError(ctx, "Failed to compile register async function");
+  }
+
+  // Execute the bytecode to get the function object
+  JSValue async_fn = JS_EvalFunction(ctx, compiled);
+  if (JS_IsException(async_fn)) {
+    JS_FreeCString(ctx, specifier);
+    return JS_ThrowInternalError(ctx, "Failed to evaluate register async function");
+  }
+
+  // Call the async function with the specifier
+  JSValue specifier_val = JS_NewString(ctx, specifier);
+  JSValue promise = JS_Call(ctx, async_fn, JS_UNDEFINED, 1, &specifier_val);
+  JS_FreeValue(ctx, async_fn);
+  JS_FreeValue(ctx, specifier_val);
+
+  if (JS_IsException(promise)) {
+    JS_FreeCString(ctx, specifier);
+    return JS_EXCEPTION;
+  }
+
+  // The promise runs asynchronously - hooks will be registered when it resolves
+  JS_FreeValue(ctx, promise);
+
+  JSRT_Debug("module.register() successfully queued hook registration for: %s", specifier);
+  JS_FreeCString(ctx, specifier);
+
+  // Return a handle object for compatibility with Node.js API
+  JSValue handle = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, handle, "deregister", JS_NewCFunction(ctx, jsrt_module_deregister_noop, "deregister", 0));
+  return handle;
+}
+
+/**
  * module.registerHooks(options) - Register module resolution and loading hooks
  */
 JSValue jsrt_module_register_hooks(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -239,29 +329,26 @@ JSValue jsrt_module_builtinModules(JSContext* ctx) {
   if (JS_IsException(arr))
     return arr;
 
-  int count = JSRT_GetNodeModuleCount();
-  int arr_index = 0;
-
-  // Add both unprefixed and node: prefixed forms
-  for (int i = 0; i < count; i++) {
-    const char* name = JSRT_GetNodeModuleName(i);
-    if (!name)
-      continue;
-
-    // Add unprefixed name (e.g., "fs")
-    JSValue name_val = JS_NewString(ctx, name);
-    JS_SetPropertyUint32(ctx, arr, arr_index++, name_val);
-
-    // Add node: prefixed name (e.g., "node:fs")
-    size_t prefixed_len = strlen("node:") + strlen(name) + 1;
-    char* prefixed = malloc(prefixed_len);
-    if (prefixed) {
-      snprintf(prefixed, prefixed_len, "node:%s", name);
-      JSValue prefixed_val = JS_NewString(ctx, prefixed);
-      JS_SetPropertyUint32(ctx, arr, arr_index++, prefixed_val);
-      free(prefixed);
-    }
+  // Node v22 canonical builtinModules list (68 unprefixed names). Node does not
+  // enumerate every 'node:'-prefixed alias; it uses this fixed official set.
+  static const char* const kBuiltins[] = {
+    "_http_agent","_http_client","_http_common","_http_incoming","_http_outgoing",
+    "_http_server","_stream_duplex","_stream_passthrough","_stream_readable",
+    "_stream_transform","_stream_wrap","_stream_writable","_tls_common","_tls_wrap",
+    "assert","assert/strict","async_hooks","buffer","child_process","cluster","console",
+    "constants","crypto","dgram","diagnostics_channel","dns","dns/promises","domain",
+    "events","fs","fs/promises","http","http2","https","inspector","inspector/promises",
+    "module","net","os","path","path/posix","path/win32","perf_hooks","process","punycode",
+    "querystring","readline","readline/promises","repl","stream","stream/consumers",
+    "stream/promises","stream/web","string_decoder","sys","timers","timers/promises","tls",
+    "trace_events","tty","url","util","util/types","v8","vm","wasi","worker_threads","zlib"
+  };
+  const int kBuiltinsLen = (int)(sizeof(kBuiltins) / sizeof(kBuiltins[0]));
+  for (int i = 0; i < kBuiltinsLen; i++) {
+    JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, kBuiltins[i]));
   }
+  int arr_index = kBuiltinsLen;
+  (void)arr_index;
 
   // Freeze the array to make it read-only
   JSValue freeze_fn = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Object");
@@ -1144,10 +1231,31 @@ JSValue jsrt_module_resolve_filename(JSContext* ctx, JSValueConst this_val, int 
 
 /**
  * module.require(id) - Require a module
+ *
+ * In Node.js, this is a method on Module instances that requires a module
+ * relative to the module's own filename. In jsrt, we delegate to the global
+ * require() function which uses the current module's path for resolution.
  */
 JSValue jsrt_module_require(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // TODO: Implementation will call Module._load()
-  return JS_UNDEFINED;
+  if (argc < 1) {
+    return JS_ThrowTypeError(ctx, "Missing module id argument");
+  }
+
+  // Get the global require function
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue require_fn = JS_GetPropertyStr(ctx, global, "require");
+  JS_FreeValue(ctx, global);
+
+  if (JS_IsException(require_fn) || !JS_IsFunction(ctx, require_fn)) {
+    JS_FreeValue(ctx, require_fn);
+    return JS_ThrowInternalError(ctx, "require() function not available");
+  }
+
+  // Call require(id) with the provided argument
+  JSValue result = JS_Call(ctx, require_fn, JS_UNDEFINED, 1, &argv[0]);
+  JS_FreeValue(ctx, require_fn);
+
+  return result;
 }
 
 /**
@@ -1180,11 +1288,28 @@ JSValue jsrt_module_compile(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
   // Wrap the code with CommonJS wrapper manually
   // Build the wrapper: (function(exports, require, module, __filename, __dirname) { <code> })
+
+  // Strip shebang line (#!/usr/bin/env node) if present — QuickJS parser
+  // would otherwise treat # as a private name and fail with
+  // "invalid first character of private name".
+  const char* content_ptr = content;
+  size_t content_len = strlen(content);
+  if (content_len >= 2 && content[0] == '#' && content[1] == '!') {
+    // Skip to end of first line
+    const char* nl = memchr(content, '\n', content_len);
+    if (nl) {
+      content_ptr = nl + 1;
+      content_len -= (content_ptr - content);
+    } else {
+      content_ptr = "";
+      content_len = 0;
+    }
+  }
+
   const char* prefix = "(function (exports, require, module, __filename, __dirname) { ";
   const char* suffix = "\n});";
 
   size_t prefix_len = strlen(prefix);
-  size_t content_len = strlen(content);
   size_t suffix_len = strlen(suffix);
   size_t total_len = prefix_len + content_len + suffix_len;
 
@@ -1196,7 +1321,7 @@ JSValue jsrt_module_compile(JSContext* ctx, JSValueConst this_val, int argc, JSV
   }
 
   memcpy(wrapped_str, prefix, prefix_len);
-  memcpy(wrapped_str + prefix_len, content, content_len);
+  memcpy(wrapped_str + prefix_len, content_ptr, content_len);
   memcpy(wrapped_str + prefix_len + content_len, suffix, suffix_len);
   wrapped_str[total_len] = '\0';
 
@@ -2046,6 +2171,10 @@ JSValue JSRT_InitNodeModule(JSContext* ctx) {
                     JS_NewCFunction(ctx, jsrt_module_set_source_maps_support, "setSourceMapsSupport", 2));
   JS_SetPropertyStr(ctx, module_obj, "registerHooks",
                     JS_NewCFunction(ctx, jsrt_module_register_hooks, "registerHooks", 1));
+  // module.register(specifier, parentURL, options) - ESM customization hooks registration
+  // Loads the specified module and registers its load/resolve exports as hooks
+  JS_SetPropertyStr(ctx, module_obj, "register",
+                    JS_NewCFunction(ctx, jsrt_module_register, "register", 3));
   JS_SetPropertyStr(ctx, module_obj, "findPackageJSON",
                     JS_NewCFunction(ctx, jsrt_module_find_package_json, "findPackageJSON", 2));
   JS_SetPropertyStr(ctx, module_obj, "parsePackageJSON",
@@ -2130,6 +2259,10 @@ int js_node_module_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "registerHooks", JS_DupValue(ctx, register_hooks));
   JS_FreeValue(ctx, register_hooks);
 
+  JSValue register_fn = JS_GetPropertyStr(ctx, module_obj, "register");
+  JS_SetModuleExport(ctx, m, "register", JS_DupValue(ctx, register_fn));
+  JS_FreeValue(ctx, register_fn);
+
   JSValue enable_compile_cache = JS_GetPropertyStr(ctx, module_obj, "enableCompileCache");
   JS_SetModuleExport(ctx, m, "enableCompileCache", JS_DupValue(ctx, enable_compile_cache));
   JS_FreeValue(ctx, enable_compile_cache);
@@ -2162,8 +2295,27 @@ int js_node_module_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "constants", JS_DupValue(ctx, module_constants));
   JS_FreeValue(ctx, module_constants);
 
-  // Export default
-  JS_SetModuleExport(ctx, m, "default", module_obj);
+  // Export default - should be the Module constructor (like Node.js)
+  JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, ctor));
+
+  // Also attach static methods to Module constructor for CJS compatibility
+  JSValue ctor_create_require = JS_GetPropertyStr(ctx, module_obj, "createRequire");
+  JS_SetPropertyStr(ctx, ctor, "createRequire", JS_DupValue(ctx, ctor_create_require));
+  JS_FreeValue(ctx, ctor_create_require);
+
+  JSValue ctor_builtin_mods = JS_GetPropertyStr(ctx, module_obj, "builtinModules");
+  JS_SetPropertyStr(ctx, ctor, "builtinModules", JS_DupValue(ctx, ctor_builtin_mods));
+  JS_FreeValue(ctx, ctor_builtin_mods);
+
+  JSValue ctor_is_builtin = JS_GetPropertyStr(ctx, module_obj, "isBuiltin");
+  JS_SetPropertyStr(ctx, ctor, "isBuiltin", JS_DupValue(ctx, ctor_is_builtin));
+  JS_FreeValue(ctx, ctor_is_builtin);
+
+  JSValue ctor_register_fn = JS_GetPropertyStr(ctx, module_obj, "register");
+  JS_SetPropertyStr(ctx, ctor, "register", JS_DupValue(ctx, ctor_register_fn));
+  JS_FreeValue(ctx, ctor_register_fn);
+
+  JS_FreeValue(ctx, module_obj);
 
   return 0;
 }

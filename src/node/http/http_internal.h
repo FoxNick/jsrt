@@ -143,6 +143,13 @@ extern JSClassID js_http_client_request_class_id;
  * @see js_http_close_handler() for cleanup
  */
 typedef struct {
+  /** Lifecycle magic: set to JSRT_HTTP_CONN_MAGIC on creation, cleared as the
+   * very first step of cleanup_connection(). Guards against use-after-free:
+   * the raw conn pointer is registered on both the socket 'data' and 'close'
+   * handlers, so cleanup can be reached twice; the second time must be a
+   * no-op. Placed first so that allocator reuse by HTTP text (ASCII) makes
+   * the check fail deterministically. */
+  uint64_t magic;
   JSContext* ctx;             /**< QuickJS context for this connection */
   JSValue server;             /**< Reference to http.Server object */
   JSValue socket;             /**< Reference to net.Socket object */
@@ -688,6 +695,9 @@ JSValue js_http_response_set_header(JSContext* ctx, JSValueConst this_val, int a
  */
 JSValue js_http_response_get_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+/** @brief Checks if a response header exists */
+JSValue js_http_response_has_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
 /**
  * @brief Removes a response header
  * @param argv Arguments: name
@@ -797,6 +807,19 @@ void js_http_connection_handler(JSContext* ctx, JSValue server, JSValue socket);
  * @param length Length of body data
  */
 void js_http_incoming_push_data(JSContext* ctx, JSValue incoming_msg, const char* data, size_t length);
+
+/**
+ * @brief Create a Buffer-like Uint8Array from raw data
+ *
+ * Creates a Uint8Array with toString() method for binary-safe data transfer
+ * in 'data' events. This ensures chunks passed to JS have working toString().
+ *
+ * @param ctx JS context
+ * @param data Raw byte data
+ * @param length Data length
+ * @return JSValue Uint8Array with Buffer methods
+ */
+JSValue create_buffer_chunk(JSContext* ctx, const uint8_t* data, size_t length);
 
 /**
  * @brief Helper function to signal end of IncomingMessage stream

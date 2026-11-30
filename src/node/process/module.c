@@ -2,14 +2,18 @@
 #include <sys/time.h>
 #include "process.h"
 
+// JS_NULL_STATIC is defined in process.h
+
 // Global variables for process information
 char** jsrt_argv = NULL;
 int jsrt_argc = 0;
 char* jsrt_argv0 = NULL;
 struct timeval jsrt_start_time = {0, 0};
 
-// Global process module object - initialize with zero, set to JS_UNDEFINED at runtime
-static JSValue g_process_module = {0};
+// Global process module object - must be initialized to JS_NULL.
+// Using {0} is WRONG: it creates integer 0 (JS_TAG_INT=0) instead of null (JS_TAG_NULL=2),
+// causing globalThis.process === 0 (a number) instead of the process object.
+static JSValue g_process_module = JS_NULL_STATIC;
 
 // Initialize the unified process module
 JSValue jsrt_init_unified_process_module(JSContext* ctx) {
@@ -176,6 +180,24 @@ JSValue jsrt_init_unified_process_module(JSContext* ctx) {
   JS_SetPropertyStr(ctx, process, "getBuiltinModule",
                     JS_NewCFunction(ctx, js_process_get_builtin_module, "getBuiltinModule", 1));
 
+  // Set Symbol.toStringTag = 'process' for Object.prototype.toString.call compatibility
+  // This is required by libraries like axios that check utils.kindOf(process) === 'process'
+  {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue symbol_ctor = JS_GetPropertyStr(ctx, global, "Symbol");
+    if (JS_IsObject(symbol_ctor)) {
+      JSValue tostring_tag = JS_GetPropertyStr(ctx, symbol_ctor, "toStringTag");
+      if (JS_IsSymbol(tostring_tag)) {
+        JSAtom tag_atom = JS_ValueToAtom(ctx, tostring_tag);
+        JS_SetProperty(ctx, process, tag_atom, JS_NewString(ctx, "process"));
+        JS_FreeAtom(ctx, tag_atom);
+      }
+      JS_FreeValue(ctx, tostring_tag);
+    }
+    JS_FreeValue(ctx, symbol_ctor);
+    JS_FreeValue(ctx, global);
+  }
+
   // Store the module globally for reuse
   g_process_module = JS_DupValue(ctx, process);
 
@@ -184,8 +206,8 @@ JSValue jsrt_init_unified_process_module(JSContext* ctx) {
 
 // Get the unified process module (for jsrt:process)
 JSValue jsrt_get_process_module(JSContext* ctx) {
-  // Check if module is uninitialized (zero-initialized or JS_UNDEFINED)
-  if (g_process_module.tag == 0 || JS_IsUndefined(g_process_module)) {
+  // Check if module is uninitialized (JS_NULL or JS_UNDEFINED)
+  if (JS_IsNull(g_process_module) || JS_IsUndefined(g_process_module)) {
     return jsrt_init_unified_process_module(ctx);
   }
   return JS_DupValue(ctx, g_process_module);
@@ -209,9 +231,9 @@ JSValue node_init_module_process(JSContext* ctx) {
 
 // Cleanup function
 void jsrt_process_cleanup(JSContext* ctx) {
-  if (g_process_module.tag != 0 && !JS_IsUndefined(g_process_module)) {
+  if (!JS_IsNull(g_process_module) && !JS_IsUndefined(g_process_module)) {
     JS_FreeValue(ctx, g_process_module);
-    g_process_module = (JSValue){0};
+    g_process_module = JS_NULL;
   }
   jsrt_process_cleanup_properties();
   jsrt_process_cleanup_signals(ctx);

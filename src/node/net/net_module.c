@@ -268,6 +268,24 @@ int js_node_net_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "Server", JS_DupValue(ctx, Server));
   JS_FreeValue(ctx, Server);
 
+  // IP utility functions
+  JSValue isIP = JS_GetPropertyStr(ctx, net_module, "isIP");
+  JS_SetModuleExport(ctx, m, "isIP", JS_DupValue(ctx, isIP));
+  JS_FreeValue(ctx, isIP);
+
+  JSValue isIPv4 = JS_GetPropertyStr(ctx, net_module, "isIPv4");
+  JS_SetModuleExport(ctx, m, "isIPv4", JS_DupValue(ctx, isIPv4));
+  JS_FreeValue(ctx, isIPv4);
+
+  JSValue isIPv6 = JS_GetPropertyStr(ctx, net_module, "isIPv6");
+  JS_SetModuleExport(ctx, m, "isIPv6", JS_DupValue(ctx, isIPv6));
+  JS_FreeValue(ctx, isIPv6);
+
+  // BlockList and SocketAddress are not yet implemented; export undefined
+  // so the named ESM exports exist (matching the declared exports).
+  JS_SetModuleExport(ctx, m, "BlockList", JS_UNDEFINED);
+  JS_SetModuleExport(ctx, m, "SocketAddress", JS_UNDEFINED);
+
   // Also export the whole module as default
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, net_module));
 

@@ -1,25 +1,11 @@
 #include "crypto_rsa.h"
 
-// Platform-specific includes for dynamic loading
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 #include <string.h>
 
 #include "../util/debug.h"
 #include "crypto.h"
 
-// Cross-platform dynamic loading abstractions
-#ifdef _WIN32
-extern HMODULE openssl_handle;
-#define JSRT_DLSYM(handle, name) ((void*)GetProcAddress(handle, name))
-#else
-extern void* openssl_handle;
-#define JSRT_DLSYM(handle, name) dlsym(handle, name)
-#endif
+// openssl_handle and JSRT_DLSYM are provided by crypto.h
 
 // OpenSSL function pointers for RSA operations
 typedef struct {
@@ -77,6 +63,12 @@ typedef struct {
   int (*i2d_PrivateKey)(void* a, unsigned char** pp);
   void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length);
   void* (*d2i_PrivateKey)(int type, void** a, const unsigned char** pp, long length);
+
+  // Raw RSA (for privateEncrypt / publicDecrypt)
+  void* (*EVP_PKEY_get1_RSA)(void* pkey);
+  int (*RSA_private_encrypt)(int flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  int (*RSA_public_decrypt)(int flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  void (*RSA_free)(void* rsa);
 } openssl_rsa_funcs_t;
 
 static openssl_rsa_funcs_t openssl_rsa_funcs = {0};
@@ -113,11 +105,6 @@ static bool rsa_funcs_loaded = false;
 static bool load_rsa_functions(void) {
   if (rsa_funcs_loaded) {
     return openssl_rsa_funcs.EVP_PKEY_new != NULL;
-  }
-
-  if (!openssl_handle) {
-    JSRT_Debug("JSRT_Crypto_RSA: OpenSSL handle not available");
-    return false;
   }
 
   JSRT_Debug("JSRT_Crypto_RSA: Loading RSA functions from OpenSSL handle %p", openssl_handle);
@@ -173,6 +160,12 @@ static bool load_rsa_functions(void) {
   openssl_rsa_funcs.i2d_PrivateKey = JSRT_DLSYM(openssl_handle, "i2d_PrivateKey");
   openssl_rsa_funcs.d2i_PUBKEY = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
   openssl_rsa_funcs.d2i_PrivateKey = JSRT_DLSYM(openssl_handle, "d2i_PrivateKey");
+
+  // Load raw RSA functions for privateEncrypt/publicDecrypt
+  openssl_rsa_funcs.EVP_PKEY_get1_RSA = JSRT_DLSYM(openssl_handle, "EVP_PKEY_get1_RSA");
+  openssl_rsa_funcs.RSA_private_encrypt = JSRT_DLSYM(openssl_handle, "RSA_private_encrypt");
+  openssl_rsa_funcs.RSA_public_decrypt = JSRT_DLSYM(openssl_handle, "RSA_public_decrypt");
+  openssl_rsa_funcs.RSA_free = JSRT_DLSYM(openssl_handle, "RSA_free");
 
   rsa_funcs_loaded = true;
 
@@ -995,4 +988,56 @@ bool jsrt_crypto_rsa_verify(jsrt_rsa_params_t* params, const uint8_t* data, size
 
   JSRT_Debug("JSRT_Crypto_RSA: Verification result: %d", result);
   return result == 1;
+}
+
+// Free an EVP_PKEY created by create_public_key_from_der / create_private_key_from_der
+void jsrt_crypto_rsa_free_key(void* pkey) {
+  if (pkey && load_rsa_functions() && openssl_rsa_funcs.EVP_PKEY_free) {
+    openssl_rsa_funcs.EVP_PKEY_free(pkey);
+  }
+}
+
+// Raw RSA private encrypt (Node crypto.privateEncrypt, RSA_PKCS1_PADDING)
+int jsrt_crypto_rsa_private_encrypt(void* pkey, const uint8_t* data, size_t data_len,
+                                    uint8_t** out, size_t* out_len) {
+  if (!load_rsa_functions() || !openssl_rsa_funcs.EVP_PKEY_get1_RSA ||
+      !openssl_rsa_funcs.RSA_private_encrypt || !openssl_rsa_funcs.RSA_free) {
+    return -1;
+  }
+  void* rsa = openssl_rsa_funcs.EVP_PKEY_get1_RSA(pkey);
+  if (!rsa) return -1;
+  int rsa_size = 256;  // default for 2048-bit; query actual via RSA_size if available
+  // RSA_size symbol
+  int (*RSA_size)(void* rsa) = JSRT_DLSYM(openssl_handle, "RSA_size");
+  if (RSA_size) rsa_size = RSA_size(rsa);
+  uint8_t* buf = (uint8_t*)malloc(rsa_size);
+  if (!buf) { openssl_rsa_funcs.RSA_free(rsa); return -1; }
+  int n = openssl_rsa_funcs.RSA_private_encrypt((int)data_len, data, buf, rsa, 1 /* RSA_PKCS1_PADDING */);
+  openssl_rsa_funcs.RSA_free(rsa);
+  if (n <= 0) { free(buf); return -1; }
+  *out = buf;
+  *out_len = (size_t)n;
+  return 0;
+}
+
+// Raw RSA public decrypt (Node crypto.publicDecrypt, RSA_PKCS1_PADDING)
+int jsrt_crypto_rsa_public_decrypt(void* pkey, const uint8_t* data, size_t data_len,
+                                   uint8_t** out, size_t* out_len) {
+  if (!load_rsa_functions() || !openssl_rsa_funcs.EVP_PKEY_get1_RSA ||
+      !openssl_rsa_funcs.RSA_public_decrypt || !openssl_rsa_funcs.RSA_free) {
+    return -1;
+  }
+  void* rsa = openssl_rsa_funcs.EVP_PKEY_get1_RSA(pkey);
+  if (!rsa) return -1;
+  int rsa_size = 256;
+  int (*RSA_size)(void* rsa) = JSRT_DLSYM(openssl_handle, "RSA_size");
+  if (RSA_size) rsa_size = RSA_size(rsa);
+  uint8_t* buf = (uint8_t*)malloc(rsa_size);
+  if (!buf) { openssl_rsa_funcs.RSA_free(rsa); return -1; }
+  int n = openssl_rsa_funcs.RSA_public_decrypt((int)data_len, data, buf, rsa, 1 /* RSA_PKCS1_PADDING */);
+  openssl_rsa_funcs.RSA_free(rsa);
+  if (n <= 0) { free(buf); return -1; }
+  *out = buf;
+  *out_len = (size_t)n;
+  return 0;
 }

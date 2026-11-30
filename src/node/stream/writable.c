@@ -55,7 +55,71 @@ JSValue js_writable_constructor(JSContext* ctx, JSValueConst new_target, int arg
   JS_DefinePropertyValueStr(ctx, obj, "writable", JS_NewBool(ctx, true), JS_PROP_WRITABLE);
   JS_DefinePropertyValueStr(ctx, obj, "destroyed", JS_NewBool(ctx, false), JS_PROP_WRITABLE);
 
+  // Extract user-provided implementation methods from options and store as
+  // internal underscore-prefixed properties. This mirrors Node.js where the
+  // `write`/`final`/`destroy` options are bound to the stream instance.
+  if (argc > 0 && JS_IsObject(argv[0])) {
+    JSValue write_fn = JS_GetPropertyStr(ctx, argv[0], "write");
+    if (JS_IsFunction(ctx, write_fn)) {
+      JS_SetPropertyStr(ctx, obj, "_write", write_fn);
+    } else {
+      JS_FreeValue(ctx, write_fn);
+    }
+
+    JSValue final_fn = JS_GetPropertyStr(ctx, argv[0], "final");
+    if (JS_IsFunction(ctx, final_fn)) {
+      JS_SetPropertyStr(ctx, obj, "_final", final_fn);
+    } else {
+      JS_FreeValue(ctx, final_fn);
+    }
+
+    JSValue destroy_fn = JS_GetPropertyStr(ctx, argv[0], "destroy");
+    if (JS_IsFunction(ctx, destroy_fn)) {
+      JS_SetPropertyStr(ctx, obj, "_destroy", destroy_fn);
+    } else {
+      JS_FreeValue(ctx, destroy_fn);
+    }
+  }
+
   return obj;
+}
+
+// No-op callback used when a Writable method is invoked without a user callback
+static JSValue js_writable_noop_callback(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)ctx;
+  (void)this_val;
+  (void)argc;
+  (void)argv;
+  return JS_UNDEFINED;
+}
+
+// Generic Writable initializer - preserves this_val (works with .call(this) pattern)
+// Used by follow-redirects and other libraries that call Writable.call(this)
+JSValue js_writable_init_generic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (!JS_IsObject(this_val)) {
+    return JS_ThrowTypeError(ctx, "Writable init requires an object as this");
+  }
+
+  // Check if already initialized (avoid double-initialization)
+  JSValue existing = JS_GetPropertyStr(ctx, this_val, "_emitter");
+  if (!JS_IsUndefined(existing)) {
+    JS_FreeValue(ctx, existing);
+    return JS_DupValue(ctx, this_val);
+  }
+  JS_FreeValue(ctx, existing);
+
+  // Initialize EventEmitter on this_val
+  JSValue emitter = init_stream_event_emitter(ctx, this_val);
+  if (JS_IsException(emitter)) {
+    return emitter;
+  }
+  JS_FreeValue(ctx, emitter);
+
+  // Set default writable properties
+  JS_SetPropertyStr(ctx, this_val, "writable", JS_NewBool(ctx, true));
+  JS_SetPropertyStr(ctx, this_val, "destroyed", JS_NewBool(ctx, false));
+
+  return JS_DupValue(ctx, this_val);
 }
 
 // Helper: Calculate buffer size in bytes or object count
@@ -112,7 +176,8 @@ static void process_write_callbacks(JSContext* ctx, JSStreamData* stream, JSValu
 
 // Writable.prototype.write(chunk, [encoding], [callback])
 static JSValue js_writable_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
   if (!stream) {
     return JS_ThrowTypeError(ctx, "Not a writable stream");
   }
@@ -166,18 +231,63 @@ static JSValue js_writable_write(JSContext* ctx, JSValueConst this_val, int argc
     return JS_NewBool(ctx, true);
   }
 
-  // Add chunk to buffer
-  if (stream->buffer_size >= stream->buffer_capacity) {
-    size_t new_capacity = stream->buffer_capacity * 2;
-    JSValue* new_buffer = realloc(stream->buffered_data, sizeof(JSValue) * new_capacity);
-    if (!new_buffer) {
-      return JS_ThrowOutOfMemory(ctx);
+  // Try to invoke the user-provided _write(chunk, encoding, callback) function.
+  // This is the core Writable contract: data handed to write() must be forwarded
+  // to the underlying sink implemented by the user via _write.
+  JSValue write_fn = JS_GetPropertyStr(ctx, this_val, "_write");
+  if (JS_IsFunction(ctx, write_fn)) {
+    // Determine encoding argument
+    JSValue encoding;
+    if (argc >= 2 && JS_IsString(argv[1])) {
+      encoding = JS_DupValue(ctx, argv[1]);
+    } else {
+      const char* def_enc = stream->options.defaultEncoding ? stream->options.defaultEncoding : "utf8";
+      encoding = JS_NewString(ctx, def_enc);
     }
-    stream->buffered_data = new_buffer;
-    stream->buffer_capacity = new_capacity;
-  }
 
-  stream->buffered_data[stream->buffer_size++] = JS_DupValue(ctx, chunk);
+    // Build the callback passed to _write. If the caller supplied a write
+    // callback, forward it directly; otherwise use a no-op so _write still
+    // receives a callable third argument (Node.js semantics).
+    JSValue cb_arg;
+    if (JS_IsFunction(ctx, callback)) {
+      cb_arg = JS_DupValue(ctx, callback);
+    } else {
+      cb_arg = JS_NewCFunction(ctx, js_writable_noop_callback, "callback", 0);
+    }
+
+    JSValue write_args[3] = {JS_DupValue(ctx, chunk), encoding, cb_arg};
+    JSValue result = JS_Call(ctx, write_fn, this_val, 3, write_args);
+    JS_FreeValue(ctx, write_args[0]);
+    JS_FreeValue(ctx, write_args[1]);
+    JS_FreeValue(ctx, write_args[2]);
+    JS_FreeValue(ctx, write_fn);
+
+    if (JS_IsException(result)) {
+      return result;
+    }
+    JS_FreeValue(ctx, result);
+  } else {
+    JS_FreeValue(ctx, write_fn);
+
+    // No _write implementation: buffer the chunk and invoke the callback
+    // immediately. This preserves the previous fallback behaviour for simple
+    // Writable usages that only rely on the buffer (e.g. cork/uncork tests).
+    if (stream->buffer_size >= stream->buffer_capacity) {
+      size_t new_capacity = stream->buffer_capacity * 2;
+      JSValue* new_buffer = realloc(stream->buffered_data, sizeof(JSValue) * new_capacity);
+      if (!new_buffer) {
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      stream->buffered_data = new_buffer;
+      stream->buffer_capacity = new_capacity;
+    }
+    stream->buffered_data[stream->buffer_size++] = JS_DupValue(ctx, chunk);
+
+    if (!JS_IsUndefined(callback) && !JS_IsNull(callback)) {
+      JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 0, NULL);
+      JS_FreeValue(ctx, result);
+    }
+  }
 
   // Check if we're over high water mark (backpressure)
   // Return false (backpressure) when buffer exceeds highWaterMark
@@ -188,20 +298,14 @@ static JSValue js_writable_write(JSContext* ctx, JSValueConst this_val, int argc
     stream->need_drain = true;
   }
 
-  // Process write immediately (call callback synchronously)
-  if (!JS_IsUndefined(callback) && !JS_IsNull(callback)) {
-    // Call the callback immediately (no error)
-    JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 0, NULL);
-    JS_FreeValue(ctx, result);
-  }
-
   // Return false if backpressure, true otherwise
   return JS_NewBool(ctx, !backpressure);
 }
 
 // Writable.prototype.cork()
 static JSValue js_writable_cork(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
   if (!stream) {
     return JS_ThrowTypeError(ctx, "Not a writable stream");
   }
@@ -212,7 +316,8 @@ static JSValue js_writable_cork(JSContext* ctx, JSValueConst this_val, int argc,
 
 // Writable.prototype.uncork()
 static JSValue js_writable_uncork(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
   if (!stream) {
     return JS_ThrowTypeError(ctx, "Not a writable stream");
   }
@@ -231,7 +336,8 @@ static JSValue js_writable_uncork(JSContext* ctx, JSValueConst this_val, int arg
 
 // Writable.prototype.setDefaultEncoding(encoding)
 static JSValue js_writable_set_default_encoding(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
   if (!stream) {
     return JS_ThrowTypeError(ctx, "Not a writable stream");
   }
@@ -260,12 +366,16 @@ static JSValue js_writable_set_default_encoding(JSContext* ctx, JSValueConst thi
   // Store the encoding name
   stream->options.defaultEncoding = encoding;
 
-  return this_val;
+  return JS_DupValue(ctx, this_val);
 }
 
 // Writable.prototype.end([chunk], [encoding], [callback])
-static JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+// Non-static: shared with Duplex, Transform, PassThrough via stream.c
+JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) {
+    stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  }
   if (!stream) {
     return JS_ThrowTypeError(ctx, "Not a writable stream");
   }
@@ -315,9 +425,41 @@ static JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, 
     process_write_callbacks(ctx, stream, JS_UNDEFINED);
   }
 
+  // Invoke the user-provided _final(callback) if present. This is the Writable
+  // contract for performing any remaining sink work (e.g. flushing trailing
+  // bytes) before the stream transitions to the finished state.
+  JSValue final_fn = JS_GetPropertyStr(ctx, this_val, "_final");
+  if (JS_IsFunction(ctx, final_fn)) {
+    JSValue final_cb = JS_NewCFunction(ctx, js_writable_noop_callback, "callback", 0);
+    JSValue final_result = JS_Call(ctx, final_fn, this_val, 1, &final_cb);
+    JS_FreeValue(ctx, final_cb);
+    if (JS_IsException(final_result)) {
+      JS_FreeValue(ctx, final_fn);
+      JS_FreeValue(ctx, final_result);
+      return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, final_result);
+  }
+  JS_FreeValue(ctx, final_fn);
+
   // Mark as finished and emit 'finish' event
   stream->writable_finished = true;
   stream_emit(ctx, this_val, "finish", 0, NULL);
+
+  // For Duplex/PassThrough streams, also end the readable side
+  // Check if this is also a readable stream (has 'readable' property or is Duplex/Transform/PassThrough)
+  JSValue readable_val = JS_GetPropertyStr(ctx, this_val, "readable");
+  if (JS_IsBool(readable_val)) {
+    // This is a Duplex/PassThrough - push null to end the readable side
+    JSValue push_method = JS_GetPropertyStr(ctx, this_val, "push");
+    if (JS_IsFunction(ctx, push_method)) {
+      JSValue null_val = JS_NULL;
+      JSValue ret = JS_Call(ctx, push_method, this_val, 1, &null_val);
+      JS_FreeValue(ctx, ret);
+    }
+    JS_FreeValue(ctx, push_method);
+  }
+  JS_FreeValue(ctx, readable_val);
 
   return JS_UNDEFINED;
 }
@@ -326,66 +468,59 @@ static JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, 
 
 // writable.writable
 static JSValue js_writable_get_writable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewBool(ctx, stream->writable);
 }
 
 // writable.writableEnded
 static JSValue js_writable_get_writable_ended(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewBool(ctx, stream->writable_ended);
 }
 
 // writable.writableFinished
 static JSValue js_writable_get_writable_finished(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewBool(ctx, stream->writable_finished);
 }
 
 // writable.writableLength
 static JSValue js_writable_get_writable_length(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewInt32(ctx, (int32_t)calculate_buffer_size(stream));
 }
 
 // writable.writableHighWaterMark
 static JSValue js_writable_get_writable_high_water_mark(JSContext* ctx, JSValueConst this_val, int argc,
                                                         JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewInt32(ctx, stream->options.highWaterMark);
 }
 
 // writable.writableCorked
 static JSValue js_writable_get_writable_corked(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewInt32(ctx, stream->writable_corked);
 }
 
 // writable.writableObjectMode
 static JSValue js_writable_get_writable_object_mode(JSContext* ctx, JSValueConst this_val, int argc,
                                                     JSValueConst* argv) {
-  JSStreamData* stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
-  if (!stream) {
-    return JS_UNDEFINED;
-  }
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) stream = js_stream_get_data(ctx, this_val, js_writable_class_id);
+  if (!stream) return JS_UNDEFINED;
   return JS_NewBool(ctx, stream->options.objectMode);
 }
 

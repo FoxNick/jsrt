@@ -5,29 +5,22 @@
 #include "../util/debug.h"
 #include "node_modules.h"
 
-// querystring.escape(str) - uses form encoding (space -> +, * preserved)
-// Directly reuses url_encode() from src/url/encoding/url_basic_encoding.c
+// querystring.escape(str) - Node v22 aliases encodeURIComponent:
+// space -> %20, unreserved/!'()*~-_. preserved. (Not form encoding; url_encode
+// maps space to '+', which diverges from Node.)
 static JSValue js_querystring_escape(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
     return JS_NewString(ctx, "");
   }
 
-  const char* str = JS_ToCString(ctx, argv[0]);
-  if (!str) {
-    return JS_EXCEPTION;
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue enc_fn = JS_GetPropertyStr(ctx, global, "encodeURIComponent");
+  JS_FreeValue(ctx, global);
+  if (!JS_IsFunction(ctx, enc_fn)) {
+    return JS_DupValue(ctx, argv[0]);
   }
-
-  // Reuse WPT-compliant url_encode() which already implements querystring semantics
-  // (space -> +, * preserved, etc.)
-  char* encoded = url_encode(str);
-  JS_FreeCString(ctx, str);
-
-  if (!encoded) {
-    return JS_ThrowOutOfMemory(ctx);
-  }
-
-  JSValue result = JS_NewString(ctx, encoded);
-  free(encoded);
+  JSValue result = JS_Call(ctx, enc_fn, JS_UNDEFINED, 1, argv);
+  JS_FreeValue(ctx, enc_fn);
   return result;
 }
 
@@ -103,6 +96,7 @@ static JSValue js_querystring_parse(JSContext* ctx, JSValueConst this_val, int a
 
   // Extract maxKeys from options (default 1000)
   int max_keys = 1000;
+  JSValue decode_fn = JS_UNDEFINED;  // custom decodeURIComponent function
   if (argc > 3 && JS_IsObject(argv[3])) {
     JSValue max_keys_val = JS_GetPropertyStr(ctx, argv[3], "maxKeys");
     if (!JS_IsUndefined(max_keys_val) && !JS_IsNull(max_keys_val)) {
@@ -112,6 +106,12 @@ static JSValue js_querystring_parse(JSContext* ctx, JSValueConst this_val, int a
       }
     }
     JS_FreeValue(ctx, max_keys_val);
+    // Check for custom decodeURIComponent function
+    decode_fn = JS_GetPropertyStr(ctx, argv[3], "decodeURIComponent");
+    if (!JS_IsFunction(ctx, decode_fn)) {
+      JS_FreeValue(ctx, decode_fn);
+      decode_fn = JS_UNDEFINED;
+    }
   }
 
   JSValue result = JS_NewObject(ctx);
@@ -164,12 +164,41 @@ static JSValue js_querystring_parse(JSContext* ctx, JSValueConst this_val, int a
       size_t val_start = found_eq ? (eq_pos + eq_len) : param_start + param_len;
       size_t val_len = found_eq ? (param_start + param_len - val_start) : 0;
 
-      // Decode key and value using existing WPT-compliant functions
-      size_t decoded_key_len, decoded_val_len;
-      char* key = url_decode_query_with_length_and_output_len(start + param_start, key_len, &decoded_key_len);
-      char* val = (val_len > 0)
-                      ? url_decode_query_with_length_and_output_len(start + val_start, val_len, &decoded_val_len)
-                      : strdup("");
+      // Decode key and value
+      char* key = NULL;
+      char* val = NULL;
+      size_t decoded_key_len = 0, decoded_val_len = 0;
+
+      if (JS_IsFunction(ctx, decode_fn)) {
+        // Use custom decodeURIComponent function
+        JSValue key_arg = JS_NewStringLen(ctx, start + param_start, key_len);
+        JSValue key_result = JS_Call(ctx, decode_fn, JS_UNDEFINED, 1, &key_arg);
+        JS_FreeValue(ctx, key_arg);
+        if (JS_IsString(key_result)) {
+          const char* tmp = JS_ToCString(ctx, key_result);
+          if (tmp) { key = strdup(tmp); decoded_key_len = strlen(key); JS_FreeCString(ctx, tmp); }
+        }
+        JS_FreeValue(ctx, key_result);
+
+        if (val_len > 0) {
+          JSValue val_arg = JS_NewStringLen(ctx, start + val_start, val_len);
+          JSValue val_result = JS_Call(ctx, decode_fn, JS_UNDEFINED, 1, &val_arg);
+          JS_FreeValue(ctx, val_arg);
+          if (JS_IsString(val_result)) {
+            const char* tmp = JS_ToCString(ctx, val_result);
+            if (tmp) { val = strdup(tmp); decoded_val_len = strlen(val); JS_FreeCString(ctx, tmp); }
+          }
+          JS_FreeValue(ctx, val_result);
+        } else {
+          val = strdup("");
+        }
+      } else {
+        // Use default WPT-compliant decode
+        key = url_decode_query_with_length_and_output_len(start + param_start, key_len, &decoded_key_len);
+        val = (val_len > 0)
+                  ? url_decode_query_with_length_and_output_len(start + val_start, val_len, &decoded_val_len)
+                  : strdup("");
+      }
 
       if (key && val) {
         // Check if key already exists
@@ -215,6 +244,7 @@ static JSValue js_querystring_parse(JSContext* ctx, JSValueConst this_val, int a
     JS_FreeCString(ctx, sep);
   if (eq_needs_free)
     JS_FreeCString(ctx, eq);
+  JS_FreeValue(ctx, decode_fn);
 
   return result;
 }
@@ -262,6 +292,33 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
   size_t sep_len = strlen(sep);
   size_t eq_len = strlen(eq);
 
+  // Check for custom encodeURIComponent function in options
+  JSValue encode_fn = JS_UNDEFINED;
+  if (argc > 3 && JS_IsObject(argv[3])) {
+    encode_fn = JS_GetPropertyStr(ctx, argv[3], "encodeURIComponent");
+    if (!JS_IsFunction(ctx, encode_fn)) {
+      JS_FreeValue(ctx, encode_fn);
+      encode_fn = JS_UNDEFINED;
+    }
+  }
+
+  // Helper: encode a string using custom function or default url_encode
+  #define QS_ENCODE(dst, src) \
+    do { \
+      if (JS_IsFunction(ctx, encode_fn)) { \
+        JSValue _arg = JS_NewString(ctx, src); \
+        JSValue _res = JS_Call(ctx, encode_fn, JS_UNDEFINED, 1, &_arg); \
+        JS_FreeValue(ctx, _arg); \
+        if (JS_IsString(_res)) { \
+          const char* _tmp = JS_ToCString(ctx, _res); \
+          if (_tmp) { dst = strdup(_tmp); JS_FreeCString(ctx, _tmp); } \
+        } \
+        JS_FreeValue(ctx, _res); \
+      } else { \
+        dst = url_encode(src); \
+      } \
+    } while(0)
+
   // Get object properties
   JSPropertyEnum* props;
   uint32_t prop_count;
@@ -271,6 +328,7 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
       JS_FreeCString(ctx, sep);
     if (eq_needs_free)
       JS_FreeCString(ctx, eq);
+    JS_FreeValue(ctx, encode_fn);
     return JS_NewString(ctx, "");
   }
 
@@ -284,6 +342,7 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
       JS_FreeCString(ctx, sep);
     if (eq_needs_free)
       JS_FreeCString(ctx, eq);
+    JS_FreeValue(ctx, encode_fn);
     return JS_ThrowOutOfMemory(ctx);
   }
 
@@ -341,8 +400,10 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
             }
 
             if (value_str) {
-              char* encoded_key = url_encode(key);
-              char* encoded_value = url_encode(value_str);
+              char* encoded_key = NULL;
+              char* encoded_value = NULL;
+              QS_ENCODE(encoded_key, key);
+              QS_ENCODE(encoded_value, value_str);
 
               if (encoded_key && encoded_value) {
                 pairs[pairs_count].encoded_key = encoded_key;
@@ -403,8 +464,10 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
         }
 
         if (value_str) {
-          char* encoded_key = url_encode(key);
-          char* encoded_value = url_encode(value_str);
+          char* encoded_key = NULL;
+          char* encoded_value = NULL;
+          QS_ENCODE(encoded_key, key);
+          QS_ENCODE(encoded_value, value_str);
 
           if (encoded_key && encoded_value) {
             pairs[pairs_count].encoded_key = encoded_key;
@@ -481,6 +544,9 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
     JS_FreeCString(ctx, sep);
   if (eq_needs_free)
     JS_FreeCString(ctx, eq);
+  JS_FreeValue(ctx, encode_fn);
+
+  #undef QS_ENCODE
 
   return result;
 }
