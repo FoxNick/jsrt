@@ -1,0 +1,155 @@
+"""Build matched native inspector ON/OFF binaries and run the registered debugger tests."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = {
+    "interpreter-" + name
+    for name in ("debugger-core", "cdp-protocol", "cli-inspect", "debugger-bytecode")
+}
+# Generated core from the reviewed d2e7f988 build with the realm-isolation
+# overlay enabled, excluding its absolute #line path. The realm overlay is a
+# default-on core change; this pin is its reviewed debugger-OFF baseline.
+OFF_CORE_SHA256 = "1d670b0a87f8c89cf5fe3f16ae922b8468a7c4153b15bd549297a7083bd9ada3"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build_root", type=Path)
+    parser.add_argument("--performance", choices=("screen", "full"))
+    args = parser.parse_args()
+    base = args.build_root.resolve()
+    windows = os.name == "nt"
+    machine = platform.machine().lower()
+    backends = {
+        ("win32", "amd64"): "WIN_X86_64",
+        ("linux", "x86_64"): "LINUX_X86_64",
+        ("linux", "aarch64"): "LINUX_AARCH64",
+    }
+    backend = backends.get((sys.platform, machine))
+    if backend is None:
+        parser.error(f"No native debugger test backend for {sys.platform}/{machine}")
+    suffix = ".exe" if windows else ""
+    options = [
+        "-G",
+        "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DQJS_FRAME_BUILD_TESTS=ON",
+        "-DQJS_FRAME_BACKEND=" + backend,
+    ]
+    if windows:
+        options.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
+    selector = "^(" + "|".join(sorted(CASES)) + ")$"
+    for mode in ("off", "on"):
+        build = base / mode
+        off_exe = base / "off" / ("qjs" + suffix)
+        extra = [f"-DQJS_TEST_DEBUGGER_OFF_EXE={off_exe.as_posix()}"] if mode == "on" else []
+        subprocess.run(
+            [
+                "cmake",
+                "-S",
+                ROOT / "vm",
+                "-B",
+                build,
+                *options,
+                "-DQJS_DEBUGGER=" + mode.upper(),
+                *extra,
+            ],
+            check=True,
+        )
+        receipt = json.loads((build / "interpreter-backend.json").read_text(encoding="utf-8"))
+        if receipt["effective"] != backend:
+            raise RuntimeError(f"Expected native backend {backend}, got {receipt}")
+        targets = ["qjs_exe", "qjsc", "interpreter-test-turbo_api"]
+        if mode == "on":
+            targets.extend(["interpreter-test-debugger_core", "interpreter-test-cdp_protocol"])
+        subprocess.run(
+            ["cmake", "--build", build, "--parallel", "3", "--target", *targets], check=True
+        )
+        subprocess.run([build / ("interpreter-test-turbo_api" + suffix)], check=True)
+        ctest = ["ctest", "--test-dir", str(build), "-R", selector]
+        cases = json.loads(subprocess.check_output([*ctest, "--show-only=json-v1"]))["tests"]
+        names = {case["name"] for case in cases}
+        if names != (CASES if mode == "on" else set()):
+            raise RuntimeError(f"Debugger {mode} registered unexpected tests: {names}")
+        if mode == "off":
+            first, _, core = (build / "generated/backports/quickjs.c").read_bytes().partition(b"\n")
+            actual = hashlib.sha256(core).hexdigest()
+            if not first.startswith(b'#line 1 "') or actual != OFF_CORE_SHA256:
+                raise RuntimeError(
+                    "Debugger-OFF generated core differs from the reviewed baseline: "
+                    f"first={first[:80]!r} core_bytes={len(core)} "
+                    f"expected={OFF_CORE_SHA256} actual={actual}"
+                )
+            continue
+        for case in cases:
+            if any(p["name"] == "PASS_REGULAR_EXPRESSION" for p in case["properties"]):
+                raise RuntimeError(f"{case['name']} can mask a nonzero exit status")
+            if case["name"] == "interpreter-cli-inspect":
+                command = case["command"]
+                if Path(command[command.index("--off-exe") + 1]).resolve() != off_exe:
+                    raise RuntimeError(
+                        "CLI scheduling test must exercise the paired OFF executable"
+                    )
+        subprocess.run(
+            [*ctest, "--no-tests=error", "--output-on-failure", "--timeout", "180"], check=True
+        )
+    if args.performance:
+        if not sys.platform.startswith("linux"):
+            parser.error("The native timing harness requires Linux")
+        perf = base / "performance"
+        perf.mkdir(exist_ok=True)
+        perf = Path(tempfile.mkdtemp(prefix=args.performance + "-", dir=perf))
+        engines = [
+            {
+                "name": mode,
+                "binary": str(base / mode / "qjs"),
+                "guest_machine": 183 if backend == "LINUX_AARCH64" else 62,
+            }
+            for mode in ("off", "on")
+        ]
+        manifest = perf / "engines.json"
+        manifest.write_text(json.dumps(engines), encoding="utf-8")
+        allowed = os.sched_getaffinity(0)
+        cpu = str(2 if 2 in allowed else max(allowed))
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                ROOT / "vm/tools/x86/linux/screen.py",
+                "--source",
+                ROOT,
+                "--cpu",
+                cpu,
+                "--engines",
+                manifest,
+                "--output",
+                perf / "micro",
+                *(["--all"] if args.performance == "full" else []),
+            ],
+            check=True,
+        )
+        latency = subprocess.check_output(
+            ["taskset", "-c", cpu, base / "on/interpreter-test-debugger_core", "--bench-latency"],
+            text=True,
+        )
+        (perf / "pause-latency.txt").write_text(latency, encoding="utf-8")
+        if not re.search(
+            r"DEBUGGER_PAUSE_LATENCY_MS n=\d+ p50=[\d.]+ p99=[\d.]+ max=[\d.]+", latency
+        ):
+            raise RuntimeError("Missing pause latency measurement")
+        print(latency, end="")
+
+
+if __name__ == "__main__":
+    main()

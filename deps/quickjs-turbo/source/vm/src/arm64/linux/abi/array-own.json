@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "source_owners": {
+    "asm/arm64/linux/array-own.S": "d17d9ad6077e316bb0564a89a15c639213713603e9babf98a9a2636bf47bf1db"
+  },
+  "core_helper_sha256": "b836dfef1c97c73966da9d88c37273c67e8c6e3cc71c0c934497b07cf8999e6c",
+  "ABI": "bool(JSContext*,JSObject*,uint32_t,JSValue*) via actual AAPCS64",
+  "scope": "Complete ordinary numeric-array own-data leaf and unchanged original array/arguments/typed fallback; indexed VM and instanceof remain separate",
+  "frame_growth": 0,
+  "state_growth": 0,
+  "runtime_growth": 0,
+  "release_tls_bytes": 0
+}

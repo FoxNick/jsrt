@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "target": "Linux AArch64 LE LP64 GCC/glibc",
+  "source_owners": {
+    "tools/common/elf/numeric_c.py": "37fabcb342c5aa7d89699db7eb7c4b26d8b5cf490f01e6a5c95f8a0f2dacaedc",
+    "tools/common/elf/compiler_projection_c.py": "8bdbd7824c575acde93b59006077e3488de22222b6076ab4c6e87269813f9fcc",
+    "tools/common/c_extract/add_local_c.py": "57f8de5f24934d32191bc4cf3197393058edf2fc6d883e82839af016b63ad8aa",
+    "tools/common/c_extract/free_boundary_c.py": "741c2ea953b3ca3b3f0aac2f65bf30764cba26667de3761a7cb47f6d87aee3b9",
+    "src/common/call/quickjs-interpreter-bigint.inc": "f54dcb598b6339481a10d1a85d2572583881dfcf6bdb67d040d067f1b78492aa",
+    "src/common/kernel/string-to-number.c": "1e5e611095d438ed6f1cfad4aa46dac9475119eed1b6116a56966bed44212855",
+    "src/arm64/common/number-rounding.h": "1e6421e4dfa53258c5c0981e0bf9ccb0b8f05f5c76a0ce244b6ce2070c04529e",
+    "src/common/bytecode/compiler-plan-shim.inc": "898763f55e29c1dc0754033519bef6d7454d1528aca719f11dbbb4d16e1ea7aa",
+    "src/common/bytecode/compiler-plan-view.h": "dbc4115c193723010d0fe1a3da784a92136d82561fcd22f9caa58f6c6c0fe4b2",
+    "src/common/bytecode/compiler-plan.c": "4a68c9fba29fd054bcaa365181f8a16149ed037d67a66b428fa7a1c67de73c44",
+    "asm/arm64/linux/bigint-release.S": "94ea31d9a375f5d823c91acc42ed1aa9c5214266053427980c5c53387d68de73",
+    "asm/arm64/common/register-bigint.inc": "242561658c31c2494ef4bd0bb9f488456ca297b6d473baaa41a6dfd7c0fc5c1f",
+    "asm/arm64/common/register-numeric.inc": "40e18b074ad4df7baca5a9f2472bbdafbd66ce37573432c5009189040d8b1041",
+    "asm/arm64/common/register-slots.inc": "17ff18c9959ddddccd8fec030f8ab29c4066141d612db2d7e0c44a706c9f1cc0"
+  },
+  "complete_qualification": false,
+  "physical_ARM_performance_qualified": false
+}

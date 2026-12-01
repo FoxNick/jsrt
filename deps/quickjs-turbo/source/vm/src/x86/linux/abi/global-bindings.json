@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "owners": {
+    "tools/x86/common/codegen/global-binding.py": "34b346d6dc534971cf4f9b42d8e4752b923a1fe90dfc5aa3fd5f540cfdb95fd3",
+    "tools/x86/common/codegen/property_ic_native.py": "88c21ecc5c17d870ced941f1b49449f96731cb86661f4c4ecd2b0d4429e51b9e",
+    "src/common/call/reference-config.inc": "cb82244dd9e6840b9d16ffdbc8f379b1053dcfdcc5c39fbed01310b9500f9c78",
+    "src/common/call/interpreter-context-types.inc": "d06023f6c75af07582cb92c09c842575fa6e8f5a7d3e0d95f648220ab6078b31",
+    "tools/x86/common/codegen/own-bytecode.py": "228fb18556d48f7f0413e6ee139da7864691e39de81fd7d45d3f40f8aefda2e0"
+  },
+  "pinned_core_sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+  "profile": "Compiler-measured Linux LP64 inline-header/JSValue16;existing frame128/state168 and sites16x32",
+  "accepted_provenance": {
+    "product": "70638ed/source92a48f8",
+    "complete_generator": "Canonical-text-identical accepted global-binding.py",
+    "property_probe": "Existing Linux measured_tail flag;default False retains inherited Win generator expressions;explicit route/rows proof required",
+    "cache_types": "Exact JSFrameCallSite typedef factored from accepted Win native-root owner;actual C size/offset assertions"
+  },
+  "architecture_adaptations": [
+    "Static immutable ELF dispatch with one hot mode guard",
+    "Pure typed SysV getenv/atomics initializer;no observing C/GC/JS",
+    "BC global-cell relink via original coherent Clean/Dirty C opcode step",
+    "Aligned scalar arithmetic hint word;no retained cached pointers"
+  ],
+  "frame_growth": 0,
+  "state_growth": 0,
+  "new_strong_roots": 0,
+  "per_runtime_heap_growth": 0
+}

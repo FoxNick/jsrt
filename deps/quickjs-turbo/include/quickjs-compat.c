@@ -1,0 +1,44 @@
+/* quickjs-compat.c — Bellard -> QuickJS-NG API 桥接实现（非 inline 部分） */
+#include <stdlib.h>
+#include "quickjs-compat.h"
+
+/* 当前 JSRuntime，由 JSRT_RuntimeNew 在 JS_NewRuntime() 之后设置。
+ * NG 的 JS_NewClassID(rt, &id) 需要真实 rt 分配 class_id（写入 rt->class_array），
+ * 而 jsrt 源码里所有调用点都是 Bellard 单参数形式且多在初始化函数中无法直接取 rt。 */
+static JSRuntime *jsrt_compat_rt = NULL;
+
+void jsrt_compat_set_runtime(JSRuntime *rt) {
+    jsrt_compat_rt = rt;
+}
+
+JSClassID jsrt_compat_new_class_id(JSClassID *pclass_id) {
+    if (!jsrt_compat_rt) {
+        /* 兜底：尚无 runtime 时不应发生；用静态 id 避免崩溃，但正常路径不会走到 */
+        static JSClassID fallback_id = 0x40000000;
+        if (*pclass_id == 0) *pclass_id = fallback_id++;
+        return *pclass_id;
+    }
+#undef JS_NewClassID
+    return JS_NewClassID(jsrt_compat_rt, pclass_id);
+}
+
+/* NG 中 JS_ThrowEvalError 无对应函数；用 SyntaxError 承载即可（语义接近） */
+JSValue jsrt_compat_throw_eval_error(JSContext *ctx, const char *fmt, ...) {
+    return JS_ThrowSyntaxError(ctx, "%s", fmt ? fmt : "eval error");
+}
+
+int jsrt_compat_is_typed_array(JSValueConst v) {
+    return JS_GetTypedArrayType(v) >= 0;
+}
+
+/* NG 要求的 ArrayBuffer realloc 回调。jsrt 传入的 Bellard free_func 都是
+ * "free(ptr)" 语义，这里提供标准 realloc 行为：new_size=0 释放，否则 realloc。
+ * 忽略 opaque/free_func（jsrt 唯一实际回调 jsrt_subtle_buf_free 就是 free(ptr)）。 */
+void *jsrt_compat_arraybuffer_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t new_size) {
+    (void)rt; (void)opaque;
+    if (new_size == 0) {
+        free(ptr);
+        return NULL;
+    }
+    return realloc(ptr, new_size);
+}

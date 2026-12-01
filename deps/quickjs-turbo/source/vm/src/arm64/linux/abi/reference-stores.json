@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "target": "Linux AArch64 LE LP64/glibc/GCC",
+  "source_owners": {
+    "tools/arm64/workers/reference_stores.py": "9a34ca8dd3a228e51c7787f5b8e7b18ed479016fdcc4f04692aeb61a24d1dabf",
+    "src/common/call/quickjs-interpreter-loop.inc": "008dff05decf1449550fb9410e4c36ed6027347a8774ceda827c6409bf040e2f",
+    "src/common/call/interpreter-context-types.inc": "d06023f6c75af07582cb92c09c842575fa6e8f5a7d3e0d95f648220ab6078b31",
+    "src/common/call/quickjs-interpreter-ops.inc": "5fb020fbb4bbcae548c005295f8254bb697fbafc67beefe45c8e98e72b4df02c",
+    "asm/arm64/common/register-reference-stores.inc": "b2037f07240a6e3105a7bbf26b942d00777ac9409c038f988ddf9a043d3e59a5",
+    "asm/arm64/common/register-slots.inc": "17ff18c9959ddddccd8fec030f8ab29c4066141d612db2d7e0c44a706c9f1cc0",
+    "asm/arm64/common/register-property-hints.inc": "28a79ad79fa55ef14a8179c914471c50062cead87ea4c2b7a4270fe73d2f8d73",
+    "asm/arm64/common/register-property-ic.inc": "296d068c36e2bed5d9af98f9aedf931b2af8236af2017ac8006014af786af997"
+  },
+  "semantics": "Original GNU incoming-value ownership and finalizer protocol;actual compiler JSValue Free witness reused;generic writable own hash retains original GNU referenced-old fallback",
+  "frame_growth": 0,
+  "state_growth": 0,
+  "new_runtime_fields": 0,
+  "extra_strong_roots": 0,
+  "hardware_performance_qualified": false
+}

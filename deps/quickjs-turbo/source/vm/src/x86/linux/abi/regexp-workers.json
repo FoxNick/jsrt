@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "owners": {
+    "tools/x86/common/codegen/regexp.py": "d1306f34eb6de4d0e19a9ed0352ebf330c02c56f009cddf8599e439a8b3402f7",
+    "tools/x86/common/codegen/regexp_split.py": "21e6c79f0b0a70800cd1236ef09a1dbd1660b1b3a82141a0372b9f15ffcfacbf",
+    "tools/common/backports/regexp_test.py": "93346d31787775ddba2aaefe26089016df26aa5f2bf6c4e2ed76d1a9aed48bdd",
+    "src/common/regexp/exec.inc": "62caf9c39d38daee0892f4ffb6702a2ad060fed239fb95a00ebb6bcc38da7d98",
+    "src/common/regexp/regexp-header.h": "145a5f7e7c67d8bbad60178e0aa5214c86bc51b1c343a9733e5c8aef638d60c7",
+    "src/common/regexp/test.inc": "64599311c5a0ef357e496a07859e7f9ed0c9dea139557cf796a82201e11070c9",
+    "src/common/regexp/split.inc": "fdce7a627939851ad81e617f7ce248534e6d99691e68fa8e4d8985aee7baac29",
+    "src/common/regexp/replace-empty.inc": "b6a15ba400fc728bcee6f7311ae226d6d79ee312ecf739bf4922770b9c161a34",
+    "src/common/regexp/flag-atoms.inc": "2c38453ceb555026ecbf83eacc254cbc03979dce184ef866f042812493f463d0",
+    "src/x86/win64/common/quickjs-regexp-replace.inc": "0af0f839daac222a35fb34931d71fedd4f5c034f92e5e59d30f953b04899350e",
+    "src/x86/win64/common/quickjs-regexp-flags.inc": "55f1def67125d1be9ff1303e976a26983b71dd5be2fff3de694be2bea276a28f"
+  },
+  "pinned_core_sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+  "private_types": "Actual complete Linux GCC core TU;no duplicated structs/private ABI guessing",
+  "shared_exec_identity": "Preserve original js_regexp_exec and test C-overlay identities",
+  "callback": "Actual seven-argument SysV JS_CallInternal;owned copied argv",
+  "frame_growth": 0,
+  "state_growth": 0,
+  "new_strong_roots": 0
+}

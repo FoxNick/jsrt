@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "status": "reviewed-source-algorithms-pending-Linux-qualification",
+  "owners": {
+    "tools/x86/common/codegen/iterator.py": "e1794224dbfae442cfc410cd14ae25fe70f03dbfbf20687edb52628da0398e9a",
+    "tools/x86/common/codegen/iterator-fast.py": "e338665df4448f7d57391cd6239d89336d76331e6beb89632b1e06c6dd229b56",
+    "tools/x86/common/codegen/iterator-slow.py": "eb2a9477e60b1105ae4ef2cb8ec8d9f2f401ed3e3807f8ecabcb66d59ae6d3bc",
+    "tools/x86/common/codegen/iterator-checkpoint.py": "e1295e831f03c0e8872aa289cbf6fd50d7e9e46fc9e7dec432a7c827188b236c",
+    "tools/x86/common/codegen/varargs.py": "8fb167966c593b027543cd5265fd58bc2822a5ee093f5a3ae040cc05b17be0ae"
+  },
+  "metadata": "Existing combined tail byte after pc2line_len;prefix leaf/argument byte untouched",
+  "metadata_bits": {
+    "extended": 1,
+    "varargs": 2,
+    "array_enabled": 4,
+    "array_initialized": 8,
+    "slow_array_enabled": 16,
+    "slow_array_initialized": 32,
+    "js_next_enabled": 64,
+    "js_next_initialized": 128
+  },
+  "ABI": "Actual Linux compiler types;SysV state-only int;ELF compiler unwind;no PE metadata"
+}

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "target": "Linux AArch64 LE LP64/glibc/GCC",
+  "source_owners": {
+    "tools/common/elf/constructors_c.py": "c8d8a35869ece0e4a90b67d2637a458e3772d9b81a4eecc4ce6256c509b9a935",
+    "tools/common/elf/forwarding_c.py": "e9f25448e9748e64f8b7cf563194491fc7fd4361291267ecea7fec3dff06788e",
+    "tools/common/c_extract/construct_continuation_c.py": "167d6c501e8379c6947301d3ad0827d6463877b72bb838a6f74a646849f2cc7f",
+    "tools/common/c_extract/iterator_c.py": "0554c241dc5c6214a70ba221b6f30ae106bb125403b1b9891488e4bf400cd679",
+    "tools/common/c_extract/varargs_c.py": "88bf454180cf5b59818c8d8967d70a441b976f73b03675e9ffc32bc974a5e144",
+    "tools/common/c_extract/generate_slow_c.py": "38b45e0e1e44a4490062a5524cef037ca86a0ecc9a42152581ce9a368a729ad1",
+    "src/common/call/interpreter-retained-context.inc": "51979d33863b5715a5904dd0d94cba5e98fd5618e495295bb0b2ed9753e59c73",
+    "src/common/call/interpreter-context-types.inc": "d06023f6c75af07582cb92c09c842575fa6e8f5a7d3e0d95f648220ab6078b31",
+    "src/common/call/interpreter-slow-host.inc": "9ff6491b530105e0f3025d768fb280a49481f5fbd9d3627a8bfdb672660b3853",
+    "src/common/call/quickjs-interpreter-loop.inc": "008dff05decf1449550fb9410e4c36ed6027347a8774ceda827c6409bf040e2f",
+    "src/common/call/quickjs-interpreter-ops.inc": "5fb020fbb4bbcae548c005295f8254bb697fbafc67beefe45c8e98e72b4df02c",
+    "src/common/kernel/construct.inc": "c9e65be7e5d6205bd2ccd71a4ba866958decf0c085c02d2f1cb8e840d09cac3e",
+    "asm/arm64/common/register-constructors.inc": "eb880110a95ee72da9fd0ca5b71b46e5e483065109011844a71655ddc4470cd0",
+    "tools/common/backports/bellard_backports.py": "860234dff82c93a22f83586b6e013d1a32e0a4357fc8742086fb58690eb68f80",
+    "tools/common/c_extract/slow_direct_c.py": "f0e59a9f9d758221a8ddf8aff3d35a06d474d2614ef7cf1851c41cabb8d8cf5e",
+    "tools/common/c_extract/call_forward_c.py": "04acb7c0a43daef064cf5831b1b583e04756c5a77cc167335c34c7c159bde57f"
+  },
+  "scope": "Complete ordinary root3 construction/return and original complete catch/iterator/append/apply cleanup dependency",
+  "native_iterator_apply_checkpoint_family_complete": false,
+  "new_frame_fields": 0,
+  "new_state_fields": 0,
+  "new_runtime_fields": 0,
+  "hardware_performance_qualified": false
+}

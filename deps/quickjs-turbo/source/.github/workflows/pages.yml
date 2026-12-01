@@ -1,0 +1,52 @@
+name: Deploy Perf Site to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "README.md"
+      - "perf-site/**"
+      - "vm/docs/architecture/common/PRODUCT-BASELINE.txt"
+      - "vm/VERSION"
+      - "vm/docs/benchmarks/**"
+      - "vm/docs/architecture/x86/linux/BENCHMARK-*.md"
+      - "vm/docs/architecture/x86/linux/benchmarks/*-peers.json"
+      - "vm/ci/check_release_peers.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build perf-site artifact
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check release peer measurements
+        run: python3 vm/ci/check_release_peers.py
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: perf-site
+
+  deploy:
+    name: Deploy perf-site
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

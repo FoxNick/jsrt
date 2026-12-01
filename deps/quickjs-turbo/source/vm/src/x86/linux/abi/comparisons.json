@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "owners": {
+    "asm/x86/win64/mingw64/mingw-loose.S": "8d965394375c9fae68d8f686a0dc22d8c86e53d2ace760fd87736dbefe91948b",
+    "asm/x86/win64/mingw64/mingw-strict.S": "37d8603b1f00484746d488143e6ab2705bf1fcaaa339d6d30f70f46879bf2225",
+    "asm/x86/win64/common/strict_body.inc": "6bf6d4d5b709d2f253c405756772ed3bc919e48c2f76f259d8f85545894b1474",
+    "asm/x86/win64/common/strict_reference.inc": "3ff8ad76a8f7a18ab90c8f1d9be472be1310d9ff58b7ff05ee44c72b99e9a352",
+    "asm/x86/win64/common/strict_identity.inc": "014432911a3db1445a00cf4d8b1c5d93877c7d9a8ca21b5e26173a7943c8fd1e",
+    "src/common/value/loose_control.inc": "a745c1af37af6eb690d26053f91d223e19ef0ae3d19011ab14c807638f143ae9",
+    "src/common/call/reference-config.inc": "cb82244dd9e6840b9d16ffdbc8f379b1053dcfdcc5c39fbed01310b9500f9c78"
+  },
+  "string_bits": {
+    "JSString.len": [
+      [
+        0,
+        1
+      ]
+    ],
+    "JSString.is_wide_char": [
+      [
+        3,
+        128
+      ]
+    ],
+    "JSString.hash": [
+      [
+        4,
+        1
+      ]
+    ],
+    "JSString.kind": [
+      [
+        7,
+        16
+      ]
+    ]
+  },
+  "profile": "Actual inline-header JSValue16/string24/SysV;shared private VM registers;no guessed C clone ABI",
+  "frame_growth": 0,
+  "state_growth": 0,
+  "new_strong_roots": 0,
+  "pinned_core_sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+  "retained_strict_slow_sha256": "bf460cd0a834f1ef64d1078f6baa85518c367c0d5b94ce1c937d27fee505a70c"
+}

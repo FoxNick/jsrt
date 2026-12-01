@@ -1,0 +1,317 @@
+{
+  "schema": 1,
+  "digest": "sha256 after CRLF to LF normalization",
+  "files": {
+    "quickjs.c": {
+      "sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+      "reason": "pinned upstream source"
+    },
+    "quickjs.h": {
+      "sha256": "50689b8d0ef5eedcbb8513a45d1a5fd56c81c124148b79af991abf394df3024a",
+      "reason": "pinned upstream source"
+    },
+    "quickjs-opcode.h": {
+      "sha256": "0054b0c45fd091afa308c3fb93b5862e0b071235918d3d73e413d23fce388bbc",
+      "reason": "pinned upstream source"
+    },
+    "quickjs-atom.h": {
+      "sha256": "8045b870825a43ecdb50692aac7ad21b43139b288df466ca5f7b780bde4ac13f",
+      "reason": "pinned upstream source"
+    },
+    "quickjs-c-atomics.h": {
+      "sha256": "29883c742a5c512278fce54d19b1b9af949006e1d7dfc9ffa2e0946b184d8c5c",
+      "reason": "pinned upstream source"
+    },
+    "cutils.h": {
+      "sha256": "dffec8bea17f08108da5a91c1178804754698bbbb6202dc100268e78e8c5b770",
+      "reason": "pinned upstream source"
+    },
+    "list.h": {
+      "sha256": "cb6e24e8ee54bccdd66234fe54cd702d1160b9841db2b9b9adeb5003afe301d5",
+      "reason": "pinned upstream source"
+    },
+    "dtoa.c": {
+      "sha256": "a8d2cf2d04db406e0c16acdd95ab0e709d309902865722f41dac07a1ba5676af",
+      "reason": "pinned upstream source"
+    },
+    "dtoa.h": {
+      "sha256": "1c4a4540c0038632c8a4c225472fbc21bd476fb35c4da4a857a11965b58231b9",
+      "reason": "pinned upstream source"
+    },
+    "libregexp.c": {
+      "sha256": "af13e996abb1767fe0cdfda123c45b811d53688d403a2ac47142e97bf79f1fae",
+      "reason": "pinned upstream source"
+    },
+    "libregexp.h": {
+      "sha256": "53ff95a038f7001b752c455d195d998e2955f0ae4ed62a002c13eca798db3ceb",
+      "reason": "pinned upstream source"
+    },
+    "libregexp-opcode.h": {
+      "sha256": "2a98d646089f3a72f25480116297c5fdb5b28fd9f815447273951f4ade4a115e",
+      "reason": "pinned upstream source"
+    },
+    "libunicode.c": {
+      "sha256": "c4724e77ec5f122373d2635b6d481cfb5d96024a38453a54a0830007c4b5f3c9",
+      "reason": "pinned upstream source"
+    },
+    "libunicode.h": {
+      "sha256": "ad13f66aaea3fab1616e84b9c048f2a315e1bdbab628b966617a7a3e55bcba2b",
+      "reason": "pinned upstream source"
+    },
+    "libunicode-table.h": {
+      "sha256": "5840a921ac11664b505ee37b1219f518fff2a04972fe848b4bdf1e85c5a0bd83",
+      "reason": "pinned upstream source"
+    },
+    "quickjs-libc.c": {
+      "sha256": "60b8af33a1404a842f00de2ccf70d97ebc9a789bdcbe075a6c01b4df47c081a6",
+      "reason": "pinned upstream source"
+    },
+    "quickjs-libc.h": {
+      "sha256": "55c6b4504124941903fc09c35aecedddb88fa45c27d5e62c65962bb670ae17d1",
+      "reason": "pinned upstream source"
+    },
+    "qjs.c": {
+      "sha256": "ed4ad1b1cff7411f73c98855bddf383bf040bcf79dc950b32b17c1a8edda3a7c",
+      "reason": "pinned upstream source"
+    },
+    "qjsc.c": {
+      "sha256": "0d8ce14fce606a87bbdf9521badd2147c12a1ad5961510fec9e69a3292e59a47",
+      "reason": "pinned upstream source"
+    },
+    "src/common/call/quickjs-interpreter-bigint.inc": {
+      "sha256": "f54dcb598b6339481a10d1a85d2572583881dfcf6bdb67d040d067f1b78492aa",
+      "reason": "source-text generator input; formatting changes exact extraction contracts"
+    },
+    "src/common/call/quickjs-interpreter-dispatch.inc": {
+      "sha256": "838a0867b32a6a5b25ff9649dab3042c89167a0676fd014cac93170f7c9deee8",
+      "reason": "source-text generator input; formatting changes exact extraction contracts"
+    },
+    "src/common/call/quickjs-interpreter-opcodes.h": {
+      "sha256": "1c6dbed2d812ce0b1c3450e9c4ed999e248ed73bedacaba59bda3451f95f75c4",
+      "reason": "source-text generator input; formatting changes exact extraction contracts"
+    },
+    "src/common/call/quickjs-interpreter-ops.inc": {
+      "sha256": "5fb020fbb4bbcae548c005295f8254bb697fbafc67beefe45c8e98e72b4df02c",
+      "reason": "source-text generator input; formatting changes exact extraction contracts"
+    },
+    "src/common/call/quickjs-interpreter-shared-host.inc": {
+      "sha256": "2e0f8725a1f8ddf922f8eee8dcefc85c3c03b1ce247d041252a145730ba6f6fe",
+      "reason": "source-text generator input; formatting changes exact extraction contracts"
+    },
+    "src/common/wire/wire.c": {
+      "sha256": "f147d6f5b85dea7803034b8ffaba15987adb00eb305bd755762462e9f2de1536",
+      "reason": "source-text generator input; formatting changes exact extraction contracts"
+    },
+    "src/common/regexp/unicode/regexp-casefold-data.h": {
+      "sha256": "d4a5c932cdeac28b03bd8da4a2bd66c4f3f122d4570f8abd94e3157535cd8283",
+      "reason": "generator output or extracted source"
+    },
+    "src/common/regexp/unicode/libunicode.c": {
+      "sha256": "c4724e77ec5f122373d2635b6d481cfb5d96024a38453a54a0830007c4b5f3c9",
+      "reason": "pinned private upstream Unicode snapshot"
+    },
+    "src/common/regexp/unicode/libunicode.h": {
+      "sha256": "ad13f66aaea3fab1616e84b9c048f2a315e1bdbab628b966617a7a3e55bcba2b",
+      "reason": "pinned private upstream Unicode snapshot"
+    },
+    "src/common/regexp/unicode/libunicode-table.h": {
+      "sha256": "5840a921ac11664b505ee37b1219f518fff2a04972fe848b4bdf1e85c5a0bd83",
+      "reason": "pinned private upstream Unicode snapshot"
+    },
+    "gen/function_source.c": {
+      "sha256": "43d8b5887f1d28a4dfd0fe33bc82d29094e3c467c5b36942664b05d36f771767",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "gen/hello.c": {
+      "sha256": "3a2b4477964a562cb4981729b3d83383cd0b8280912862dcaa3e787405402a88",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "gen/hello_module.c": {
+      "sha256": "27c77ac77401ea2f28f01047b7b802c24747de643e92fb80480106cf32a0d1ca",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "gen/repl.c": {
+      "sha256": "1ce1428e5505d976fbdefebed75a6d7b708bef9d75a5df30abe25afea13358f7",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "gen/standalone.c": {
+      "sha256": "7f7fda0b1d075ea8e0ae228cfd272d7a7e3fc7a60d4f0467c1303e7793ea8023",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "gen/test_fib.c": {
+      "sha256": "1fb11d159f63ceac9c54beecbc7e8fcb49861d35ed6a78323520af89ad3f8b1b",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "builtin-array-fromasync.h": {
+      "sha256": "d313ac1e47eaa08f39b2cb0929a512d88e492906c400f650e141d00b79faa905",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "builtin-iterator-zip-keyed.h": {
+      "sha256": "5b015a8063088987f0fb19357c9da5ec44a7197493fdbb23740fde8f470049a4",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "builtin-iterator-zip.h": {
+      "sha256": "54834b615ddc59541515a7aa6d2c66fbfbf3213608f52e463d2469d63d395465",
+      "reason": "compiled JavaScript snapshot"
+    },
+    "src/common/array/copy-grow.inc": {
+      "sha256": "640f712e1b17382ed18ca441e1d785f86a8b60c96d5b0c9bceb04bed55c6359b",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/array/length.inc": {
+      "sha256": "759d02a98a708673edea5859357194c04da28d41ecddfd6bb4fe72e5fefb6382",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/call/quickjs-interpreter-prepared-entry.inc": {
+      "sha256": "9f059fa55cf0e54b854574a2f69a09b272444dccb5704b55a4b8d9d2822138f3",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/json/json_parser.inc": {
+      "sha256": "f5f7949be51fa3cf31cd2b97540420e5825a2a678d894ee10bb15731081ea982",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/json/json_values.inc": {
+      "sha256": "1e5086d15e6e4827c03603ff32eebf31d9c6e7a6f528a1796b12bf0cd84566e0",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/string/concat-rope.inc": {
+      "sha256": "a24af910ddcd08b49e5a6541c4793a8de7f3564b49401bddc5b145ab4d8c0ce3",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/string/local-rope-append.inc": {
+      "sha256": "17d9554d4a919c922b3b4863ae65e3c6cbbe2ae801da80bfefa37918468b6925",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/value/loose_control.inc": {
+      "sha256": "a745c1af37af6eb690d26053f91d223e19ef0ae3d19011ab14c807638f143ae9",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/wire/regexp_wire.inc": {
+      "sha256": "c8e76e79c2bb12396aaf864b9154d7a983fdf8252d32831ba57ec91bf1302a39",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/x86/common/string-to-number.c": {
+      "sha256": "fb04516c17269489a9e6df88fd6cefd95448370bdef50f3fdc0c529b01b8ea26",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/call/interpreter-bytecode-metadata.inc": {
+      "sha256": "a7b8646b455823b4cfd566e93131928259ec087e39caa1d2fd4f3264e8c5fb68",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/call/interpreter-context-types.inc": {
+      "sha256": "d06023f6c75af07582cb92c09c842575fa6e8f5a7d3e0d95f648220ab6078b31",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/call/interpreter-retained-context.inc": {
+      "sha256": "51979d33863b5715a5904dd0d94cba5e98fd5618e495295bb0b2ed9753e59c73",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/call/quickjs-interpreter-loop.inc": {
+      "sha256": "008dff05decf1449550fb9410e4c36ed6027347a8774ceda827c6409bf040e2f",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/x86/win64/common/quickjs-interpreter-number-property.inc": {
+      "sha256": "ebdacc6699d09761299be66726886a29f10469b2e192d8cb6b5e7801610352b9",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/x86/win64/common/quickjs-interpreter-proto-load.inc": {
+      "sha256": "119ac89dda95850091e6026fac3f3e2db6e2c4efcee8f3aca334dd03f94b5797",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/x86/win64/common/quickjs-interpreter-proto-persistent.inc": {
+      "sha256": "9781c26444bfa63b61d08686bee78762bdc620c3a6e30e5ea999905ebe9dcc5b",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/x86/win64/common/quickjs-regexp-flags.inc": {
+      "sha256": "55f1def67125d1be9ff1303e976a26983b71dd5be2fff3de694be2bea276a28f",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/x86/win64/common/quickjs-regexp-replace.inc": {
+      "sha256": "0af0f839daac222a35fb34931d71fedd4f5c034f92e5e59d30f953b04899350e",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/call/cvm-native-segment-opcodes.inc": {
+      "sha256": "6c5ee8d0622a2665318e69a5d56dc79263048b9c5717c012b9c5a2e24524fac0",
+      "reason": "Generated canonical opcode catalog; regenerate and verify with tools/common/backports/cvm_segments_c.py --source-root . --check"
+    },
+    "src/common/kernel/cached-sort.inc": {
+      "sha256": "a25080809ea8cdec102e687c1106c743937a9c9069b3d1e543052e13c6ae07b8",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/json-callback.inc": {
+      "sha256": "7d81868aa338a85cd43a306924d5ebf1ebd2916f2a0136ec32b81761c13f768e",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/json.inc": {
+      "sha256": "0a809ff801594f8bc1c0cc74268d02901c768bd29f214bdbc1e0059d8048fa5e",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/number-property.inc": {
+      "sha256": "3a47e0faba61174808ed458551a1f9bdc31e12de91337d1a3918ad4d7c0972ec",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/prepared-callback.inc": {
+      "sha256": "e2a5b646169416e8496b2e0fbcba95ac16a7b905e12a1d1d7ab1338d9e536d8e",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/proto-load.inc": {
+      "sha256": "0a413d22e9a0dd9c8fb1a2609671d05b11d89d81cf73c57e3010ec2cb9c446aa",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/proto-persistent.inc": {
+      "sha256": "c7fd61e147b3dcb171c7f6ee6eb0d967632587dd871502239697d4cfcce9a821",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/regexp-flags.inc": {
+      "sha256": "55f1def67125d1be9ff1303e976a26983b71dd5be2fff3de694be2bea276a28f",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/regexp-replace.inc": {
+      "sha256": "0af0f839daac222a35fb34931d71fedd4f5c034f92e5e59d30f953b04899350e",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/slice-native.inc": {
+      "sha256": "50943c189498d2cb31c8cd9a38cecfea1a7beb73e90902dad53e3db0edf9547e",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/string-control.inc": {
+      "sha256": "bfa25ca4d3f8e0a1ab50c5eae32fe0b5e588737deeae04e8f47577ce2c997491",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    },
+    "src/common/kernel/string-to-number.c": {
+      "sha256": "1e5e611095d438ed6f1cfad4aa46dac9475119eed1b6116a56966bed44212855",
+      "reason": "handwritten source-text generator input; hash-protected and format-checked",
+      "format_check": true
+    }
+  }
+}
