@@ -8,6 +8,48 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from common.paths import source_file
 
+# Literal constants baked into assembly emitters that are NOT routed through the
+# QJS_ABI_* macros. Each must match the measurement or a silent offset drift
+# reaches the binary (a wrong JSFrame.bytecode pointer or a wrong shape hash
+# chain walk crashes or misreads instead of failing the build).
+ASM_LITERAL_FRAME_BYTECODE = 80  # [rbp+80] = offsetof(JSFrame, bytecode) = sizeof(JSStackFrame) + tail padding(0)
+ASM_LITERAL_SHAPE_FLAGS_SHIFT = 26  # JSShapeProperty.hash_next:26 / flags:6
+ASM_LITERAL_TMASK_GLOBAL = 3221225472  # JS_PROP_TMASK << 26 (child-leaf / proto-load probes)
+
+
+def validate_codegen_assumptions(layout):
+    """Reject generation when an emitter's literal constant no longer matches the measurement."""
+    sizes = layout.get("sizes", {})
+    bits = layout.get("bits", {})
+    consts = layout.get("constants", {})
+    problems = []
+    if sizes.get("JSStackFrame") != ASM_LITERAL_FRAME_BYTECODE:
+        problems.append(
+            "sizeof(JSStackFrame)=%r but emitters read JSFrame.bytecode at [rbp+%d]"
+            % (sizes.get("JSStackFrame"), ASM_LITERAL_FRAME_BYTECODE)
+        )
+    flags = bits.get("JSShapeProperty.flags")
+    flags_start = None
+    if flags and len(flags) == 1:
+        byte, mask = flags[0]
+        if mask and (mask & (mask - 1)) == 0:  # single starting bit
+            flags_start = byte * 8 + mask.bit_length() - 1
+    if flags_start != ASM_LITERAL_SHAPE_FLAGS_SHIFT:
+        problems.append(
+            "JSShapeProperty.flags starts at bit %r but emitters hardcode shift %d / mask 67108863"
+            % (flags_start, ASM_LITERAL_SHAPE_FLAGS_SHIFT)
+        )
+    if (consts.get("JS_PROP_TMASK", -1) << ASM_LITERAL_SHAPE_FLAGS_SHIFT) != ASM_LITERAL_TMASK_GLOBAL:
+        problems.append(
+            "JS_PROP_TMASK<<%d != %d (literal TMASK probe in child-leaf/proto-load)"
+            % (ASM_LITERAL_SHAPE_FLAGS_SHIFT, ASM_LITERAL_TMASK_GLOBAL)
+        )
+    if problems:
+        raise ValueError(
+            "Assembly literal constants no longer match the measured ABI: " + "; ".join(problems)
+        )
+    return layout
+
 
 def validate_measured_override(source, layout):
     """An explicit Linux measurement is separate from the Win64 catalogue."""
@@ -44,7 +86,7 @@ def validate_measured_override(source, layout):
     )
     if not valid_ref_model:
         raise ValueError("Review reference-count model before native generation")
-    return layout
+    return validate_codegen_assumptions(layout)
 
 
 def write_if_changed(path, text):
@@ -68,7 +110,7 @@ def load(source):
         raise ValueError(
             "No unique measured private ABI for this quickjs.c; compile both layout probes and review the port"
         )
-    return matches[0]
+    return validate_codegen_assumptions(matches[0])
 
 
 def constants(layout):

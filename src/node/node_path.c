@@ -99,6 +99,15 @@ static char* normalize_path(const char* path) {
       continue;
     }
 
+#ifdef _WIN32
+    /* strtok splits "Z:\foo" into "Z:" and "foo"; drive prefix is emitted
+     * separately below, so skip the duplicate drive token here. */
+    if (is_drive_path && strcmp(token, drive_prefix) == 0) {
+      token = strtok(NULL, PATH_SEPARATOR_STR);
+      continue;
+    }
+#endif
+
     if (strcmp(token, "..") == 0) {
       // .. segment - go up one directory
       if (segment_count > 0 && strcmp(segments[segment_count - 1], "..") != 0) {

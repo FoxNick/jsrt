@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/utsname.h>
 #include <unistd.h>
+#endif
 
 // Navigator implementation for WinterTC compliance
 // Per WinterTC spec: globalThis.navigator.userAgent must be provided
@@ -124,6 +126,8 @@ static const char* jsrt_navigator_get_platform(void) {
   return "Linux x86_64";
 #elif defined(__APPLE__)
   return "MacIntel";
+#elif defined(_WIN32)
+  return "Win32";
 #else
   return "Linux x86_64";
 #endif

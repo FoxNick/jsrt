@@ -940,6 +940,13 @@ _Static_assert(sizeof(double)==8 && FLT_RADIX==2 && DBL_MANT_DIG==53 && DBL_MAX_
 #include "src/common/value/arithmetic.inc"
 #include "src/common/call/interpreter-slow-host-declare.inc"
 static int JS_FrameAArch64Run(struct JSFrameRegisterState *);
+"""
+        + (
+            "#define QJS_AARCH64_OBJ_STRING_KEY_FAST 1\n"
+            if strings_enabled
+            else "/* o[k] native string-key fast path: string workers off. */\n"
+        )
+        + """
 #include "interpreter-aarch64-loop.h"
 #include "interpreter-aarch64-admission.h"
 #include "interpreter-aarch64-shared.h"

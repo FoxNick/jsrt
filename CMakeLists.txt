@@ -135,6 +135,11 @@ include_directories(src ${QJS_TURBO_INC} deps/libuv/include deps/libuv/src deps/
 # 让所有 C/C++ 翻译单元在 quickjs.h 之后自动获得 API 兼容映射（Bellard -> NG 命名）
 add_definitions(-include quickjs-compat.h)
 
+# Windows/MinGW: 强制注入 POSIX shim（strndup/readlink/strnlen），仅 WIN32
+if(WIN32)
+    add_definitions(-include win32_compat.h)
+endif()
+
 # Read jsrt version from VERSION file
 file(STRINGS VERSION JSRT_VERSION)
 
@@ -143,10 +148,14 @@ set(QUICKJS_VERSION "0.17.0+turbo")
 message(STATUS "QUICKJS_VERSION: '${QUICKJS_VERSION}' (QuickJS-Turbo / NG)")
 
 # 选择预编译库：Android 用 arm64，其余按本机架构
-if(ANDROID)
-    set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/arm64/libqjs.a")
-else()
-    set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/x86_64/libqjs.a")
+# 允许通过 -DQJS_TURBO_LIB=<path> 显式覆盖，用于 linux arm64 / android x86_64 /
+# win64 等默认映射无法覆盖的平台。默认值保持不变，不影响既有构建。
+if(NOT DEFINED QJS_TURBO_LIB OR QJS_TURBO_LIB STREQUAL "")
+    if(ANDROID)
+        set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/arm64/libqjs.a")
+    else()
+        set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/x86_64/libqjs.a")
+    endif()
 endif()
 if(NOT EXISTS "${QJS_TURBO_LIB}")
     message(FATAL_ERROR "QuickJS-Turbo prebuilt library missing: ${QJS_TURBO_LIB}")
@@ -557,7 +566,17 @@ if(JSRT_STATIC_OPENSSL)
     if(WIN32)
         # Windows-specific OpenSSL static linking
         message(STATUS "Looking for OpenSSL static libraries on Windows...")
-        
+
+        # 显式 BORINGSSL_ROOT 优先（MinGW 交叉编译 BoringSSL 场景，与其他平台一致）
+        if(BORINGSSL_ROOT AND EXISTS "${BORINGSSL_ROOT}/lib/libssl.a" AND EXISTS "${BORINGSSL_ROOT}/lib/libcrypto.a")
+            set(OPENSSL_LIBRARIES
+                "${BORINGSSL_ROOT}/lib/libssl.a"
+                "${BORINGSSL_ROOT}/lib/libcrypto.a"
+                ws2_32 crypt32 bcrypt)
+            set(OPENSSL_INCLUDE_DIRS "${BORINGSSL_ROOT}/include")
+            message(STATUS "Using BORINGSSL_ROOT for Windows: ${BORINGSSL_ROOT}")
+        endif()
+
         # Common MSYS2 OpenSSL installation paths
         set(OPENSSL_SEARCH_PATHS
             "C:/msys64/ucrt64/lib"
@@ -592,7 +611,10 @@ if(JSRT_STATIC_OPENSSL)
             NO_DEFAULT_PATH
         )
         
-        if(OPENSSL_CRYPTO_STATIC AND OPENSSL_SSL_STATIC AND OPENSSL_INCLUDE_DIR)
+        if(BORINGSSL_ROOT AND EXISTS "${BORINGSSL_ROOT}/lib/libssl.a")
+            # 已在上方通过 BORINGSSL_ROOT 显式设置，跳过 MSYS2 自动搜索
+            message(STATUS "Windows SSL (BORINGSSL_ROOT): ${OPENSSL_LIBRARIES}")
+        elseif(OPENSSL_CRYPTO_STATIC AND OPENSSL_SSL_STATIC AND OPENSSL_INCLUDE_DIR)
             set(OPENSSL_LIBRARIES ${OPENSSL_SSL_STATIC} ${OPENSSL_CRYPTO_STATIC})
             set(OPENSSL_INCLUDE_DIRS ${OPENSSL_INCLUDE_DIR})
             
@@ -619,7 +641,13 @@ if(JSRT_STATIC_OPENSSL)
         # For Android cross-compilation, use BoringSSL (Google's OpenSSL fork)
         # which is optimized for Android and smaller than OpenSSL.
         # BoringSSL is built separately with -O2 -flto=thin for Android arm64.
-        if(ANDROID)
+        # BORINGSSL_ROOT lets non-Android cross builds (e.g. linux arm64) reuse
+        # the same prebuilt static BoringSSL instead of host glibc OpenSSL.
+        if(ANDROID OR BORINGSSL_ROOT)
+            # Explicit BORINGSSL_ROOT takes precedence over OPENSSL_ROOT_DIR.
+            if(BORINGSSL_ROOT)
+                set(OPENSSL_ROOT_DIR "${BORINGSSL_ROOT}")
+            endif()
             # Default to BoringSSL install directory if not specified
             if(NOT OPENSSL_ROOT_DIR)
                 set(OPENSSL_ROOT_DIR "/data/user/work/boringssl-android" CACHE PATH "BoringSSL root directory")
@@ -789,7 +817,12 @@ elseif(ANDROID)
     # Android needs log library for logging; dl and m for dynamic linking and math
     # Note: android-posix-semaphore is not a real NDK library; POSIX semaphores
     # are provided by Bionic libc. libandroid is for JNI/Activity, not needed for standalone.
-    set(JSRT_PLATFORM_LIBS dl m log)
+    # 静态链接时 NDK 无 liblog.a，__android_log_* 由 libc.a 的 weak stub 提供，去掉 log
+    if(CMAKE_EXE_LINKER_FLAGS MATCHES "-static")
+        set(JSRT_PLATFORM_LIBS dl m)
+    else()
+        set(JSRT_PLATFORM_LIBS dl m log)
+    endif()
 else()
     # Linux and other Unix systems may need explicit dl and m linking
     # Note: libuv already links pthread on Unix systems, so we only add dl and m to avoid duplicates
@@ -880,10 +913,18 @@ list(APPEND JSRT_LINK_LIBS
 # __cxxabiv1 base-class typeinfo symbols referenced by BoringSSL). Must come
 # after --exclude-libs,ALL still allows internal resolution (hidden != undefined).
 if(ANDROID)
+    # 按 ANDROID_ABI 选择 C++ 运行时架构目录（arm64-v8a -> aarch64, x86_64 -> x86_64）
+    if(ANDROID_ABI STREQUAL "x86_64")
+        set(_jsrt_cxx_abi_dir "x86_64-linux-android")
+    elseif(ANDROID_ABI STREQUAL "armeabi-v7a" OR ANDROID_ABI STREQUAL "arm-linux-androideabi")
+        set(_jsrt_cxx_abi_dir "arm-linux-androideabi")
+    else()
+        set(_jsrt_cxx_abi_dir "aarch64-linux-android")
+    endif()
     list(APPEND JSRT_LINK_LIBS
-        ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/libc++_static.a
-        ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/libc++abi.a)
-    message(STATUS "Android: linking C++ static runtime (libc++_static + libc++abi) for BoringSSL")
+        ${CMAKE_SYSROOT}/usr/lib/${_jsrt_cxx_abi_dir}/libc++_static.a
+        ${CMAKE_SYSROOT}/usr/lib/${_jsrt_cxx_abi_dir}/libc++abi.a)
+    message(STATUS "Android: linking C++ static runtime (${_jsrt_cxx_abi_dir}) for BoringSSL")
 else()
     list(APPEND JSRT_LINK_LIBS stdc++)
     message(STATUS "Native: linking C++ runtime (libstdc++) for BoringSSL")
@@ -924,8 +965,17 @@ endif()
 target_compile_definitions(jsrt PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
 target_link_libraries(jsrt ${JSRT_LINK_LIBS})
 if(ANDROID)
-    target_link_options(jsrt PRIVATE -Wl,--wrap=free -Wl,--wrap=realloc)
-    message(STATUS "free_guard: --wrap=free --wrap=realloc enabled")
+    # 静态链接 x86_64 下 Bionic 无真实 TLS，free_guard 的返回地址捕获会崩溃；
+    # 提供 JSRT_FREE_GUARD=OFF 开关禁用 wrap（仅诊断用途，不影响运行时功能）
+    if(NOT DEFINED JSRT_FREE_GUARD)
+        set(JSRT_FREE_GUARD ON)
+    endif()
+    if(JSRT_FREE_GUARD)
+        target_link_options(jsrt PRIVATE -Wl,--wrap=free -Wl,--wrap=realloc)
+        message(STATUS "free_guard: --wrap=free --wrap=realloc enabled")
+    else()
+        message(STATUS "free_guard: DISABLED (JSRT_FREE_GUARD=OFF)")
+    endif()
 endif()
 
 # build jsrt tests using individual jsrt runs

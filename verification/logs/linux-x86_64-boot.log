@@ -1,0 +1,568 @@
+日志输出到控制台
+[drpyInject]DS/CAT源底层req实现 DS_REQ_LIB (0 fetch 1 axios): 0
+[getSandbox] Failed to import puppeteerHelper:Cannot resolve module 'puppeteer'
+[Terminal] node-pty load failed, terminal feature will be disabled. Failed to load native module: pty.node, checked: build/Release, build/Debug, prebuilds/linux-x64: Error: Failed to load module './prebuilds/linux-x64//pty.node': JSRT_READ_FILE_ERROR_FILE_NOT_FOUND
+[getSandbox] simplecc imported successfully
+[getSandbox] sqlite3 database imported successfully
+{"level":40,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"\"root\" path \"/workspace/five-platform-test/drpy-node/apps\" must exist"}
+{"level":40,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"\"root\" path \"/workspace/five-platform-test/drpy-node/json\" must exist"}
+{"level":40,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"CLIPBOARD_SECURITY_CODE is not set, API will be unprotected!"}
+[phpEnv] Verifying PHP executable: php
+[pluginManager] 准备启动所有插件...
+⚠️ PHP environment check failed. PHP features will be disabled.
+[phpEnv] Error details: spawn php ENOENT
+🚀 Server started in 87.03ms
+2026-12-02T15:32:30.894Z [INFO] 正在启动 Python 守护进程 [t4_daemon.py]...
+{"level":50,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"启动Python守护进程失败: must be called with new"}
+{"level":50,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"Python相关功能将不可用"}
+{"level":30,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"Server listening at http://[::]:5757"}
+{"level":30,"time":"2026-12-02 23:32:30","pid":28413,"hostname":"cubebox-","msg":"Server listening at http://[::]:57575"}
+🚀 服务器启动成功:
+📡 主服务 (端口 5757):
+  - Local: http://localhost:5757
+  - LAN:   http://169.254.68.6:5757
+🔌 WebSocket服务 (端口 57575):
+  - Local: http://localhost:57575
+  - LAN:   http://169.254.68.6:57575
+⚙️  系统信息:
+  - PLATFORM: linux x64
+  - VERSION:  v0.1.0
+Not running on Vercel!
+[JSRT-WARMUP] 后台预热开始，生成 index.json（首次全量加载源，请稍候）...
+sort_file: /workspace/five-platform-test/drpy-node/public/sub/order_common.example.html
+[isLoaded] Map 为空或未初始化
+开始生成ds的t4配置，jsDir:/workspace/five-platform-test/drpy-node/spider/js,源数量: 141
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/去读书[书].js fileSize:4.67 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/DJ音乐[听].js fileSize:1.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/光社漫画[画].js fileSize:3.22 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/夸克影视[盘].js fileSize:5.08 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/玖月影视.js fileSize:1.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/剧海影视[优].js fileSize:9.99 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/狗狗音乐[听].js fileSize:6.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/飞快TV[优].js fileSize:24.72 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/傻样[盘].js fileSize:18.96 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/多多[盘].js fileSize:18.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/六月听书[听].js fileSize:8.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/听友[听].js fileSize:8.98 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/音乐磁场[听].js fileSize:1.67 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/瓜子[优].js fileSize:12.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/美颜怪[擦].js fileSize:2.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/999片.js fileSize:2.04 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/欧哥[盘].js fileSize:18.49 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TG盘搜[搜].js fileSize:8.18 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/电影港[磁].js fileSize:7.68 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/央视大全[官].js fileSize:22.31 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/软鸭短剧[短].js fileSize:5.4 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/哔哩收藏[官].js fileSize:10.88 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱看机器人[虫].js fileSize:7.54 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/18av[密].js fileSize:794 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/樱花动漫[优].js fileSize:494 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/永乐视频[优].js fileSize:6.29 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TG搜[搜].js fileSize:8.09 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/荐片[优].js fileSize:10.31 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/追新影视[优].js fileSize:9.98 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/我的哔哩[官].js fileSize:11.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/木偶[盘].js fileSize:18.03 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/星芽短剧[短].js fileSize:6.37 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/飞牛影视.js fileSize:15.09 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/凤凰FM[听].js fileSize:3.54 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/酷爱漫画[画].js fileSize:4.08 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/百忙无果[官].js fileSize:8.32 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动作交互.js fileSize:5.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱壹帆.js fileSize:1.34 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/立播[盘].js fileSize:8.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/集百动漫[漫].js fileSize:3.77 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/嗷呜动漫[漫].js fileSize:3.72 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/设置中心.js fileSize:74.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/梨园行[戏].js fileSize:12.68 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/玩偶哥哥[盘].js fileSize:18.22 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/push_agent.js fileSize:26.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/百度盘[搜].js fileSize:5.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/漫神[画].js fileSize:5.16 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/黑料不打烊[密].js fileSize:8.78 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/采集之王[合].js fileSize:21.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/iptv.js fileSize:3.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动作测试新定标准版.js fileSize:24.25 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/非凡采集[采].js fileSize:329 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/3Q影视[优].js fileSize:9.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/七猫小说[书].js fileSize:7.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/博看听书[听].js fileSize:2.44 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/啊哈DJ[听].js fileSize:1.28 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/樱漫[漫].js fileSize:3.27 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/APP模板配置.js fileSize:4.71 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄漫画[画].js fileSize:4.39 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/米兔音乐[听].js fileSize:2.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/顶点小说[书].js fileSize:2.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/腾云驾雾[官].js fileSize:9.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/卫星影视.js fileSize:19.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/网盘[模板].js fileSize:24.03 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/蜻蜓FM[听].js fileSize:1.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/人人影视[优].js fileSize:6.42 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/直播转点播[合].js fileSize:19.29 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/16wMV[听].js fileSize:7.19 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/播客[听].js fileSize:2.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/优酷[官].js fileSize:13.19 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/西饭短剧[短].js fileSize:6.85 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/麻豆社[密].js fileSize:686 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/耐看点播[优].js fileSize:31.08 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/二小[盘].js fileSize:18.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/开眼.js fileSize:1.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/毒舌影视[优].js fileSize:2.51 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/短剧视频库.js fileSize:17.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/零度.js fileSize:11.05 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/webdav影视[盘].js fileSize:9.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动漫豆[漫].js fileSize:6.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TVB云播.js fileSize:3.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/Emby[优].js fileSize:11.46 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/粤漫之家[优].js fileSize:5.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/NT动漫[漫].js fileSize:18.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/55影视.js fileSize:15.29 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/奇珍异兽[官].js fileSize:10.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/包子漫画[画].js fileSize:3.96 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/兔小贝[儿].js fileSize:1.2 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/星辰影院[优].js fileSize:5.68 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/阅读助手[书].js fileSize:9.73 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/贝乐虎[儿].js fileSize:2.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TG频道.js fileSize:9.51 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/哔哩影视[官].js fileSize:13.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/webdav[盘].js fileSize:4.8 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/玩偶哥哥DM[盘].js fileSize:21.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/枫林影视.js fileSize:8.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/独播库[优].js fileSize:4.59 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/兄弟盘[搜].js fileSize:4.57 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/布谷音乐[听].js fileSize:2.82 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/热播影视[优].js fileSize:8.98 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/雷鲸小站[盘].js fileSize:4.03 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/努努书坊[书].js fileSize:4.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/泥视频[优].js fileSize:5.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/酷我听书[听].js fileSize:4.22 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/盘Ta[盘].js fileSize:6.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/漫画大全[画].js fileSize:3.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱推图[画].js fileSize:1.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱玩音乐[听].js fileSize:15.25 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/30wMV[听].js fileSize:16.73 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/夸克社[盘].js fileSize:8.53 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/ftp[盘].js fileSize:5.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/雪花电影[磁].js fileSize:5.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/凡客TV.js fileSize:7.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/短剧聚合[短].js fileSize:31.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/木兮[优].js fileSize:4.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/七味[优].js fileSize:28.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/草榴社区[密].js fileSize:5.78 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动漫啦[画].js fileSize:3.72 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/短剧网[盘].js fileSize:1.8 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱看高清.js fileSize:14.3 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/斗鱼直播弹幕[官].js fileSize:30.49 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/牛牛短剧[短].js fileSize:6.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/鬼片之家.js fileSize:4.38 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/七猫短剧[短].js fileSize:9.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/虎斑[盘].js fileSize:18.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/菜狗[官].js fileSize:9.94 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/360影视[官].js fileSize:5.96 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱动漫[漫].js fileSize:8.93 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄短剧[短].js fileSize:7.28 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄小说[书].js fileSize:17.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/至臻[盘].js fileSize:18.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄畅听[听].js fileSize:13.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/麦田影院.js fileSize:3.95 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/点歌欢唱[B].js fileSize:13.14 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/小苹果[优].js fileSize:8.04 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/php.js fileSize:1.93 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱看资源[盘].js fileSize:7.09 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/音乐聚合[听].js fileSize:8.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/网盘资源[搜].js fileSize:13.64 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/王子TV.js fileSize:7.95 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/麻雀视频[优].js fileSize:11.17 KB
+batchExecute completed with max_task: 2 and 141 successful tasks.
+开始生成dr2配置，dr2Dir:/workspace/five-platform-test/drpy-node/spider/js_dr2,源数量: 12, 启用模式: T3配置
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/爱看机器人[虫].js fileSize:12.33 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/丫丫电子书[书].js fileSize:2.27 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/百忙无果[官].js fileSize:9.27 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/可可影视[优].js fileSize:4.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/博看听书[听].js fileSize:1.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/爱上听书[听].js fileSize:1.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/零度.js fileSize:10.94 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/豆瓣[官].js fileSize:13.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/03影院[优].js fileSize:5.32 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/木兮[优].js fileSize:9.11 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/相声随身听[听].js fileSize:2.2 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/虎牙直播[官].js fileSize:14.72 KB
+batchExecute completed with max_task: 2 and 12 successful tasks.
+开始生成python的T3配置，pyDir:/workspace/five-platform-test/drpy-node/spider/py,源数量: 41
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/麦田影院.py fileSize:10.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/欣欣影视.py fileSize:6.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/猎手APP.py fileSize:11.2 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppYqk.py fileSize:11.67 KB
+<unknown>
+[HIPY-AppYqk] alias name: 橘子TV[Ayq](hipy),typeof _ext:object,_ext: {"host":"https://gapi0725.5p8jcjc.com/config.json,https://gapi0725.olrv5gz.com/config.json,https://gapi0725.mvljeat.com/config.json,https://jzapp-1318635097.cos.ap-shanghai.myqcloud.com/config.json,https://juzi-config-1360051343.cos.ap-shanghai.myqcloud.com/config.json","appId":"fea23e11fc1241409682880e15fb2851","appkey":"f384b87cc9ef41e4842dda977bae2c7f","udid":"bfc18c00-c866-46cb-8d7b-121c39b942d4","bundlerId":"com.voraguzzee.ts","source":"1003_default","version":"1.0.1","versionCode":1000}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/4K影视.py fileSize:5.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/独播库.py fileSize:7.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/哇哇APP.py fileSize:9.46 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppToV5.py fileSize:7 KB
+[HIPY-AppToV5] alias name: 番喜[ATV⁵](hipy),typeof _ext:string,_ext: http://118.89.203.120:8762
+[HIPY-AppToV5] alias name: 皮皮虾[ATV⁵](hipy),typeof _ext:string,_ext: http://38.55.237.41:8762
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppFox.py fileSize:8.23 KB
+[HIPY-AppFox] alias name: 麒麟[AFX](hipy),typeof _ext:string,_ext: https://qh.70qh.top
+[HIPY-AppFox] alias name: 粉象[AFX](hipy),typeof _ext:string,_ext: http://host1.sopython.top/host.json
+[HIPY-AppFox] alias name: TVB云播[AFX](hipy),typeof _ext:string,_ext: http://app.hktvyb.cc
+[HIPY-AppFox] alias name: 木瓜影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://www.yezitv.top/dtym.json"}
+[HIPY-AppFox] alias name: 花柳影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://nico.oiio.fun"}
+[HIPY-AppFox] alias name: 火猫影视[AFX](hipy),typeof _ext:object,_ext: {"host":"https://cunchu8.obs.cn-north-4.myhuaweicloud.com/config.json","parse":{"JL4K":"http://194.147.100.155:7891/?url="}}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/getapp3.4.2.py fileSize:13.26 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/资源管理.py fileSize:127.55 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/新浪资源.py fileSize:14.13 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/麻雀视频.py fileSize:9.75 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/爱瓜APP.py fileSize:6.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/兄弟影视.py fileSize:3.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppGet.py fileSize:12.79 KB
+[HIPY-AppGet] alias name: 魔方[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://snysw.xyz/mf4kzs327.txt","key":"1234567887654321"}
+[HIPY-AppGet] alias name: 茉莉[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://gitee.com/wmmoliill/wimg/raw/master/img/bk/9.txt","key":"88689667dce61725"}
+[HIPY-AppGet] alias name: 旗星[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://ys.qist.top","key":"2SWSPFxugBLPPOKo"}
+[HIPY-AppGet] alias name: 五八[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://dy.58ys.vip","key":"JEWibY1AgWF0V1xx"}
+[HIPY-AppGet] alias name: 玲珑[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://mac.555618.xyz","key":"#getapp@TMD@2025"}
+[HIPY-AppGet] alias name: OMOfun[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://app.omofun1.top","key":"66dc309cbeeca454"}
+[HIPY-AppGet] alias name: 丫丫动漫[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://tv.yy-fun.cc","key":"qkxnwkfjwpcnwycl"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppMuou.py fileSize:12.34 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppFei.py fileSize:4.39 KB
+[HIPY-AppFei] alias name: 呀哩4K[AF](hipy),typeof _ext:string,_ext: https://ysc.yy-fun.cc/feiapp
+[HIPY-AppFei] alias name: 森林动漫[AF](hipy),typeof _ext:string,_ext: https://ysa.yy-fun.cc/feiapp
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV2².py fileSize:3.67 KB
+[HIPY-AppV2²] alias name: 闪影[AV²](hipy),typeof _ext:string,_ext: http://38.47.213.61:41271
+[HIPY-AppV2²] alias name: 好震惊[AV²](hipy),typeof _ext:string,_ext: http://v.lnhaozhenjin.cn
+[HIPY-AppV2²] alias name: 剧下饭[AV²](hipy),typeof _ext:string,_ext: http://jxfmax.juxiafan.com
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/爱玩音乐[听].py fileSize:13.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV6.py fileSize:11.17 KB
+[HIPY-AppV6] alias name: 剧永久[AV⁶](hipy),typeof _ext:object,_ext: {"api":"http://yjyi.juyongjiu.com/icciu_api.php/v1.vod","datasignkey":"6QQNUsP3PkD2ajJCPCY8","apisignkey":"lvdoutv-1.0.0"}
+[HIPY-AppV6] alias name: 剧下饭[AV⁶](hipy),typeof _ext:string,_ext: http://jxfmax.juxiafan.com/icciu_api.php/v1.vod
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/看客TV.py fileSize:14.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/getapp3.4.4.py fileSize:14.9 KB
+[HIPY-getapp3.4.4] alias name: 云云[AG³](hipy),typeof _ext:object,_ext: {"host":"https://staraugust123456.oss-cn-hangzhou.aliyuncs.com/2.txt","datakey":"staraugust123456","api":2}
+[HIPY-getapp3.4.4] alias name: 鲸鱼影视[AG³](hipy),typeof _ext:object,_ext: {"host":"https://jingyu4k-1312635929.cos.ap-nanjing.myqcloud.com/1.json","datakey":"AAdgrdghjfgswerA","api":2}
+[HIPY-getapp3.4.4] alias name: 七月[AG³](hipy),typeof _ext:object,_ext: {"host":"https://99.jl8.top/1.txt","key":"xnybssspqtwotuwj"}
+[HIPY-getapp3.4.4] alias name: 掌上追剧[AG³](hipy),typeof _ext:object,_ext: {"host":"http://tvb.yy-fun.cc","key":"jcTz6Jda2aKrH8Tk"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/依赖测试.py fileSize:3.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/懒懒视频.py fileSize:5.13 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/新韩剧网.py fileSize:4.54 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/河马短剧.py fileSize:11.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/剧透社[盘].py fileSize:5.52 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/emby.py fileSize:16.29 KB
+[HIPY-emby] alias name: 小雅动漫[EM³](hipy),typeof _ext:object,_ext: {"server":"http://139.9.106.196:2345","username":"kid","password":""}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/4KVM.py fileSize:17.91 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/热播APP.py fileSize:6.11 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppHs.py fileSize:13.42 KB
+[HIPY-AppHs] alias name: 拾光视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jmzp.net.cn","app_id":"shiguang","deviceid":"","versionCode":"10000","UMENG_CHANNEL":"guan"}
+[HIPY-AppHs] alias name: 雪豹视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jszdzs.com","app_id":"xuebao","deviceid":"","versionCode":"21300","UMENG_CHANNEL":"share"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/动作代理测试.py fileSize:2.67 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppSk.py fileSize:8.2 KB
+[HIPY-AppSk] alias name: 即看影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://skyappdata-1321528676.cos.accelerate.myqcloud.com/4kapp/appipr.txt","key":"ygcnbckhcuvygdyb","iv":"4023892775143708"}
+[HIPY-AppSk] alias name: 看客联盟[AS](hipy),typeof _ext:object,_ext: {"host":"https://kankelm.cn:2024/appdomain.txt","key":"ygcnbcvybqqckwqy","iv":"1583560747143708"}
+[HIPY-AppSk] alias name: 2k动漫[AS](hipy),typeof _ext:object,_ext: {"host":"https://dmsk.oss-rg-china-mainland.aliyuncs.com/dmapp/dmapi.txt","key":"ygcnbcobcegtgigg","iv":"4058263969143708"}
+[HIPY-AppSk] alias name: Free影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://sk.xiaoyaoys.top/skkkkkkk.txt","key":"ygcnbcczduwydmrs","iv":"4672921073143708"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/爱听音乐[听].py fileSize:13.53 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV1.py fileSize:3.52 KB
+[HIPY-AppV1] alias name: 紫云[AV¹](hipy),typeof _ext:string,_ext: http://ziyuncms.feifan12.xyz/api.php
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV2¹.py fileSize:12.7 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/哔哩哔哩.py fileSize:86.78 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/瓜子.py fileSize:17.82 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/七猫小说[书].py fileSize:11.94 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/端木.py fileSize:6.14 KB
+batchExecute completed with max_task: 2 and 41 successful tasks.
+isPhpAvailable: false
+开始生成catvod的T3配置，catDir:/workspace/five-platform-test/drpy-node/spider/catvod,源数量: 24
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/爱玩音乐.js fileSize:25.44 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/奇奇[官].js fileSize:14.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/甜圈短剧[短].js fileSize:8.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/酷酷[官].js fileSize:11.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/嗷呜动漫[漫].js fileSize:13.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/蓝莓聚合短剧[B].js fileSize:66.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/哩哩[官].js fileSize:10.26 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/果果[官].js fileSize:12.13 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/海龟.js fileSize:5.55 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/番茄漫画[画].js fileSize:7.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/青木倪壁纸[画].js fileSize:4.19 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/听了么[听].js fileSize:5.9 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/聚合短剧[短].js fileSize:36.05 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/yikm[游戏].js fileSize:15.04 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/月光影视.js fileSize:11.33 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/mtv60w[差].js fileSize:14.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/河南电视代理.js fileSize:3.4 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/央央[官].js fileSize:9.63 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/alist.js fileSize:31.04 KB
+[CAT-alist] alias name: Alist[盘](cat),typeof _ext:string,_ext: H4sIAAAAAAAAA9PT088qzs/TT8zJLC7RAzEB657OqRIAAAA=
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/TuneHub[B].js fileSize:66.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/网抑云[听].js fileSize:9.02 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/荐片.js fileSize:5.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/喜刷刷.js fileSize:4.39 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/猫测试.js fileSize:3.58 KB
+batchExecute completed with max_task: 2 and 24 successful tasks.
+[JSRT-WARMUP] 预热完成：261 个站点，耗时 97ms，index.json 已就绪。
+{"level":30,"time":"2026-12-02 23:32:31","pid":28413,"hostname":"cubebox-","reqId":"req-1","req":{"id":"req-1","method":"GET","url":"/config?sub=all","query":{"sub":"all"},"params":{"*":""},"headers":{"host":"127.0.0.1:5757","user-agent":"curl/8.5.0","accept":"*/*"},"remoteAddress":"::ffff:127.0.0.1","remotePort":44378},"msg":"incoming request"}
+cfg_path:,port:5757
+sub: Object { name: 全部, code: all, reg: .*, mode: 0, sort: , status: 1 }
+sort_file: /workspace/five-platform-test/drpy-node/public/sub/order_common.example.html
+[isLoaded] Map 为空或未初始化
+开始生成ds的t4配置，jsDir:/workspace/five-platform-test/drpy-node/spider/js,源数量: 141
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/DJ音乐[听].js fileSize:1.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/去读书[书].js fileSize:4.67 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/光社漫画[画].js fileSize:3.22 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/夸克影视[盘].js fileSize:5.08 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/玖月影视.js fileSize:1.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/剧海影视[优].js fileSize:9.99 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/狗狗音乐[听].js fileSize:6.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/飞快TV[优].js fileSize:24.72 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/多多[盘].js fileSize:18.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/傻样[盘].js fileSize:18.96 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/六月听书[听].js fileSize:8.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/听友[听].js fileSize:8.98 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/瓜子[优].js fileSize:12.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/音乐磁场[听].js fileSize:1.67 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/999片.js fileSize:2.04 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/美颜怪[擦].js fileSize:2.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TG盘搜[搜].js fileSize:8.18 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/欧哥[盘].js fileSize:18.49 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/央视大全[官].js fileSize:22.31 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/电影港[磁].js fileSize:7.68 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/哔哩收藏[官].js fileSize:10.88 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/软鸭短剧[短].js fileSize:5.4 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱看机器人[虫].js fileSize:7.54 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/18av[密].js fileSize:794 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/樱花动漫[优].js fileSize:494 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/永乐视频[优].js fileSize:6.29 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TG搜[搜].js fileSize:8.09 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/荐片[优].js fileSize:10.31 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/追新影视[优].js fileSize:9.98 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/我的哔哩[官].js fileSize:11.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/木偶[盘].js fileSize:18.03 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/星芽短剧[短].js fileSize:6.37 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/飞牛影视.js fileSize:15.09 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/凤凰FM[听].js fileSize:3.54 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/酷爱漫画[画].js fileSize:4.08 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/百忙无果[官].js fileSize:8.32 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动作交互.js fileSize:5.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱壹帆.js fileSize:1.34 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/立播[盘].js fileSize:8.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/集百动漫[漫].js fileSize:3.77 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/设置中心.js fileSize:74.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/嗷呜动漫[漫].js fileSize:3.72 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/玩偶哥哥[盘].js fileSize:18.22 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/梨园行[戏].js fileSize:12.68 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/push_agent.js fileSize:26.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/百度盘[搜].js fileSize:5.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/漫神[画].js fileSize:5.16 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/黑料不打烊[密].js fileSize:8.78 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/iptv.js fileSize:3.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/采集之王[合].js fileSize:21.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动作测试新定标准版.js fileSize:24.25 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/非凡采集[采].js fileSize:329 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/3Q影视[优].js fileSize:9.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/七猫小说[书].js fileSize:7.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/博看听书[听].js fileSize:2.44 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/啊哈DJ[听].js fileSize:1.28 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/樱漫[漫].js fileSize:3.27 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/APP模板配置.js fileSize:4.71 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄漫画[画].js fileSize:4.39 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/米兔音乐[听].js fileSize:2.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/顶点小说[书].js fileSize:2.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/卫星影视.js fileSize:19.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/腾云驾雾[官].js fileSize:9.81 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/网盘[模板].js fileSize:24.03 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/人人影视[优].js fileSize:6.42 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/蜻蜓FM[听].js fileSize:1.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/直播转点播[合].js fileSize:19.29 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/16wMV[听].js fileSize:7.19 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/播客[听].js fileSize:2.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/优酷[官].js fileSize:13.19 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/西饭短剧[短].js fileSize:6.85 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/麻豆社[密].js fileSize:686 Bytes
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/二小[盘].js fileSize:18.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/耐看点播[优].js fileSize:31.08 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/开眼.js fileSize:1.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/毒舌影视[优].js fileSize:2.51 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/短剧视频库.js fileSize:17.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/零度.js fileSize:11.05 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/webdav影视[盘].js fileSize:9.6 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动漫豆[漫].js fileSize:6.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TVB云播.js fileSize:3.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/Emby[优].js fileSize:11.46 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/粤漫之家[优].js fileSize:5.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/NT动漫[漫].js fileSize:18.5 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/55影视.js fileSize:15.29 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/奇珍异兽[官].js fileSize:10.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/兔小贝[儿].js fileSize:1.2 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/包子漫画[画].js fileSize:3.96 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/星辰影院[优].js fileSize:5.68 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/阅读助手[书].js fileSize:9.73 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/TG频道.js fileSize:9.51 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/贝乐虎[儿].js fileSize:2.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/哔哩影视[官].js fileSize:13.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/webdav[盘].js fileSize:4.8 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/玩偶哥哥DM[盘].js fileSize:21.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/枫林影视.js fileSize:8.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/兄弟盘[搜].js fileSize:4.57 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/独播库[优].js fileSize:4.59 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/布谷音乐[听].js fileSize:2.82 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/热播影视[优].js fileSize:8.98 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/雷鲸小站[盘].js fileSize:4.03 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/努努书坊[书].js fileSize:4.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/酷我听书[听].js fileSize:4.22 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/泥视频[优].js fileSize:5.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/盘Ta[盘].js fileSize:6.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/漫画大全[画].js fileSize:3.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱玩音乐[听].js fileSize:15.25 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱推图[画].js fileSize:1.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/30wMV[听].js fileSize:16.73 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/夸克社[盘].js fileSize:8.53 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/ftp[盘].js fileSize:5.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/雪花电影[磁].js fileSize:5.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/短剧聚合[短].js fileSize:31.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/凡客TV.js fileSize:7.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/七味[优].js fileSize:28.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/木兮[优].js fileSize:4.36 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/草榴社区[密].js fileSize:5.78 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/动漫啦[画].js fileSize:3.72 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/短剧网[盘].js fileSize:1.8 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱看高清.js fileSize:14.3 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/斗鱼直播弹幕[官].js fileSize:30.49 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/牛牛短剧[短].js fileSize:6.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/鬼片之家.js fileSize:4.38 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/七猫短剧[短].js fileSize:9.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/虎斑[盘].js fileSize:18.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/菜狗[官].js fileSize:9.94 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/360影视[官].js fileSize:5.96 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱动漫[漫].js fileSize:8.93 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄短剧[短].js fileSize:7.28 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄小说[书].js fileSize:17.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/至臻[盘].js fileSize:18.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/番茄畅听[听].js fileSize:13.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/点歌欢唱[B].js fileSize:13.14 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/麦田影院.js fileSize:3.95 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/php.js fileSize:1.93 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/小苹果[优].js fileSize:8.04 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/爱看资源[盘].js fileSize:7.09 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/音乐聚合[听].js fileSize:8.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/网盘资源[搜].js fileSize:13.64 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/王子TV.js fileSize:7.95 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js/麻雀视频[优].js fileSize:11.17 KB
+batchExecute completed with max_task: 2 and 141 successful tasks.
+开始生成dr2配置，dr2Dir:/workspace/five-platform-test/drpy-node/spider/js_dr2,源数量: 12, 启用模式: T3配置
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/丫丫电子书[书].js fileSize:2.27 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/爱看机器人[虫].js fileSize:12.33 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/百忙无果[官].js fileSize:9.27 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/可可影视[优].js fileSize:4.01 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/博看听书[听].js fileSize:1.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/爱上听书[听].js fileSize:1.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/零度.js fileSize:10.94 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/豆瓣[官].js fileSize:13.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/03影院[优].js fileSize:5.32 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/木兮[优].js fileSize:9.11 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/相声随身听[听].js fileSize:2.2 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/js_dr2/虎牙直播[官].js fileSize:14.72 KB
+batchExecute completed with max_task: 2 and 12 successful tasks.
+开始生成python的T3配置，pyDir:/workspace/five-platform-test/drpy-node/spider/py,源数量: 41
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/欣欣影视.py fileSize:6.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/麦田影院.py fileSize:10.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/猎手APP.py fileSize:11.2 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppYqk.py fileSize:11.67 KB
+<unknown>
+[HIPY-AppYqk] alias name: 橘子TV[Ayq](hipy),typeof _ext:object,_ext: {"host":"https://gapi0725.5p8jcjc.com/config.json,https://gapi0725.olrv5gz.com/config.json,https://gapi0725.mvljeat.com/config.json,https://jzapp-1318635097.cos.ap-shanghai.myqcloud.com/config.json,https://juzi-config-1360051343.cos.ap-shanghai.myqcloud.com/config.json","appId":"fea23e11fc1241409682880e15fb2851","appkey":"f384b87cc9ef41e4842dda977bae2c7f","udid":"bfc18c00-c866-46cb-8d7b-121c39b942d4","bundlerId":"com.voraguzzee.ts","source":"1003_default","version":"1.0.1","versionCode":1000}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/4K影视.py fileSize:5.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/独播库.py fileSize:7.1 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/哇哇APP.py fileSize:9.46 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppToV5.py fileSize:7 KB
+[HIPY-AppToV5] alias name: 番喜[ATV⁵](hipy),typeof _ext:string,_ext: http://118.89.203.120:8762
+[HIPY-AppToV5] alias name: 皮皮虾[ATV⁵](hipy),typeof _ext:string,_ext: http://38.55.237.41:8762
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/getapp3.4.2.py fileSize:13.26 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppFox.py fileSize:8.23 KB
+[HIPY-AppFox] alias name: 麒麟[AFX](hipy),typeof _ext:string,_ext: https://qh.70qh.top
+[HIPY-AppFox] alias name: 粉象[AFX](hipy),typeof _ext:string,_ext: http://host1.sopython.top/host.json
+[HIPY-AppFox] alias name: TVB云播[AFX](hipy),typeof _ext:string,_ext: http://app.hktvyb.cc
+[HIPY-AppFox] alias name: 木瓜影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://www.yezitv.top/dtym.json"}
+[HIPY-AppFox] alias name: 花柳影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://nico.oiio.fun"}
+[HIPY-AppFox] alias name: 火猫影视[AFX](hipy),typeof _ext:object,_ext: {"host":"https://cunchu8.obs.cn-north-4.myhuaweicloud.com/config.json","parse":{"JL4K":"http://194.147.100.155:7891/?url="}}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/新浪资源.py fileSize:14.13 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/资源管理.py fileSize:127.55 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/麻雀视频.py fileSize:9.75 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/爱瓜APP.py fileSize:6.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/兄弟影视.py fileSize:3.79 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppGet.py fileSize:12.79 KB
+[HIPY-AppGet] alias name: 魔方[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://snysw.xyz/mf4kzs327.txt","key":"1234567887654321"}
+[HIPY-AppGet] alias name: 茉莉[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://gitee.com/wmmoliill/wimg/raw/master/img/bk/9.txt","key":"88689667dce61725"}
+[HIPY-AppGet] alias name: 旗星[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://ys.qist.top","key":"2SWSPFxugBLPPOKo"}
+[HIPY-AppGet] alias name: 五八[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://dy.58ys.vip","key":"JEWibY1AgWF0V1xx"}
+[HIPY-AppGet] alias name: 玲珑[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://mac.555618.xyz","key":"#getapp@TMD@2025"}
+[HIPY-AppGet] alias name: OMOfun[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://app.omofun1.top","key":"66dc309cbeeca454"}
+[HIPY-AppGet] alias name: 丫丫动漫[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://tv.yy-fun.cc","key":"qkxnwkfjwpcnwycl"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppFei.py fileSize:4.39 KB
+[HIPY-AppFei] alias name: 呀哩4K[AF](hipy),typeof _ext:string,_ext: https://ysc.yy-fun.cc/feiapp
+[HIPY-AppFei] alias name: 森林动漫[AF](hipy),typeof _ext:string,_ext: https://ysa.yy-fun.cc/feiapp
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppMuou.py fileSize:12.34 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV2².py fileSize:3.67 KB
+[HIPY-AppV2²] alias name: 闪影[AV²](hipy),typeof _ext:string,_ext: http://38.47.213.61:41271
+[HIPY-AppV2²] alias name: 好震惊[AV²](hipy),typeof _ext:string,_ext: http://v.lnhaozhenjin.cn
+[HIPY-AppV2²] alias name: 剧下饭[AV²](hipy),typeof _ext:string,_ext: http://jxfmax.juxiafan.com
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/爱玩音乐[听].py fileSize:13.45 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV6.py fileSize:11.17 KB
+[HIPY-AppV6] alias name: 剧永久[AV⁶](hipy),typeof _ext:object,_ext: {"api":"http://yjyi.juyongjiu.com/icciu_api.php/v1.vod","datasignkey":"6QQNUsP3PkD2ajJCPCY8","apisignkey":"lvdoutv-1.0.0"}
+[HIPY-AppV6] alias name: 剧下饭[AV⁶](hipy),typeof _ext:string,_ext: http://jxfmax.juxiafan.com/icciu_api.php/v1.vod
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/看客TV.py fileSize:14.43 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/getapp3.4.4.py fileSize:14.9 KB
+[HIPY-getapp3.4.4] alias name: 云云[AG³](hipy),typeof _ext:object,_ext: {"host":"https://staraugust123456.oss-cn-hangzhou.aliyuncs.com/2.txt","datakey":"staraugust123456","api":2}
+[HIPY-getapp3.4.4] alias name: 鲸鱼影视[AG³](hipy),typeof _ext:object,_ext: {"host":"https://jingyu4k-1312635929.cos.ap-nanjing.myqcloud.com/1.json","datakey":"AAdgrdghjfgswerA","api":2}
+[HIPY-getapp3.4.4] alias name: 七月[AG³](hipy),typeof _ext:object,_ext: {"host":"https://99.jl8.top/1.txt","key":"xnybssspqtwotuwj"}
+[HIPY-getapp3.4.4] alias name: 掌上追剧[AG³](hipy),typeof _ext:object,_ext: {"host":"http://tvb.yy-fun.cc","key":"jcTz6Jda2aKrH8Tk"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/依赖测试.py fileSize:3.23 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/懒懒视频.py fileSize:5.13 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/新韩剧网.py fileSize:4.54 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/河马短剧.py fileSize:11.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/剧透社[盘].py fileSize:5.52 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/emby.py fileSize:16.29 KB
+[HIPY-emby] alias name: 小雅动漫[EM³](hipy),typeof _ext:object,_ext: {"server":"http://139.9.106.196:2345","username":"kid","password":""}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/4KVM.py fileSize:17.91 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/热播APP.py fileSize:6.11 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppHs.py fileSize:13.42 KB
+[HIPY-AppHs] alias name: 拾光视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jmzp.net.cn","app_id":"shiguang","deviceid":"","versionCode":"10000","UMENG_CHANNEL":"guan"}
+[HIPY-AppHs] alias name: 雪豹视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jszdzs.com","app_id":"xuebao","deviceid":"","versionCode":"21300","UMENG_CHANNEL":"share"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/动作代理测试.py fileSize:2.67 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppSk.py fileSize:8.2 KB
+[HIPY-AppSk] alias name: 即看影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://skyappdata-1321528676.cos.accelerate.myqcloud.com/4kapp/appipr.txt","key":"ygcnbckhcuvygdyb","iv":"4023892775143708"}
+[HIPY-AppSk] alias name: 看客联盟[AS](hipy),typeof _ext:object,_ext: {"host":"https://kankelm.cn:2024/appdomain.txt","key":"ygcnbcvybqqckwqy","iv":"1583560747143708"}
+[HIPY-AppSk] alias name: 2k动漫[AS](hipy),typeof _ext:object,_ext: {"host":"https://dmsk.oss-rg-china-mainland.aliyuncs.com/dmapp/dmapi.txt","key":"ygcnbcobcegtgigg","iv":"4058263969143708"}
+[HIPY-AppSk] alias name: Free影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://sk.xiaoyaoys.top/skkkkkkk.txt","key":"ygcnbcczduwydmrs","iv":"4672921073143708"}
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/爱听音乐[听].py fileSize:13.53 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV1.py fileSize:3.52 KB
+[HIPY-AppV1] alias name: 紫云[AV¹](hipy),typeof _ext:string,_ext: http://ziyuncms.feifan12.xyz/api.php
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/AppV2¹.py fileSize:12.7 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/哔哩哔哩.py fileSize:86.78 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/瓜子.py fileSize:17.82 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/七猫小说[书].py fileSize:11.94 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/py/端木.py fileSize:6.14 KB
+batchExecute completed with max_task: 2 and 41 successful tasks.
+isPhpAvailable: false
+开始生成catvod的T3配置，catDir:/workspace/five-platform-test/drpy-node/spider/catvod,源数量: 24
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/爱玩音乐.js fileSize:25.44 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/奇奇[官].js fileSize:14.41 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/甜圈短剧[短].js fileSize:8.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/酷酷[官].js fileSize:11.76 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/蓝莓聚合短剧[B].js fileSize:66.84 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/嗷呜动漫[漫].js fileSize:13.62 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/哩哩[官].js fileSize:10.26 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/果果[官].js fileSize:12.13 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/海龟.js fileSize:5.55 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/番茄漫画[画].js fileSize:7.15 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/青木倪壁纸[画].js fileSize:4.19 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/听了么[听].js fileSize:5.9 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/聚合短剧[短].js fileSize:36.05 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/yikm[游戏].js fileSize:15.04 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/月光影视.js fileSize:11.33 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/mtv60w[差].js fileSize:14.97 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/央央[官].js fileSize:9.63 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/河南电视代理.js fileSize:3.4 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/alist.js fileSize:31.04 KB
+[CAT-alist] alias name: Alist[盘](cat),typeof _ext:string,_ext: H4sIAAAAAAAAA9PT088qzs/TT8zJLC7RAzEB657OqRIAAAA=
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/TuneHub[B].js fileSize:66.47 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/网抑云[听].js fileSize:9.02 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/荐片.js fileSize:5.74 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/猫测试.js fileSize:3.58 KB
+Loading RuleObject: /workspace/five-platform-test/drpy-node/spider/catvod/喜刷刷.js fileSize:4.39 KB
+batchExecute completed with max_task: 2 and 24 successful tasks.
+{"level":30,"time":"2026-12-02 23:32:31","pid":28413,"hostname":"cubebox-","reqId":"req-1","res":{"statusCode":null,"headers":{"access-control-allow-origin":"*","access-control-allow-methods":"GET, POST, PUT, DELETE, OPTIONS","access-control-allow-headers":"Content-Type, Authorization, X-Requested-With","access-control-allow-credentials":"true","content-type":"application/json; charset=utf-8","content-length":"79181"}},"responseTime":70.79160000011325,"msg":"request completed"}

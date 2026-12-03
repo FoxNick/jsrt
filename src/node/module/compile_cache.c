@@ -409,7 +409,11 @@ static bool mkdir_recursive(const char* path) {
   free(path_copy);
 
   // Create the directory
+#ifdef _WIN32
+  if (mkdir(path) == 0) {
+#else
   if (mkdir(path, 0755) == 0) {
+#endif
     return true;
   }
 

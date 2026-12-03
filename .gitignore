@@ -1,29 +1,7 @@
-# Build artifacts
-build/
 build-*/
-*.o
-*.a
-*.so
-*.dylib
-*.exe
-CMakeFiles/
-cmake-build-*/
-*.log
-
-# Editor / OS
-.DS_Store
-*.swp
-.idea/
-.vscode/
-
-# Backup files
 *.bak
-*.bak-*
-*~
-
-# Archives
-*.tar.gz
-*.zip
-
-# Git
-.git/
+*.bak.*
+*.pyc
+__pycache__/
+node_modules/
+.DS_Store

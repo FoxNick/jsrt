@@ -262,7 +262,11 @@ static bool is_ident_char(char c) {
 /* Get parent directory of a file path */
 static char* get_module_dir(const char* path) {
   if (!path) return NULL;
-  const char* last_sep = strrchr(path, '/');
+  /* Windows paths use '\\'; find the last of either separator. */
+  const char* last_slash = strrchr(path, '/');
+  const char* last_backslash = strrchr(path, '\\');
+  const char* last_sep = last_slash;
+  if (last_backslash && (!last_sep || last_backslash > last_sep)) last_sep = last_backslash;
   if (!last_sep) return strdup(".");
   size_t len = last_sep - path;
   if (len == 0) return strdup("/");

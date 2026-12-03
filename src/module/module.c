@@ -179,6 +179,9 @@ bool is_relative_path(const char* path) {
   if (!path)
     return false;
 
+  if (strcmp(path, ".") == 0 || strcmp(path, "..") == 0)
+    return true;
+
   return (path[0] == '.' && (is_path_separator(path[1]) || (path[1] == '.' && is_path_separator(path[2]))));
 }
 
@@ -214,6 +217,14 @@ static char* resolve_relative_path(const char* base_path, const char* relative_p
       base_dir = parent_dir;
       clean_relative += 3;
     }
+  }
+
+  // Bare ".." (no trailing separator) is a valid CJS specifier (e.g. ajv's
+  // require("..")), but the prefix loop above only handles "./" and "../".
+  if (strcmp(clean_relative, "..") == 0) {
+    char* parent = get_parent_directory(base_dir);
+    free(base_dir);
+    return parent;
   }
 
   char* result = path_join(base_dir, clean_relative);

@@ -17,7 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 #include <uv.h>
 #include "../../runtime.h"
@@ -1042,6 +1044,7 @@ JSValue js_writestream_get_window_size(JSContext* ctx, JSValueConst this_val, in
 
   // Get window size using system call or libuv
   int columns = 80, rows = 24;
+#ifndef _WIN32
   if (isatty(fd)) {
     struct winsize w;
     if (ioctl(fd, TIOCGWINSZ, &w) == 0) {
@@ -1049,6 +1052,12 @@ JSValue js_writestream_get_window_size(JSContext* ctx, JSValueConst this_val, in
       rows = w.ws_row;
     }
   }
+#else
+  /* Windows console size via libuv when available; keep 80x24 default. */
+  if (tty_data && uv_tty_get_winsize(&tty_data->handle, (int*)&columns, (int*)&rows) != 0) {
+    columns = 80; rows = 24;
+  }
+#endif
 
   // Return {columns, rows} object
   JSValue size_obj = JS_NewObject(ctx);

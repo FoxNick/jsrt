@@ -5,9 +5,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#ifndef _WIN32
 #include <ucontext.h>
 #if !defined(__ANDROID__)
 #include <execinfo.h>
+#endif
 #endif
 
 #include "build.h"
@@ -68,6 +70,7 @@ static void safe_putint(int v) {
   else { char t[16]; int j=0; while(v>0){t[j++]=(char)('0'+v%10); v/=10;} while(j>0) buf[i++]=t[--j]; }
   (void)write(2, buf, (size_t)i);
 }
+#ifndef _WIN32
 static void segfault_handler(int sig, siginfo_t* info, void* ucontext) {
   safe_puts("\n=== FATAL "); safe_puts(sig_name(sig));
   safe_puts(" (signal "); safe_putint(sig); safe_puts(") ===\n");
@@ -118,6 +121,7 @@ static void segfault_handler(int sig, siginfo_t* info, void* ucontext) {
   signal(sig, SIG_DFL);
   raise(sig);
 }
+#endif /* !_WIN32 */
 
 void PrintHelp(bool is_error);
 void PrintVersion(const char* executable_path);
@@ -132,13 +136,16 @@ int main(int argc, char** argv) {
   // Ignore SIGPIPE - on Android (and other platforms), writing to a closed
   // pipe (e.g., when stdout/stderr is redirected) would kill the process
   // silently without this. This is the #1 cause of "nothing displayed" crashes.
+#ifdef SIGPIPE
   signal(SIGPIPE, SIG_IGN);
+#endif
 
   // Disable stdout buffering - on Android, stdout is typically a pipe (not a tty),
   // so it defaults to full buffering. If the process crashes, all buffered output
   // is lost. Setting unbuffered mode ensures all output is immediately visible.
   setvbuf(stdout, NULL, _IONBF, 0);
 
+#ifndef _WIN32
   {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -149,6 +156,7 @@ int main(int argc, char** argv) {
     sigaction(SIGABRT, &sa, NULL);
   }
   JSRT_Dbg("signal handlers installed");
+#endif
   // Always check if this executable contains embedded bytecode first
   // This handles self-contained executables with or without arguments
   int ret = JSRT_CmdRunEmbeddedBytecode(argv[0], argc, argv);

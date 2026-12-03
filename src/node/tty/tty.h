@@ -14,7 +14,9 @@
 
 #include <quickjs.h>
 #include <signal.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 #include <uv.h>
 #include "../stream/stream_internal.h"

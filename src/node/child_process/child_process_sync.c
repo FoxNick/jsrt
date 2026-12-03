@@ -1,10 +1,10 @@
 #include "../../util/debug.h"
 #include "child_process_internal.h"
 
-/* On Android/Bionic, stdout/stderr/stdin are macros which conflict with
- * local JSValue variables of the same name. Undefine them since this
- * file never uses the FILE* versions. */
-#ifdef __ANDROID__
+/* On Android/Bionic and Windows CRT, stdout/stderr/stdin are macros which
+ * conflict with local JSValue variables of the same name. Undefine them since
+ * this file never uses the FILE* versions. */
+#if defined(__ANDROID__) || defined(_WIN32)
 #undef stdout
 #undef stderr
 #undef stdin

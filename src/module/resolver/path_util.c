@@ -155,8 +155,8 @@ bool jsrt_is_relative_path(const char* path) {
   if (!path)
     return false;
 
-  // Check for exactly "." (current directory)
-  if (strcmp(path, ".") == 0) {
+  // Check for exactly "." (current directory) or ".." (parent directory)
+  if (strcmp(path, ".") == 0 || strcmp(path, "..") == 0) {
     return true;
   }
 
@@ -267,6 +267,16 @@ char* jsrt_resolve_relative_path(const char* base_path, const char* relative_pat
   if (clean_relative[0] == '\0') {
     MODULE_DEBUG_RESOLVER("Resolved to base directory (empty remaining path): %s", current_base);
     return current_base;
+  }
+
+  // Special case: specifier is exactly ".." (no trailing separator). The while
+  // loop above only strips "./" and "../" with a trailing separator, so a bare
+  // ".." would be joined as a literal filename (e.g. ajv's require("..")).
+  if (strcmp(clean_relative, "..") == 0) {
+    char* parent = jsrt_get_parent_directory(current_base);
+    free(current_base);
+    MODULE_DEBUG_RESOLVER("Bare '..' resolved to parent: %s", parent);
+    return parent;
   }
 
   // Join the cleaned relative path with the final base directory

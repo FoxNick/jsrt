@@ -1,12 +1,29 @@
 #include "fetch.h"
 #include <ctype.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <io.h>
+#define close closesocket
+/* Windows sockets are non-blocking by default; fcntl() has no equivalent. */
+#define fcntl(fd, cmd, ...) (0)
+#define O_NONBLOCK 0
+#define F_GETFL 0
+#define F_SETFL 1
+#define F_GETFD 2
+#define F_SETFD 3
+#define FD_CLOEXEC 1
+#else
+#include <fcntl.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <unistd.h>
+#endif
 #include <uv.h>
 #include "../crypto/crypto.h"
 #include "../util/debug.h"
@@ -713,12 +730,19 @@ static void https_work_cb(uv_work_t* req) {
   if (flags >= 0) {
     fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
   }
+#ifdef _WIN32
+  /* Winsock expects DWORD milliseconds for SO_*TIMEO, not struct timeval. */
+  DWORD snd_ms = 3000, rcv_ms = 8000;
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_ms, sizeof(snd_ms));
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_ms, sizeof(rcv_ms));
+#else
   struct timeval tv;
   tv.tv_sec = 3;
   tv.tv_usec = 0;
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   tv.tv_sec = 8;
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
 
   // If using proxy, send CONNECT request to establish tunnel
   if (ctx->use_proxy) {

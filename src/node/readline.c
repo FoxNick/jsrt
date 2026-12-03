@@ -14,6 +14,13 @@ static JSValue js_readline_question(JSContext* ctx, JSValueConst this_val, int a
 static JSValue js_readline_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_readline_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_readline_addHistory(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+/* Minimal EventEmitter surface for readline interface (on/off/once/emit).
+ * The embedded rl is non-interactive; these are no-ops returning `this` so
+ * callers like drpy-node's `rl.on('SIGINT', ...)` don't throw. */
+static JSValue js_readline_noop_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)argc; (void)argv;
+  return JS_DupValue(ctx, this_val);
+}
 
 // Readline interface structure
 typedef struct {
@@ -91,6 +98,10 @@ static JSValue js_readline_createInterface(JSContext* ctx, JSValueConst this_val
   JS_SetPropertyStr(ctx, obj, "pause", JS_NewCFunction(ctx, js_readline_pause, "pause", 0));
   JS_SetPropertyStr(ctx, obj, "resume", JS_NewCFunction(ctx, js_readline_resume, "resume", 0));
   JS_SetPropertyStr(ctx, obj, "addHistory", JS_NewCFunction(ctx, js_readline_addHistory, "addHistory", 1));
+  JS_SetPropertyStr(ctx, obj, "on", JS_NewCFunction(ctx, js_readline_noop_event, "on", 2));
+  JS_SetPropertyStr(ctx, obj, "once", JS_NewCFunction(ctx, js_readline_noop_event, "once", 2));
+  JS_SetPropertyStr(ctx, obj, "off", JS_NewCFunction(ctx, js_readline_noop_event, "off", 2));
+  JS_SetPropertyStr(ctx, obj, "emit", JS_NewCFunction(ctx, js_readline_noop_event, "emit", 2));
 
   if (!JS_IsUndefined(input))
     JS_FreeValue(ctx, input);

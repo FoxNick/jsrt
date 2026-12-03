@@ -808,6 +808,15 @@ static char* jsrt_cli_normalize_path(const char* path) {
       continue;
     }
 
+#ifdef _WIN32
+    /* strtok splits "Z:\foo" into "Z:" and "foo"; the drive prefix is already
+     * emitted separately below, so skip the duplicate "Z:" segment. */
+    if (is_drive_path && strcmp(token, drive_prefix) == 0) {
+      token = strtok(NULL, JSRT_CLI_PATH_SEPARATOR_STR);
+      continue;
+    }
+#endif
+
     if (strcmp(token, "..") == 0) {
       if (segment_count > 0 && strcmp(segments[segment_count - 1], "..") != 0) {
         segment_count--;

@@ -1,0 +1,573 @@
+it looks like wine32 is missing, you should install it.
+multiarch needs to be enabled first.  as root, please
+execute "dpkg --add-architecture i386 && apt-get update &&
+apt-get install wine32:i386"
+006c:err:winediag:nodrv_CreateWindow Application tried to create a window, but no driver could be loaded.
+006c:err:winediag:nodrv_CreateWindow L"The explorer process failed to start."
+006c:err:systray:initialize_systray Could not create tray window
+日志输出到控制台
+[drpyInject]DS/CAT源底层req实现 DS_REQ_LIB (0 fetch 1 axios): 0
+[getSandbox] Failed to import puppeteerHelper:Cannot resolve module 'puppeteer'
+[getSandbox] simplecc imported successfully
+[getSandbox] sqlite3 database imported successfully
+{"level":40,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","msg":"\"root\" path \"Z:\\workspace\\five-platform-test\\drpy-node\\apps\" must exist"}
+{"level":40,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","msg":"\"root\" path \"Z:\\workspace\\five-platform-test\\drpy-node\\json\" must exist"}
+{"level":40,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","msg":"CLIPBOARD_SECURITY_CODE is not set, API will be unprotected!"}
+[phpEnv] Verifying PHP executable: php
+[pluginManager] 准备启动所有插件...
+⚠️ PHP environment check failed. PHP features will be disabled.
+[phpEnv] Error details: spawn php ENOENT
+🚀 Server started in 100.00ms
+2026-12-02T17:11:36.233Z [INFO] 当前环境不支持Python,跳过启动守护进程
+{"level":30,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","msg":"Python守护进程已启动"}
+{"level":30,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","msg":"Server listening at http://[::]:5757"}
+{"level":30,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","msg":"Server listening at http://[::]:57575"}
+🚀 服务器启动成功:
+📡 主服务 (端口 5757):
+  - Local: http://localhost:5757
+  - LAN:   http://172.17.0.1:5757
+🔌 WebSocket服务 (端口 57575):
+  - Local: http://localhost:57575
+  - LAN:   http://172.17.0.1:57575
+⚙️  系统信息:
+  - PLATFORM: win32 x64
+  - VERSION:  v0.1.0
+Not running on Vercel!
+[JSRT-WARMUP] 后台预热开始，生成 index.json（首次全量加载源，请稍候）...
+sort_file: Z:\workspace\five-platform-test\drpy-node\public\sub\order_common.example.html
+[isLoaded] Map 为空或未初始化
+开始生成ds的t4配置，jsDir:Z:\workspace\five-platform-test\drpy-node\spider\js,源数量: 144
+Error processing file 16wMV[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\16wMV[?].js'
+Error processing file 18av[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\18av[?].js'
+Error processing file 30wMV[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\30wMV[?].js'
+Error processing file 360??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\360??[?].js'
+Error processing file 3Q??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\3Q??[?].js'
+Error processing file 55??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\55??.js'
+Error processing file 999?.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\999?.js'
+Error processing file Appget[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\Appget[??].js'
+Error processing file AppShark[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\AppShark[??].js'
+Error processing file Appmuou[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\Appmuou[??].js'
+Error processing file APP????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\APP????.js'
+Error processing file DJ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\DJ??[?].js'
+Error processing file Emby[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\Emby[?].js'
+Error processing file ftp[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\ftp[?].js'
+Error processing file NT??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\NT??[?].js'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\js\iptv.js fileSize:3.97 KB
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\js\php.js fileSize:1.93 KB
+Error processing file TG?[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TG?[?].js'
+Error processing file TG??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TG??[?].js'
+Error processing file TG??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TG??.js'
+Error processing file TVB??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TVB??.js'
+Error processing file webdav[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\webdav[?].js'
+Error processing file webdav??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\webdav??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\js\push_agent.js fileSize:26.47 KB
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??TV.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??TV.js'
+Error processing file ??FM[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??FM[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ?????????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??DJ[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??DJ[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[B].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[B].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ???.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ??TV.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??TV.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????DM[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????DM[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?Ta[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?Ta[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????.js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[??].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??FM[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??FM[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??TV[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??TV[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????[?].js'
+batchExecute completed with max_task: 2 and 3 successful tasks.
+开始生成dr2配置，dr2Dir:Z:\workspace\five-platform-test\drpy-node\spider\js_dr2,源数量: 12, 启用模式: T3配置
+Error processing file 03??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\03??[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\??[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\??.js'
+batchExecute completed with max_task: 2 and 0 successful tasks.
+开始生成python的T3配置，pyDir:Z:\workspace\five-platform-test\drpy-node\spider\py,源数量: 41
+Error processing file 4K??.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\4K??.py'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\4KVM.py fileSize:17.91 KB
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppFei.py fileSize:4.39 KB
+[HIPY-AppFei] alias name: 呀哩4K[AF](hipy),typeof _ext:string,_ext: https://ysc.yy-fun.cc/feiapp
+[HIPY-AppFei] alias name: 森林动漫[AF](hipy),typeof _ext:string,_ext: https://ysa.yy-fun.cc/feiapp
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppFox.py fileSize:8.23 KB
+[HIPY-AppFox] alias name: 麒麟[AFX](hipy),typeof _ext:string,_ext: https://qh.70qh.top
+[HIPY-AppFox] alias name: 粉象[AFX](hipy),typeof _ext:string,_ext: http://host1.sopython.top/host.json
+[HIPY-AppFox] alias name: TVB云播[AFX](hipy),typeof _ext:string,_ext: http://app.hktvyb.cc
+[HIPY-AppFox] alias name: 木瓜影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://www.yezitv.top/dtym.json"}
+[HIPY-AppFox] alias name: 花柳影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://nico.oiio.fun"}
+[HIPY-AppFox] alias name: 火猫影视[AFX](hipy),typeof _ext:object,_ext: {"host":"https://cunchu8.obs.cn-north-4.myhuaweicloud.com/config.json","parse":{"JL4K":"http://194.147.100.155:7891/?url="}}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppGet.py fileSize:12.79 KB
+[HIPY-AppGet] alias name: 魔方[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://snysw.xyz/mf4kzs327.txt","key":"1234567887654321"}
+[HIPY-AppGet] alias name: 茉莉[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://gitee.com/wmmoliill/wimg/raw/master/img/bk/9.txt","key":"88689667dce61725"}
+[HIPY-AppGet] alias name: 旗星[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://ys.qist.top","key":"2SWSPFxugBLPPOKo"}
+[HIPY-AppGet] alias name: 五八[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://dy.58ys.vip","key":"JEWibY1AgWF0V1xx"}
+[HIPY-AppGet] alias name: 玲珑[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://mac.555618.xyz","key":"#getapp@TMD@2025"}
+[HIPY-AppGet] alias name: OMOfun[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://app.omofun1.top","key":"66dc309cbeeca454"}
+[HIPY-AppGet] alias name: 丫丫动漫[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://tv.yy-fun.cc","key":"qkxnwkfjwpcnwycl"}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppHs.py fileSize:13.42 KB
+[HIPY-AppHs] alias name: 拾光视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jmzp.net.cn","app_id":"shiguang","deviceid":"","versionCode":"10000","UMENG_CHANNEL":"guan"}
+[HIPY-AppHs] alias name: 雪豹视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jszdzs.com","app_id":"xuebao","deviceid":"","versionCode":"21300","UMENG_CHANNEL":"share"}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppMuou.py fileSize:12.34 KB
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppSk.py fileSize:8.2 KB
+[HIPY-AppSk] alias name: 即看影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://skyappdata-1321528676.cos.accelerate.myqcloud.com/4kapp/appipr.txt","key":"ygcnbckhcuvygdyb","iv":"4023892775143708"}
+[HIPY-AppSk] alias name: 看客联盟[AS](hipy),typeof _ext:object,_ext: {"host":"https://kankelm.cn:2024/appdomain.txt","key":"ygcnbcvybqqckwqy","iv":"1583560747143708"}
+[HIPY-AppSk] alias name: 2k动漫[AS](hipy),typeof _ext:object,_ext: {"host":"https://dmsk.oss-rg-china-mainland.aliyuncs.com/dmapp/dmapi.txt","key":"ygcnbcobcegtgigg","iv":"4058263969143708"}
+[HIPY-AppSk] alias name: Free影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://sk.xiaoyaoys.top/skkkkkkk.txt","key":"ygcnbcczduwydmrs","iv":"4672921073143708"}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppToV5.py fileSize:7 KB
+[HIPY-AppToV5] alias name: 番喜[ATV⁵](hipy),typeof _ext:string,_ext: http://118.89.203.120:8762
+[HIPY-AppToV5] alias name: 皮皮虾[ATV⁵](hipy),typeof _ext:string,_ext: http://38.55.237.41:8762
+Error processing file AppV2�.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\AppV2�.py'
+Error processing file AppV2�.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\AppV2�.py'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppV1.py fileSize:3.52 KB
+[HIPY-AppV1] alias name: 紫云[AV¹](hipy),typeof _ext:string,_ext: http://ziyuncms.feifan12.xyz/api.php
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppV6.py fileSize:11.17 KB
+[HIPY-AppV6] alias name: 剧永久[AV⁶](hipy),typeof _ext:object,_ext: {"api":"http://yjyi.juyongjiu.com/icciu_api.php/v1.vod","datasignkey":"6QQNUsP3PkD2ajJCPCY8","apisignkey":"lvdoutv-1.0.0"}
+[HIPY-AppV6] alias name: 剧下饭[AV⁶](hipy),typeof _ext:string,_ext: http://jxfmax.juxiafan.com/icciu_api.php/v1.vod
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppYqk.py fileSize:11.67 KB
+<unknown>
+[HIPY-AppYqk] alias name: 橘子TV[Ayq](hipy),typeof _ext:object,_ext: {"host":"https://gapi0725.5p8jcjc.com/config.json,https://gapi0725.olrv5gz.com/config.json,https://gapi0725.mvljeat.com/config.json,https://jzapp-1318635097.cos.ap-shanghai.myqcloud.com/config.json,https://juzi-config-1360051343.cos.ap-shanghai.myqcloud.com/config.json","appId":"fea23e11fc1241409682880e15fb2851","appkey":"f384b87cc9ef41e4842dda977bae2c7f","udid":"bfc18c00-c866-46cb-8d7b-121c39b942d4","bundlerId":"com.voraguzzee.ts","source":"1003_default","version":"1.0.1","versionCode":1000}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\emby.py fileSize:16.29 KB
+[HIPY-emby] alias name: 小雅动漫[EM³](hipy),typeof _ext:object,_ext: {"server":"http://139.9.106.196:2345","username":"kid","password":""}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\getapp3.4.2.py fileSize:13.26 KB
+Error processing file ????[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????[?].py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ???[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\???[?].py'
+Error processing file ??????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??????.py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\getapp3.4.4.py fileSize:14.9 KB
+[HIPY-getapp3.4.4] alias name: 云云[AG³](hipy),typeof _ext:object,_ext: {"host":"https://staraugust123456.oss-cn-hangzhou.aliyuncs.com/2.txt","datakey":"staraugust123456","api":2}
+[HIPY-getapp3.4.4] alias name: 鲸鱼影视[AG³](hipy),typeof _ext:object,_ext: {"host":"https://jingyu4k-1312635929.cos.ap-nanjing.myqcloud.com/1.json","datakey":"AAdgrdghjfgswerA","api":2}
+[HIPY-getapp3.4.4] alias name: 七月[AG³](hipy),typeof _ext:object,_ext: {"host":"https://99.jl8.top/1.txt","key":"xnybssspqtwotuwj"}
+[HIPY-getapp3.4.4] alias name: 掌上追剧[AG³](hipy),typeof _ext:object,_ext: {"host":"http://tvb.yy-fun.cc","key":"jcTz6Jda2aKrH8Tk"}
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ????[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????[?].py'
+Error processing file ????[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????[?].py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ???.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\???.py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ??.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??.py'
+Error processing file ??TV.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??TV.py'
+Error processing file ??.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+batchExecute completed with max_task: 2 and 14 successful tasks.
+isPhpAvailable: false
+开始生成catvod的T3配置，catDir:Z:\workspace\five-platform-test\drpy-node\spider\catvod,源数量: 24
+Error processing file mtv60w[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\mtv60w[?].js'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\catvod\alist.js fileSize:31.04 KB
+[CAT-alist] alias name: Alist[盘](cat),typeof _ext:string,_ext: H4sIAAAAAAAAA9PT088qzs/TT8zJLC7RAzEB657OqRIAAAA=
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\catvod\TuneHub[B].js fileSize:66.47 KB
+Error processing file yikm[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\yikm[??].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ???.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????.js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ??????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??????.js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????.js'
+Error processing file ???.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??.js'
+Error processing file ??????[B].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??????[B].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\?????[?].js'
+batchExecute completed with max_task: 2 and 2 successful tasks.
+[JSRT-WARMUP] 预热完成：40 个站点，耗时 66ms，index.json 已就绪。
+{"level":30,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","reqId":"req-1","req":{"id":"req-1","method":"GET","url":"/config?sub=all","query":{"sub":"all"},"params":{"*":""},"headers":{"host":"127.0.0.1:5757","user-agent":"curl/8.5.0","accept":"*/*"},"remoteAddress":"::ffff:127.0.0.1","remotePort":55442},"msg":"incoming request"}
+cfg_path:,port:5757
+sub: Object { name: 全部, code: all, reg: .*, mode: 0, sort: , status: 1 }
+sort_file: Z:\workspace\five-platform-test\drpy-node\public\sub\order_common.example.html
+[isLoaded] Map 为空或未初始化
+开始生成ds的t4配置，jsDir:Z:\workspace\five-platform-test\drpy-node\spider\js,源数量: 144
+Error processing file 16wMV[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\16wMV[?].js'
+Error processing file 18av[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\18av[?].js'
+Error processing file 30wMV[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\30wMV[?].js'
+Error processing file 360??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\360??[?].js'
+Error processing file 3Q??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\3Q??[?].js'
+Error processing file 55??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\55??.js'
+Error processing file 999?.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\999?.js'
+Error processing file Appget[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\Appget[??].js'
+Error processing file Appmuou[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\Appmuou[??].js'
+Error processing file AppShark[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\AppShark[??].js'
+Error processing file APP????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\APP????.js'
+Error processing file DJ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\DJ??[?].js'
+Error processing file Emby[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\Emby[?].js'
+Error processing file ftp[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\ftp[?].js'
+Error processing file NT??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\NT??[?].js'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\js\iptv.js fileSize:3.97 KB
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\js\php.js fileSize:1.93 KB
+Error processing file TG?[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TG?[?].js'
+Error processing file TG??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TG??[?].js'
+Error processing file TG??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TG??.js'
+Error processing file TVB??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\TVB??.js'
+Error processing file webdav[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\webdav[?].js'
+Error processing file webdav??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\webdav??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\js\push_agent.js fileSize:26.47 KB
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??TV.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??TV.js'
+Error processing file ??FM[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??FM[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ?????????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??DJ[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??DJ[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[B].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[B].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ???.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ??TV.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??TV.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????DM[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????DM[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?Ta[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?Ta[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????.js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[??].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??[?].js'
+Error processing file ??FM[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??FM[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ??TV[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\??TV[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????.js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js\?????[?].js'
+batchExecute completed with max_task: 2 and 3 successful tasks.
+开始生成dr2配置，dr2Dir:Z:\workspace\five-platform-test\drpy-node\spider\js_dr2,源数量: 12, 启用模式: T3配置
+Error processing file 03??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\03??[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\??[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\?????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\??[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\js_dr2\??.js'
+batchExecute completed with max_task: 2 and 0 successful tasks.
+开始生成python的T3配置，pyDir:Z:\workspace\five-platform-test\drpy-node\spider\py,源数量: 41
+Error processing file 4K??.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\4K??.py'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\4KVM.py fileSize:17.91 KB
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppFei.py fileSize:4.39 KB
+[HIPY-AppFei] alias name: 呀哩4K[AF](hipy),typeof _ext:string,_ext: https://ysc.yy-fun.cc/feiapp
+[HIPY-AppFei] alias name: 森林动漫[AF](hipy),typeof _ext:string,_ext: https://ysa.yy-fun.cc/feiapp
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppFox.py fileSize:8.23 KB
+[HIPY-AppFox] alias name: 麒麟[AFX](hipy),typeof _ext:string,_ext: https://qh.70qh.top
+[HIPY-AppFox] alias name: 粉象[AFX](hipy),typeof _ext:string,_ext: http://host1.sopython.top/host.json
+[HIPY-AppFox] alias name: TVB云播[AFX](hipy),typeof _ext:string,_ext: http://app.hktvyb.cc
+[HIPY-AppFox] alias name: 木瓜影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://www.yezitv.top/dtym.json"}
+[HIPY-AppFox] alias name: 花柳影视[AFX](hipy),typeof _ext:object,_ext: {"host":"http://nico.oiio.fun"}
+[HIPY-AppFox] alias name: 火猫影视[AFX](hipy),typeof _ext:object,_ext: {"host":"https://cunchu8.obs.cn-north-4.myhuaweicloud.com/config.json","parse":{"JL4K":"http://194.147.100.155:7891/?url="}}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppGet.py fileSize:12.79 KB
+[HIPY-AppGet] alias name: 魔方[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://snysw.xyz/mf4kzs327.txt","key":"1234567887654321"}
+[HIPY-AppGet] alias name: 茉莉[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://gitee.com/wmmoliill/wimg/raw/master/img/bk/9.txt","key":"88689667dce61725"}
+[HIPY-AppGet] alias name: 旗星[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://ys.qist.top","key":"2SWSPFxugBLPPOKo"}
+[HIPY-AppGet] alias name: 五八[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://dy.58ys.vip","key":"JEWibY1AgWF0V1xx"}
+[HIPY-AppGet] alias name: 玲珑[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://mac.555618.xyz","key":"#getapp@TMD@2025"}
+[HIPY-AppGet] alias name: OMOfun[AG¹](hipy),typeof _ext:object,_ext: {"host":"https://app.omofun1.top","key":"66dc309cbeeca454"}
+[HIPY-AppGet] alias name: 丫丫动漫[AG¹](hipy),typeof _ext:object,_ext: {"host":"http://tv.yy-fun.cc","key":"qkxnwkfjwpcnwycl"}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppHs.py fileSize:13.42 KB
+[HIPY-AppHs] alias name: 拾光视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jmzp.net.cn","app_id":"shiguang","deviceid":"","versionCode":"10000","UMENG_CHANNEL":"guan"}
+[HIPY-AppHs] alias name: 雪豹视频[Hs](hipy),typeof _ext:object,_ext: {"host":"https://dy.jszdzs.com","app_id":"xuebao","deviceid":"","versionCode":"21300","UMENG_CHANNEL":"share"}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppMuou.py fileSize:12.34 KB
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppSk.py fileSize:8.2 KB
+[HIPY-AppSk] alias name: 即看影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://skyappdata-1321528676.cos.accelerate.myqcloud.com/4kapp/appipr.txt","key":"ygcnbckhcuvygdyb","iv":"4023892775143708"}
+[HIPY-AppSk] alias name: 看客联盟[AS](hipy),typeof _ext:object,_ext: {"host":"https://kankelm.cn:2024/appdomain.txt","key":"ygcnbcvybqqckwqy","iv":"1583560747143708"}
+[HIPY-AppSk] alias name: 2k动漫[AS](hipy),typeof _ext:object,_ext: {"host":"https://dmsk.oss-rg-china-mainland.aliyuncs.com/dmapp/dmapi.txt","key":"ygcnbcobcegtgigg","iv":"4058263969143708"}
+[HIPY-AppSk] alias name: Free影视[AS](hipy),typeof _ext:object,_ext: {"host":"https://sk.xiaoyaoys.top/skkkkkkk.txt","key":"ygcnbcczduwydmrs","iv":"4672921073143708"}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppToV5.py fileSize:7 KB
+[HIPY-AppToV5] alias name: 番喜[ATV⁵](hipy),typeof _ext:string,_ext: http://118.89.203.120:8762
+[HIPY-AppToV5] alias name: 皮皮虾[ATV⁵](hipy),typeof _ext:string,_ext: http://38.55.237.41:8762
+Error processing file AppV2�.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\AppV2�.py'
+Error processing file AppV2�.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\AppV2�.py'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppV1.py fileSize:3.52 KB
+[HIPY-AppV1] alias name: 紫云[AV¹](hipy),typeof _ext:string,_ext: http://ziyuncms.feifan12.xyz/api.php
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppV6.py fileSize:11.17 KB
+[HIPY-AppV6] alias name: 剧永久[AV⁶](hipy),typeof _ext:object,_ext: {"api":"http://yjyi.juyongjiu.com/icciu_api.php/v1.vod","datasignkey":"6QQNUsP3PkD2ajJCPCY8","apisignkey":"lvdoutv-1.0.0"}
+[HIPY-AppV6] alias name: 剧下饭[AV⁶](hipy),typeof _ext:string,_ext: http://jxfmax.juxiafan.com/icciu_api.php/v1.vod
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\AppYqk.py fileSize:11.67 KB
+<unknown>
+[HIPY-AppYqk] alias name: 橘子TV[Ayq](hipy),typeof _ext:object,_ext: {"host":"https://gapi0725.5p8jcjc.com/config.json,https://gapi0725.olrv5gz.com/config.json,https://gapi0725.mvljeat.com/config.json,https://jzapp-1318635097.cos.ap-shanghai.myqcloud.com/config.json,https://juzi-config-1360051343.cos.ap-shanghai.myqcloud.com/config.json","appId":"fea23e11fc1241409682880e15fb2851","appkey":"f384b87cc9ef41e4842dda977bae2c7f","udid":"bfc18c00-c866-46cb-8d7b-121c39b942d4","bundlerId":"com.voraguzzee.ts","source":"1003_default","version":"1.0.1","versionCode":1000}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\emby.py fileSize:16.29 KB
+[HIPY-emby] alias name: 小雅动漫[EM³](hipy),typeof _ext:object,_ext: {"server":"http://139.9.106.196:2345","username":"kid","password":""}
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\getapp3.4.2.py fileSize:13.26 KB
+Error processing file ????[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????[?].py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ???[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\???[?].py'
+Error processing file ??????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??????.py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\py\getapp3.4.4.py fileSize:14.9 KB
+[HIPY-getapp3.4.4] alias name: 云云[AG³](hipy),typeof _ext:object,_ext: {"host":"https://staraugust123456.oss-cn-hangzhou.aliyuncs.com/2.txt","datakey":"staraugust123456","api":2}
+[HIPY-getapp3.4.4] alias name: 鲸鱼影视[AG³](hipy),typeof _ext:object,_ext: {"host":"https://jingyu4k-1312635929.cos.ap-nanjing.myqcloud.com/1.json","datakey":"AAdgrdghjfgswerA","api":2}
+[HIPY-getapp3.4.4] alias name: 七月[AG³](hipy),typeof _ext:object,_ext: {"host":"https://99.jl8.top/1.txt","key":"xnybssspqtwotuwj"}
+[HIPY-getapp3.4.4] alias name: 掌上追剧[AG³](hipy),typeof _ext:object,_ext: {"host":"http://tvb.yy-fun.cc","key":"jcTz6Jda2aKrH8Tk"}
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ????[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????[?].py'
+Error processing file ????[?].py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????[?].py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ???.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\???.py'
+Error processing file ??APP.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??APP.py'
+Error processing file ??.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??.py'
+Error processing file ??TV.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??TV.py'
+Error processing file ??.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\??.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+Error processing file ????.py: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\py\????.py'
+batchExecute completed with max_task: 2 and 14 successful tasks.
+isPhpAvailable: false
+开始生成catvod的T3配置，catDir:Z:\workspace\five-platform-test\drpy-node\spider\catvod,源数量: 24
+Error processing file mtv60w[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\mtv60w[?].js'
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\catvod\alist.js fileSize:31.04 KB
+[CAT-alist] alias name: Alist[盘](cat),typeof _ext:string,_ext: H4sIAAAAAAAAA9PT088qzs/TT8zJLC7RAzEB657OqRIAAAA=
+Loading RuleObject: Z:\workspace\five-platform-test\drpy-node\spider\catvod\TuneHub[B].js fileSize:66.47 KB
+Error processing file yikm[??].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\yikm[??].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ???.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????.js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ??????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??????.js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??.js'
+Error processing file ????.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????.js'
+Error processing file ???.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???.js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ???[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\???[?].js'
+Error processing file ????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\????[?].js'
+Error processing file ??.js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??.js'
+Error processing file ??????[B].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??????[B].js'
+Error processing file ??[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\??[?].js'
+Error processing file ?????[?].js: UNKNOWN: Unknown error, open 'Z:\workspace\five-platform-test\drpy-node\spider\catvod\?????[?].js'
+batchExecute completed with max_task: 2 and 2 successful tasks.
+{"level":30,"time":"2026-12-03 01:11:36","pid":32,"hostname":"CUBEBOX-","reqId":"req-1","res":{"statusCode":null,"headers":{"access-control-allow-origin":"*","access-control-allow-methods":"GET, POST, PUT, DELETE, OPTIONS","access-control-allow-headers":"Content-Type, Authorization, X-Requested-With","access-control-allow-credentials":"true","content-type":"application/json; charset=utf-8","content-length":"19843"}},"responseTime":40.444600000046194,"msg":"request completed"}

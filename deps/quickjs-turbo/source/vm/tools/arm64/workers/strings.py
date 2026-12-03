@@ -72,6 +72,39 @@ def generate(source, output, core, layout, enabled):
                 + '),int (*)(JSFrameRegisterState*)),"actual target string C state ABI");\n'
             )
         t += '_Static_assert(__builtin_types_compatible_p(__typeof__(&JS_FrameSharedConcatRope),JSValue (*)(JSContext*,JSValue,JSValue)),"actual target string aggregate ABI");\n'
+
+        # AArch64 native fast path for o[k] with a dynamic string key. Kept in
+        # this generator wrapper rather than the shared boundary source because
+        # that source is sha-pinned by the cross-target ABI contract. The helper
+        # is PURE: it only performs the policy check and calls the pure
+        # js_try_get_property_string lookup, producing out on a hit; it never
+        # touches state or calls back into any slow entry. The caller
+        # (JS_FrameInterpSlow, injected by literals.py) owns the stack writeback
+        # and, on a miss, simply falls through to the original slow path. This
+        # avoids any recursion through JS_FrameInterpSlow.
+        obj_key_fn = r"""
+/* Process policy: 0=unconfigured, 1=enabled, 2=disabled(QJS_DISABLE_OBJ_STRING_KEY_FAST). */
+static _Atomic unsigned char qjs_aarch64_obj_strkey_mode
+    __attribute__((section(".bss.qjs_strings")));
+
+/* Pure lookup for o[k] with a dynamic string key on an ordinary object.
+ * Returns true and sets *out on a hit; leaves all state untouched on a miss.
+ * js_try_get_property_string is pure (js_dup result / JS_FreeValue key; no JS,
+ * alloc, throw or GC) and compiled into this same translation unit. */
+LINUX_STRING_CODE int JS_AArch64TryObjStringKey(JSFrameRegisterState *state, JSValue *out)
+{
+    JSFrame *frame = state->frame;
+    JSContext *ctx = frame->bytecode->realm;
+    JSValue *sp = state->sp;
+    if (linux_string_policy(&qjs_aarch64_obj_strkey_mode,
+                            "QJS_DISABLE_OBJ_STRING_KEY_FAST") != 1)
+        return 0;
+    return js_try_get_property_string(ctx, sp[-2], sp[-1], out) ? 1 : 0;
+}
+
+"""
+        signature = "LINUX_STRING_CODE int JS_FrameLinuxStringSlow(JSFrameRegisterState *state)"
+        t = replace_one(t, signature, obj_key_fn + signature, "aarch64 obj-string-key fn insertion")
         t += "#undef LINUX_STRING_CODE\n"
         p.write_text(t)
         record.update(

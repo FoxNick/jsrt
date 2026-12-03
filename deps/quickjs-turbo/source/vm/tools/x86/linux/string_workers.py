@@ -263,6 +263,89 @@ def generate(source, output, core, adapter, layout):
 int JS_FrameLocalRopeAppendStep(JSFrameRegisterState *);
 int JS_FrameLinuxStringConcat(JSFrameRegisterState *);
 """
+
+    # x86-only native fast path for o[k] with a dynamic string key. Kept in the
+    # generator rather than the shared boundary source because that source is
+    # sha-pinned by a cross-target ABI contract; this path also depends on the
+    # x86-only js_try_get_property_string backport and the SysV state ABI.
+    obj_key_fn = r"""
+/* Process policy: 0=unconfigured, 1=enabled, 2=disabled(QJS_DISABLE_OBJ_STRING_KEY_FAST). */
+static _Atomic unsigned char qjs_linux_obj_strkey_mode
+    __attribute__((section(".bss.qjs_strings")));
+
+/* Atomless fast path for o[k] with a dynamic string key on an ordinary object.
+ * interp_get_array_el falls into interp_slow whenever the key tag is not INT;
+ * a string key otherwise rebuilds the whole interpreter just to run
+ * JS_GetPropertyValue -> js_try_get_property_string. That C helper is pure
+ * (js_dup of the result, JS_FreeValue of the key; no JS/alloc/throw/GC) and is
+ * compiled into the same translation unit. Call it directly in the existing
+ * interp_slow C activation so a hit resumes fast dispatch without a rebuild.
+ * On miss the key is still owned by the stack, so untouched state falls through
+ * to the full slow path. On hit we publish SF and pair begin_c/finish_c exactly
+ * as JS_FrameStringIndexStep does. get_array_el consumes obj+key and pushes one
+ * result; get_array_el2 keeps obj and replaces only the key slot. */
+LINUX_STRING_CODE int JS_FrameObjectStringKeyStep(JSFrameRegisterState *state)
+{
+    JSFrame *frame = state->frame;
+    JSValue *sp = state->sp;
+    unsigned opcode = *state->pc;
+    JSContext *ctx = frame->bytecode->realm;
+    JSValue out;
+
+    if (linux_string_policy(&qjs_linux_obj_strkey_mode,
+                            "QJS_DISABLE_OBJ_STRING_KEY_FAST") != 1)
+        return JS_FrameInterpSlow(state);
+    if (!js_try_get_property_string(ctx, sp[-2], sp[-1], &out))
+        return JS_FrameInterpSlow(state);
+
+    uint8_t *pc = state->pc + 1;
+    state->rt->current_stack_frame = &frame->sf;
+    frame->saved_sp = sp;
+    frame->sf.cur_sp = sp;
+    frame->sf.cur_pc = pc;
+    js_frame_begin_c(state);
+    if (opcode == OP_get_array_el) {
+        JSValue consumed = sp[-2];
+        sp[-2] = out;
+        sp[-1] = JS_UNDEFINED;
+        sp--;
+        state->sp = sp;
+        frame->saved_sp = sp;
+        frame->sf.cur_sp = sp;
+        frame->sf.cur_pc = pc;
+        /* prop (old sp[-1]) was consumed by the fast helper; release obj. */
+        JS_FreeValue(ctx, consumed);
+    } else {
+        /* prop was consumed by the fast helper; obj stays in sp[-2]. */
+        sp[-1] = out;
+        state->sp = sp;
+        frame->saved_sp = sp;
+        frame->sf.cur_sp = sp;
+        frame->sf.cur_pc = pc;
+    }
+    state->pc = pc;
+    js_frame_finish_c(state);
+    return 0;
+}
+
+"""
+    slow_def = "LINUX_STRING_CODE int JS_FrameLinuxStringSlow(JSFrameRegisterState *state)"
+    policy = replace_one(policy, slow_def, obj_key_fn + slow_def, "obj-string-key fn insertion")
+    policy = replace_one(
+        policy,
+        "            return JS_FrameStringIndexStep(state);\n"
+        "    }\n"
+        "    return JS_FrameInterpSlow(state);\n}",
+        "            return JS_FrameStringIndexStep(state);\n"
+        "        if ((opcode == OP_get_array_el || opcode == OP_get_array_el2) &&\n"
+        "            JS_VALUE_GET_TAG(state->sp[-2]) == JS_TAG_OBJECT &&\n"
+        "            JS_VALUE_GET_TAG(state->sp[-1]) == JS_TAG_STRING)\n"
+        "            return JS_FrameObjectStringKeyStep(state);\n"
+        "    }\n"
+        "    return JS_FrameInterpSlow(state);\n}",
+        "obj-string-key slow dispatch",
+    )
+
     text = (
         control
         + "\n"
