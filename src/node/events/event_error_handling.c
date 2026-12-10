@@ -120,10 +120,8 @@ JSValue js_event_emitter_emit_with_error_handling(JSContext* ctx, JSValueConst t
       JS_FreeCString(ctx, event_name);
       return JS_EXCEPTION;
     } else {
-      // Create a generic error
-      JSValue error = JS_NewError(ctx);
-      JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Unhandled error event"));
-      JS_Throw(ctx, error);
+      // Create a generic error (engine-native: includes backtrace)
+      JS_ThrowPlainError(ctx, "Unhandled error event");
       JS_FreeCString(ctx, event_name);
       return JS_EXCEPTION;
     }

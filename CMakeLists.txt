@@ -846,7 +846,10 @@ list(REMOVE_ITEM JSRT_CRYPTO_FILES
 list(REMOVE_ITEM JSRT_HTTP_FILES 
     "${CMAKE_SOURCE_DIR}/src/http/fetch.c")
 list(REMOVE_ITEM JSRT_UTIL_FILES 
-    "${CMAKE_SOURCE_DIR}/src/util/http_client.c")
+    "${CMAKE_SOURCE_DIR}/src/util/http_client.c"
+    # 使用 libqjs.a 内 quickjs-libc.c.o 导出的原生 js_std_dump_error，
+    # 不编译手写 shim（功能更强：JS_IsError 判定 + cause 链 + 非 Error backtrace）
+    "${CMAKE_SOURCE_DIR}/src/util/js_std_compat.c")
 # Add unified core and static HTTP implementations
 list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_unified.c")
 list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_setup.c")
@@ -873,8 +876,7 @@ set(JSRT_LIB_FILES
     ${NODE_SOURCES}
     src/jsrt.c
     src/repl.c
-    src/runtime.c
-    src/util/js_std_compat.c)
+    src/runtime.c)
 
 # Android: libuv 1.43.0 (from uv.zip) includes android-ifaddrs.c (getifaddrs)
 # and linux-syscalls.c (uv__preadv/uv__pwritev via syscall). However,

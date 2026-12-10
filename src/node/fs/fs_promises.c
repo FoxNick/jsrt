@@ -356,9 +356,7 @@ static JSValue filehandle_read(JSContext* ctx, JSValueConst this_val, int argc, 
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   // Parse arguments: read(buffer, offset, length, position)
@@ -481,9 +479,7 @@ static JSValue filehandle_write(JSContext* ctx, JSValueConst this_val, int argc,
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   // Parse arguments: write(buffer, offset, length, position)
@@ -636,9 +632,7 @@ static JSValue filehandle_stat(JSContext* ctx, JSValueConst this_val, int argc, 
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   // Create Promise
@@ -686,9 +680,7 @@ static JSValue filehandle_chmod(JSContext* ctx, JSValueConst this_val, int argc,
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 1) {
@@ -746,9 +738,7 @@ static JSValue filehandle_chown(JSContext* ctx, JSValueConst this_val, int argc,
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 2) {
@@ -805,9 +795,7 @@ static JSValue filehandle_utimes(JSContext* ctx, JSValueConst this_val, int argc
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 2) {
@@ -864,9 +852,7 @@ static JSValue filehandle_truncate(JSContext* ctx, JSValueConst this_val, int ar
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   int64_t len = 0;
@@ -919,9 +905,7 @@ static JSValue filehandle_sync(JSContext* ctx, JSValueConst this_val, int argc, 
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   // Create Promise
@@ -969,9 +953,7 @@ static JSValue filehandle_datasync(JSContext* ctx, JSValueConst this_val, int ar
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   // Create Promise
@@ -1097,9 +1079,7 @@ static JSValue filehandle_readFile(JSContext* ctx, JSValueConst this_val, int ar
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   // Create Promise
@@ -1171,9 +1151,7 @@ static JSValue filehandle_writeFile(JSContext* ctx, JSValueConst this_val, int a
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 1) {
@@ -1280,9 +1258,7 @@ static JSValue filehandle_appendFile(JSContext* ctx, JSValueConst this_val, int 
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 1) {
@@ -1447,9 +1423,7 @@ static JSValue filehandle_readv(JSContext* ctx, JSValueConst this_val, int argc,
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 1 || !JS_IsArray(ctx, argv[0])) {
@@ -1573,9 +1547,7 @@ static JSValue filehandle_writev(JSContext* ctx, JSValueConst this_val, int argc
   }
 
   if (fh->closed) {
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "File handle is closed"));
-    return JS_Throw(ctx, error);
+    return JS_ThrowPlainError(ctx, "File handle is closed");
   }
 
   if (argc < 1 || !JS_IsArray(ctx, argv[0])) {
