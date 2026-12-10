@@ -846,10 +846,27 @@ list(REMOVE_ITEM JSRT_CRYPTO_FILES
 list(REMOVE_ITEM JSRT_HTTP_FILES 
     "${CMAKE_SOURCE_DIR}/src/http/fetch.c")
 list(REMOVE_ITEM JSRT_UTIL_FILES 
-    "${CMAKE_SOURCE_DIR}/src/util/http_client.c"
-    # 使用 libqjs.a 内 quickjs-libc.c.o 导出的原生 js_std_dump_error，
-    # 不编译手写 shim（功能更强：JS_IsError 判定 + cause 链 + 非 Error backtrace）
-    "${CMAKE_SOURCE_DIR}/src/util/js_std_compat.c")
+    "${CMAKE_SOURCE_DIR}/src/util/http_client.c")
+
+# js_std_dump_error: prefer the engine-native symbol exported by libqjs.a
+# (quickjs-libc.c.o: JS_IsError + cause chain + non-Error backtrace, closer to
+# Node). Some prebuilt libs (e.g. the NDK-rebuilt Android arm64 lib) omit
+# quickjs-libc.c and thus do NOT export it; in that case keep the hand-written
+# shim so linking still succeeds. Detect the symbol from the selected library.
+find_program(QJS_NM_TOOL nm)
+if(QJS_NM_TOOL)
+    execute_process(
+        COMMAND ${QJS_NM_TOOL} -g "${QJS_TURBO_LIB}"
+        OUTPUT_VARIABLE _qjs_symbols
+        ERROR_QUIET)
+    if(_qjs_symbols MATCHES " T js_std_dump_error")
+        list(REMOVE_ITEM JSRT_UTIL_FILES
+            "${CMAKE_SOURCE_DIR}/src/util/js_std_compat.c")
+        message(STATUS "js_std_dump_error: using engine-native symbol from ${QJS_TURBO_LIB}")
+    else()
+        message(STATUS "js_std_dump_error: lib has no native symbol, using js_std_compat shim")
+    endif()
+endif()
 # Add unified core and static HTTP implementations
 list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_unified.c")
 list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_setup.c")
