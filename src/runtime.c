@@ -846,15 +846,18 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
 }
 
 bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
-  JSContext* ctx1;
+  JSContext* ctx1 = NULL;
   int status = JS_ExecutePendingJob(JS_GetRuntime(rt->ctx), &ctx1);
   // JSRT_Debug("runtime execute pending job: status=%d", status);
   if (status < 0) {
-    JSValue e = JS_GetException(rt->ctx);
+    /* 异常属于 JS_ExecutePendingJob 返回的 ctx1（可能是 VM 子上下文），
+     * 必须用同一个 ctx 取异常并释放，否则取错 context 导致异常丢失/泄漏。 */
+    JSContext* err_ctx = ctx1 ? ctx1 : rt->ctx;
+    JSValue e = JS_GetException(err_ctx);
     char* s = JSRT_RuntimeGetExceptionString(rt, e);
     fprintf(stderr, "%s\n", s);
     free(s);
-    JSRT_RuntimeFreeValue(rt, e);
+    JS_FreeValue(err_ctx, e);
     return false;
   }
 
@@ -950,14 +953,19 @@ JSRT_CompileResult JSRT_RuntimeCompileToBytecode(JSRT_Runtime* rt, const char* f
 
   result.data = out_buf;
   result.size = out_buf_len;
+  result.rt = rt->rt;  /* 用匹配引擎分配器的 js_free_rt 释放 */
   return result;
 }
 
 void JSRT_CompileResultFree(JSRT_CompileResult* result) {
   if (result->data) {
-    // QuickJS allocated memory needs to be freed with js_free_rt or regular free
-    // Since JS_WriteObject allocates with js_malloc which uses malloc internally
-    free(result->data);
+    /* JS_WriteObject 经 js_dbuf_init 走 js_realloc_rt，必须由同一 runtime 的
+     * js_free_rt 释放；libc free() 在 hybrid_gc/arena 分配器下会崩溃或泄漏。 */
+    if (result->rt) {
+      js_free_rt(result->rt, result->data);
+    } else {
+      free(result->data);
+    }
     result->data = NULL;
   }
   if (result->error) {

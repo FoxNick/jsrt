@@ -337,7 +337,12 @@ static void fetch_settle_reject(jsrt_fetch_context_t* ctx, JSValue error) {
       JS_FreeValue(jctx, ctx->resolve_func);
       ctx->resolve_func = JS_UNDEFINED;
     }
-    JS_Call(jctx, fn, JS_UNDEFINED, 1, &error);
+    JSValue ret = JS_Call(jctx, fn, JS_UNDEFINED, 1, &error);
+    if (JS_IsException(ret)) {
+      JSValue exc = JS_GetException(jctx);  /* 消费回调异常，避免悬挂 */
+      JS_FreeValue(jctx, exc);
+    }
+    JS_FreeValue(jctx, ret);  /* JS_Call 返回值必须释放，否则每次 settle 泄漏 */
     JS_FreeValue(jctx, fn);
   }
   if (jctx)
@@ -354,7 +359,12 @@ static void fetch_settle_resolve(jsrt_fetch_context_t* ctx, JSValue value) {
       JS_FreeValue(jctx, ctx->reject_func);
       ctx->reject_func = JS_UNDEFINED;
     }
-    JS_Call(jctx, fn, JS_UNDEFINED, 1, &value);
+    JSValue ret = JS_Call(jctx, fn, JS_UNDEFINED, 1, &value);
+    if (JS_IsException(ret)) {
+      JSValue exc = JS_GetException(jctx);
+      JS_FreeValue(jctx, exc);
+    }
+    JS_FreeValue(jctx, ret);  /* JS_Call 返回值必须释放 */
     JS_FreeValue(jctx, fn);
   }
   if (jctx)
@@ -1806,20 +1816,12 @@ static int jsrt_store_body_as_arraybuffer(JSContext* ctx, JSValue obj, JSValueCo
   return 0;
 }
 
-// Helper: build a resolved Promise(value) using the global Promise constructor.
+// Helper: build a fulfilled Promise(value).
+// 用引擎原生 JS_NewSettledPromise（内部直接使用 ctx->promise_ctor），
+// 省去每请求两次全局属性查找 + 一次 JS_Call；语义与 Promise.resolve(v)
+// 一致且不受全局 Promise 篡改影响。
 static JSValue jsrt_resolved_promise(JSContext* ctx, JSValueConst value) {
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
-  JS_FreeValue(ctx, global);
-  if (JS_IsException(promise_ctor) || JS_IsUndefined(promise_ctor) || JS_IsNull(promise_ctor)) {
-    JS_FreeValue(ctx, promise_ctor);
-    return JS_NULL;
-  }
-  JSValue resolve_func = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue promise = JS_Call(ctx, resolve_func, promise_ctor, 1, &value);
-  JS_FreeValue(ctx, resolve_func);
-  JS_FreeValue(ctx, promise_ctor);
-  return promise;
+  return JS_NewSettledPromise(ctx, false, value);
 }
 
 // formData() body method — FormData parsing is not implemented; resolves with
@@ -2303,14 +2305,9 @@ static JSValue response_error_static(JSContext* ctx, JSValueConst this_val, int 
 static JSValue response_json_static(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue body = (argc >= 1) ? argv[0] : JS_UNDEFINED;
 
-  // JSON.stringify(body)
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue json_obj = JS_GetPropertyStr(ctx, global, "JSON");
-  JSValue stringify_fn = JS_GetPropertyStr(ctx, json_obj, "stringify");
-  JSValue json_str = JS_Call(ctx, stringify_fn, json_obj, 1, &body);
-  JS_FreeValue(ctx, stringify_fn);
-  JS_FreeValue(ctx, json_obj);
-  JS_FreeValue(ctx, global);
+  // 用引擎原生 JSON.stringify（Node 内部行为，不受全局 JSON 篡改影响），
+  // 省去全局对象与 JSON.stringify 的两次属性查找 + JS_Call。
+  JSValue json_str = JS_JSONStringify(ctx, body, JS_UNDEFINED, JS_UNDEFINED);
 
   if (JS_IsException(json_str))
     return json_str;

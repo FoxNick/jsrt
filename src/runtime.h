@@ -96,6 +96,7 @@ typedef struct {
   uint8_t* data;
   size_t size;
   char* error;
+  JSRuntime* rt;  /* JS_WriteObject 用 js_malloc_rt 分配，释放需匹配的 js_free_rt */
 } JSRT_CompileResult;
 
 JSRT_CompileResult JSRT_RuntimeCompileToBytecode(JSRT_Runtime* rt, const char* filename, const char* code,

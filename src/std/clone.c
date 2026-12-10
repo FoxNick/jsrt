@@ -1,6 +1,7 @@
 #include "clone.h"
 
 #include <quickjs.h>
+#include <quickjs-turbo.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -186,26 +187,15 @@ static JSValue JSRT_CloneObject(JSContext* ctx, JSValue object, JSRT_CloneMap* m
 }
 
 static JSValue JSRT_CloneDate(JSContext* ctx, JSValue date) {
-  // Get the time value from the Date object
-  JSValue getTime = JS_GetPropertyStr(ctx, date, "getTime");
-  if (JS_IsException(getTime)) {
+  // 直接读取 [[DateValue]] 内部槽并用引擎原生构造器创建 Date：
+  // 相比 getTime()+全局 Date 构造，省两次属性查找/两次 JS 调用，且不受
+  // 用户 monkey-patch Date.prototype.getTime / 全局 Date 影响，符合
+  // structuredClone 的 Date 语义（Node 标准）。
+  double epoch_ms;
+  if (QJS_GetDateValue(ctx, date, &epoch_ms) < 0) {
     return JS_EXCEPTION;
   }
-
-  JSValue time_val = JS_Call(ctx, getTime, date, 0, NULL);
-  JS_FreeValue(ctx, getTime);
-
-  if (JS_IsException(time_val)) {
-    return JS_EXCEPTION;
-  }
-
-  // Create new Date with the same time
-  JSValue date_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Date");
-  JSValue cloned_date = JS_CallConstructor(ctx, date_ctor, 1, &time_val);
-  JS_FreeValue(ctx, date_ctor);
-  JS_FreeValue(ctx, time_val);
-
-  return cloned_date;
+  return JS_NewDate(ctx, epoch_ms);
 }
 
 static JSValue JSRT_CloneRegExp(JSContext* ctx, JSValue regexp) {

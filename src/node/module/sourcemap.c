@@ -1190,26 +1190,41 @@ static JSValue decode_inline_source_map(JSContext* ctx, const char* data_url) {
     return JS_EXCEPTION;
   }
 
-  // Use QuickJS's JSON.parse to parse the decoded string
-  // First, decode base64 manually
-  const char* b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  // base64 解码：用静态 256 项查表代替每字符 strchr 线性扫描（O(n*64)->O(n)）。
+  // 表项 -1 表示非法字符。
+  static const int8_t b64_lut[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
   size_t out_pos = 0;
   uint32_t val = 0;
   int val_b = -8;
 
   for (size_t i = 0; i < base64_len; i++) {
-    char c = base64_data[i];
+    unsigned char c = (unsigned char)base64_data[i];
     if (c == '=' || c == '\n' || c == '\r' || c == ' ') {
       continue;
     }
-
-    const char* p = strchr(b64_chars, c);
-    if (!p) {
+    int d = b64_lut[c];
+    if (d < 0) {
       js_free(ctx, decoded);
       return JS_UNDEFINED;
     }
 
-    val = (val << 6) | (p - b64_chars);
+    val = (val << 6) | (uint32_t)d;
     val_b += 6;
 
     if (val_b >= 0) {
@@ -1220,31 +1235,11 @@ static JSValue decode_inline_source_map(JSContext* ctx, const char* data_url) {
 
   decoded[out_pos] = '\0';
 
-  // Parse JSON
-  JSValue json_str = JS_NewStringLen(ctx, decoded, out_pos);
+  // 直接用引擎原生 JSON 解析器：省去构造临时 JS 字符串 + 全局查找
+  // JSON.parse + JS_Call，且不受用户篡改全局 JSON.parse 影响（sourcemap
+  // 属可信基础设施解析）。JS_ParseJSON 直接接收缓冲区与长度。
+  JSValue result = JS_ParseJSON(ctx, decoded, out_pos, "sourcemap");
   js_free(ctx, decoded);
-
-  if (JS_IsException(json_str)) {
-    return JS_EXCEPTION;
-  }
-
-  // Get JSON.parse
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue json_obj = JS_GetPropertyStr(ctx, global, "JSON");
-  JSValue parse_fn = JS_GetPropertyStr(ctx, json_obj, "parse");
-  JS_FreeValue(ctx, global);
-  JS_FreeValue(ctx, json_obj);
-
-  if (JS_IsException(parse_fn)) {
-    JS_FreeValue(ctx, json_str);
-    return JS_EXCEPTION;
-  }
-
-  // Call JSON.parse
-  JSValue result = JS_Call(ctx, parse_fn, JS_UNDEFINED, 1, &json_str);
-  JS_FreeValue(ctx, parse_fn);
-  JS_FreeValue(ctx, json_str);
-
   return result;
 }
 

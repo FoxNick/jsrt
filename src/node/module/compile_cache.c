@@ -990,7 +990,8 @@ cleanup:
     free(code_path);
   }
   if (bytecode_data) {
-    free(bytecode_data);
+    /* JS_WriteObject 走 js_realloc_rt(ctx->rt)，须用 js_free_rt 释放 */
+    js_free_rt(JS_GetRuntime(ctx), bytecode_data);
   }
   free(key);
   return success;

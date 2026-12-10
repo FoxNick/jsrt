@@ -1103,18 +1103,9 @@ JSValue jsrt_http_message_to_js(JSContext* ctx, jsrt_http_message_t* message) {
       JS_SetPropertyStr(ctx, trailer_headers, "forEach",
                         JS_NewCFunction(ctx, headers_foreach_method, "forEach", 1));
     }
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
-    JS_FreeValue(ctx, global);
-    if (!JS_IsException(promise_ctor) && !JS_IsUndefined(promise_ctor)) {
-      JSValue resolve_func = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-      JSValue trailer_promise = JS_Call(ctx, resolve_func, promise_ctor, 1, &trailer_headers);
-      JS_SetPropertyStr(ctx, obj, "trailer", trailer_promise);
-      JS_FreeValue(ctx, resolve_func);
-    } else {
-      JS_SetPropertyStr(ctx, obj, "trailer", JS_NULL);
-    }
-    JS_FreeValue(ctx, promise_ctor);
+    // 引擎原生构造已兑现的 Promise(trailer_headers)，省全局查找 + JS_Call
+    JSValue trailer_promise = JS_NewSettledPromise(ctx, false, trailer_headers);
+    JS_SetPropertyStr(ctx, obj, "trailer", trailer_promise);
     JS_FreeValue(ctx, trailer_headers);
   }
 
