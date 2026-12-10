@@ -70,7 +70,7 @@ static const char JSRT_UTIL_EXTRA_JS[] =
   "    isNullOrUndefinedOrEmpty: function (v) { return v === null || v === undefined || v === ''; },\n"
   "    parseArgs: parseArgs,\n"
   "    stripVTControlCharacters: function (s) { return String(s).replace(/\\u001b\\[[0-9;]*m/g, ''); },\n"
-  "    toUSVString: function (s) { return String(s); },\n"
+  "    toUSVString: function (s) { return String(s).replace(/[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[\\uD800-\\uDBFF]|[\\uDC00-\\uDFFF]/g, function (m) { return m.length === 2 ? m : '\\ufffd'; }); },\n"
   "    styleText: function (style, text) { return String(text); },\n"
   "    debug: function (namespace) { var f = function () {}; f.enabled = false; return f; },\n"
   "    log: function () {},\n"

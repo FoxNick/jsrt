@@ -814,6 +814,21 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_SetPropertyStr(ctx, stream_ctor, "pipeline", JS_GetPropertyStr(ctx, stream_module, "pipeline"));
   JS_SetPropertyStr(ctx, stream_ctor, "finished", JS_GetPropertyStr(ctx, stream_module, "finished"));
 
+  // Mirror the standard stream predicates / HWM helper onto the exported
+  // constructor (require('stream') returns this constructor, not stream_module).
+  static const char* predicate_names[] = {
+    "isReadable", "isWritable", "isErrored", "isDestroyed", "isDisturbed",
+    "getDefaultHighWaterMark", NULL
+  };
+  for (int i = 0; predicate_names[i]; i++) {
+    JSValue v = JS_GetPropertyStr(ctx, stream_module, predicate_names[i]);
+    if (!JS_IsUndefined(v)) {
+      JS_SetPropertyStr(ctx, stream_ctor, predicate_names[i], v);  // moves ref
+    } else {
+      JS_FreeValue(ctx, v);
+    }
+  }
+
   // Expose Stream on the returned module object
   JS_SetPropertyStr(ctx, stream_ctor, "Stream", JS_DupValue(ctx, stream_ctor));
 

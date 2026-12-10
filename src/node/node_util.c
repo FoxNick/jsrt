@@ -250,7 +250,9 @@ static JSValue js_util_inspect(JSContext* ctx, JSValueConst this_val, int argc, 
   JSValue fn = JS_Eval(ctx, JSRT_INSPECT_JS, strlen(JSRT_INSPECT_JS),
                        "node:util.inspect", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(fn)) return fn;
-  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, 1, argv);
+  // Forward the options object (2nd arg) so depth / maxArrayLength work.
+  int nargs = argc > 1 ? 2 : 1;
+  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, nargs, argv);
   JS_FreeValue(ctx, fn);
   return result;
 }
@@ -1045,6 +1047,15 @@ static JSValue js_util_types_is_weak_set(JSContext* ctx, JSValueConst this_val, 
   return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "WeakSet"));
 }
 
+// util.types.isProxy(val) — detect Proxy objects via engine-native API.
+static JSValue js_util_types_is_proxy(JSContext* ctx, JSValueConst this_val, int argc,
+                                       JSValueConst* argv) {
+  if (argc < 1 || !JS_IsObject(argv[0])) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, JS_IsProxy(argv[0]));
+}
+
 // util.types.isNativeError(val) — any native Error or subclass
 static JSValue js_util_types_is_native_error(JSContext* ctx, JSValueConst this_val, int argc,
                                               JSValueConst* argv) {
@@ -1230,6 +1241,10 @@ JSValue JSRT_InitNodeUtil(JSContext* ctx) {
   // Native Error
   JS_SetPropertyStr(ctx, types_obj, "isNativeError",
                     JS_NewCFunction(ctx, js_util_types_is_native_error, "isNativeError", 1));
+
+  // Proxy (engine-native detection)
+  JS_SetPropertyStr(ctx, types_obj, "isProxy",
+                    JS_NewCFunction(ctx, js_util_types_is_proxy, "isProxy", 1));
 
   JS_SetPropertyStr(ctx, util_obj, "types", types_obj);
 

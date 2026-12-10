@@ -360,6 +360,34 @@ void js_stream_init_utilities(JSContext* ctx, JSValue stream_module) {
   // Add finished() function
   JS_SetPropertyStr(ctx, stream_module, "finished", JS_NewCFunction(ctx, js_stream_finished, "finished", 2));
 
+  // Node stream predicates + getDefaultHighWaterMark. These are thin wrappers
+  // over the instance state flags exposed by the stream classes (readable /
+  // writable / destroyed / errored / readableDidRead), so they work for both
+  // the native stream objects and user subclasses without instanceof checks.
+  {
+    static const char predicates_js[] =
+      "(function(m){\n"
+      "  function obj(o){ return o !== null && (typeof o === 'object' || typeof o === 'function'); }\n"
+      "  m.isReadable = function(s){ return !!(obj(s) && s.readable === true); };\n"
+      "  m.isWritable = function(s){ return !!(obj(s) && s.writable === true); };\n"
+      "  m.isErrored = function(s){ return !!(obj(s) && s.errored != null); };\n"
+      "  m.isDestroyed = function(s){ return !!(obj(s) && s.destroyed === true); };\n"
+      "  m.isDisturbed = function(s){ return !!(obj(s) && (s.readableDidRead === true || s.listenerCount && s.listenerCount('data') > 0)); };\n"
+      "  m.getDefaultHighWaterMark = function(opts){\n"
+      "    return opts && opts.objectMode ? 16 : 16384;\n"
+      "  };\n"
+      "  return m;\n"
+      "})\n";
+    JSValue fn = JS_Eval(ctx, predicates_js, strlen(predicates_js) - 1, "<stream-predicates>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue args[1] = { JS_DupValue(ctx, stream_module) };
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, args);
+      JS_FreeValue(ctx, r);  // returns stream_module; no extra owner
+      JS_FreeValue(ctx, args[0]);
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   // Add Readable.from() static method
   JSValue readable_ctor = JS_GetPropertyStr(ctx, stream_module, "Readable");
   if (!JS_IsUndefined(readable_ctor)) {

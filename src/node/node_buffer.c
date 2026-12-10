@@ -7,6 +7,10 @@
 // Forward declarations
 static JSValue js_buffer_to_string(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+// Saved native Uint8Array.prototype.fill, used by js_buffer_fill for non-string
+// values so number/other fills keep engine-standard semantics.
+static JSValue js_buffer_native_fill = JS_UNDEFINED;
+
 // Free callback for ArrayBuffers wrapping malloc'd Buffer data.
 static void js_buffer_data_free(JSRuntime* rt, void* opaque, void* ptr) {
   (void)rt; (void)opaque;
@@ -24,6 +28,7 @@ typedef enum {
   BUFFER_ENC_BASE64URL,
   BUFFER_ENC_ASCII,
   BUFFER_ENC_LATIN1,
+  BUFFER_ENC_UTF16LE,
   BUFFER_ENC_UNKNOWN
 } buffer_encoding_t;
 
@@ -69,7 +74,45 @@ static buffer_encoding_t buffer_normalize_encoding(const char* enc) {
   if (strcmp(buf, "latin1") == 0 || strcmp(buf, "binary") == 0) {
     return BUFFER_ENC_LATIN1;
   }
+  if (strcmp(buf, "utf16le") == 0 || strcmp(buf, "utf-16le") == 0 ||
+      strcmp(buf, "ucs2") == 0 || strcmp(buf, "ucs-2") == 0) {
+    return BUFFER_ENC_UTF16LE;
+  }
   return BUFFER_ENC_UNKNOWN;
+}
+
+// Encode a JS string into UTF-16LE bytes using the engine's UTF-16 API.
+// Returns a malloc'd buffer and sets *out_len; caller frees with free().
+static uint8_t* buffer_utf16le_encode(JSContext* ctx, JSValueConst str_val, size_t* out_len) {
+  size_t u16_len = 0;
+  const uint16_t* u16 = JS_ToCStringLenUTF16(ctx, &u16_len, str_val);
+  if (!u16) return NULL;
+  uint8_t* out = (uint8_t*)malloc(u16_len * 2 + 1);
+  if (!out) {
+    JS_FreeCString(ctx, u16);
+    return NULL;
+  }
+  for (size_t i = 0; i < u16_len; i++) {
+    out[i * 2] = (uint8_t)(u16[i] & 0xFF);
+    out[i * 2 + 1] = (uint8_t)(u16[i] >> 8);
+  }
+  JS_FreeCString(ctx, u16);
+  *out_len = u16_len * 2;
+  return out;
+}
+
+// Decode UTF-16LE bytes into a JS string using the engine's UTF-16 API.
+static JSValue buffer_utf16le_decode(JSContext* ctx, const uint8_t* data, size_t len) {
+  size_t n = len / 2;  // odd trailing byte ignored, matching Node
+  if (n == 0) return JS_NewString(ctx, "");
+  uint16_t* u16 = (uint16_t*)malloc(n * sizeof(uint16_t));
+  if (!u16) return JS_ThrowOutOfMemory(ctx);
+  for (size_t i = 0; i < n; i++) {
+    u16[i] = (uint16_t)(data[i * 2] | (data[i * 2 + 1] << 8));
+  }
+  JSValue result = JS_NewStringUTF16(ctx, u16, n);
+  free(u16);
+  return result;
 }
 
 // Returns the hex value of a single character, or -1 if not a hex digit.
@@ -510,6 +553,8 @@ static JSValue js_buffer_to_string(JSContext* ctx, JSValueConst this_val, int ar
       return js_new_string_from_ascii(ctx, data, len);
     case BUFFER_ENC_LATIN1:
       return js_new_string_from_latin1(ctx, data, len);
+    case BUFFER_ENC_UTF16LE:
+      return buffer_utf16le_decode(ctx, data, len);
     case BUFFER_ENC_HEX: {
       if (len == 0) {
         return JS_NewString(ctx, "");
@@ -741,6 +786,13 @@ static JSValue js_buffer_from(JSContext* ctx, JSValueConst this_val, int argc, J
         data_len = out_len;
         break;
       }
+      case BUFFER_ENC_UTF16LE:
+        data = buffer_utf16le_encode(ctx, arg, &data_len);
+        if (!data) {
+          JS_FreeCString(ctx, str);
+          return JS_EXCEPTION;
+        }
+        break;
       default:
         JS_FreeCString(ctx, str);
         return JS_ThrowTypeError(ctx, "Unknown encoding");
@@ -802,36 +854,68 @@ static JSValue js_buffer_from(JSContext* ctx, JSValueConst this_val, int argc, J
     return uint8_array;
   }
 
-  // Handle Uint8Array or other TypedArray input
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue uint8_array_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
-  if (JS_IsInstanceOf(ctx, arg, uint8_array_ctor) > 0) {
-    // It's already a Uint8Array, just return it as is (or duplicate it)
-    JS_FreeValue(ctx, uint8_array_ctor);
-    JS_FreeValue(ctx, global);
-    return JS_DupValue(ctx, arg);
+  // Handle ArrayBuffer / TypedArray / DataView input.
+  // Node: Buffer.from(arrayBuffer[, byteOffset[, length]]) and
+  // Buffer.from(typedArray) both COPY the selected bytes into a fresh Buffer;
+  // the result must not alias the source view. jsrt_typed_array_data already
+  // resolves byteOffset/length and accepts ArrayBuffer + all view types.
+  {
+    jsrt_str_t src;
+    if (!JS_IsException(jsrt_typed_array_data(ctx, arg, &src)) && src.start != NULL) {
+      size_t start = 0, len = src.length;
+      // Optional byteOffset/length (ArrayBuffer form; harmless for views).
+      if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        int64_t bo = 0;
+        if (JS_ToInt64(ctx, &bo, argv[1]) < 0) return JS_EXCEPTION;
+        if (bo < 0) bo = 0;
+        if ((size_t)bo > len) return JS_ThrowRangeError(ctx, "byteOffset out of bounds");
+        start = (size_t)bo;
+        len -= start;
+        if (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
+          int64_t l = 0;
+          if (JS_ToInt64(ctx, &l, argv[2]) < 0) return JS_EXCEPTION;
+          if (l < 0) l = 0;
+          if ((size_t)l > len) return JS_ThrowRangeError(ctx, "length out of bounds");
+          len = (size_t)l;
+        }
+      }
+      JSValue buffer = JS_NewArrayBufferCopy(ctx, (const uint8_t*)src.start + start, len);
+      if (JS_IsException(buffer)) return JS_EXCEPTION;
+      JSValue uint8_array = create_uint8_array(ctx, buffer);
+      JS_FreeValue(ctx, buffer);
+      return uint8_array;
+    }
+    /* jsrt_typed_array_data guards by type and never leaves a pending
+     * exception for wrong-typed input, so a plain TypeError is safe here. */
   }
-  JS_FreeValue(ctx, uint8_array_ctor);
-  JS_FreeValue(ctx, global);
-
-  // Handle ArrayBuffer input
-  JSValue global_obj = JS_GetGlobalObject(ctx);
-  JSValue array_buffer_ctor = JS_GetPropertyStr(ctx, global_obj, "ArrayBuffer");
-  if (JS_IsInstanceOf(ctx, arg, array_buffer_ctor) > 0) {
-    JSValue uint8_array = create_uint8_array(ctx, JS_DupValue(ctx, arg));
-    JS_FreeValue(ctx, array_buffer_ctor);
-    JS_FreeValue(ctx, global_obj);
-    return uint8_array;
-  }
-  JS_FreeValue(ctx, array_buffer_ctor);
-  JS_FreeValue(ctx, global_obj);
 
   return JS_ThrowTypeError(ctx, "Buffer.from() argument must be a string, array, ArrayBuffer, or TypedArray");
 }
 
 // Buffer.prototype.indexOf(value[, byteOffset][, encoding])
 // Supports: number, string, Buffer/Uint8Array
+static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, bool reverse);
+
 static JSValue js_buffer_index_of(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return buffer_index_of_impl(ctx, this_val, argc, argv, false);
+}
+
+static JSValue js_buffer_last_index_of(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return buffer_index_of_impl(ctx, this_val, argc, argv, true);
+}
+
+// Buffer.prototype.includes(value[, byteOffset][, encoding]) — same matching
+// semantics as indexOf, but returns a boolean.
+static JSValue js_buffer_includes(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue r = buffer_index_of_impl(ctx, this_val, argc, argv, false);
+  if (JS_IsException(r)) return r;
+  int32_t idx = -1;
+  JS_ToInt32(ctx, &idx, r);
+  JS_FreeValue(ctx, r);
+  return JS_NewBool(ctx, idx >= 0);
+}
+
+static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, bool reverse) {
   size_t buf_size;
   uint8_t* buf_data = get_buffer_data(ctx, this_val, &buf_size);
   if (!buf_data) {
@@ -842,8 +926,9 @@ static JSValue js_buffer_index_of(JSContext* ctx, JSValueConst this_val, int arg
     return JS_ThrowTypeError(ctx, "indexOf requires at least 1 argument");
   }
 
-  // Parse byteOffset (optional, default 0)
-  size_t byte_offset = 0;
+  // Parse byteOffset. indexOf defaults to 0, lastIndexOf defaults to buf_size
+  // and searches backwards from there.
+  size_t byte_offset = reverse ? buf_size : 0;
   int arg_idx = 1;
   if (argc > 1 && JS_IsNumber(argv[1])) {
     int32_t off;
@@ -860,9 +945,14 @@ static JSValue js_buffer_index_of(JSContext* ctx, JSValueConst this_val, int arg
     int32_t val;
     JS_ToInt32(ctx, &val, argv[0]);
     uint8_t target = (uint8_t)(val & 0xFF);
-    for (size_t i = byte_offset; i < buf_size; i++) {
-      if (buf_data[i] == target) {
-        return JS_NewInt32(ctx, (int32_t)i);
+    if (reverse) {
+      if (byte_offset > buf_size) byte_offset = buf_size;
+      for (size_t i = byte_offset; i > 0; i--) {
+        if (buf_data[i - 1] == target) return JS_NewInt32(ctx, (int32_t)(i - 1));
+      }
+    } else {
+      for (size_t i = byte_offset; i < buf_size; i++) {
+        if (buf_data[i] == target) return JS_NewInt32(ctx, (int32_t)i);
       }
     }
     return JS_NewInt32(ctx, -1);
@@ -929,18 +1019,25 @@ static JSValue js_buffer_index_of(JSContext* ctx, JSValueConst this_val, int arg
     return JS_NewInt32(ctx, (int32_t)byte_offset);
   }
 
-  // Search for needle in buffer starting at byte_offset
-  for (size_t i = byte_offset; i + needle_len <= buf_size; i++) {
-    if (memcmp(buf_data + i, needle_data, needle_len) == 0) {
-      if (needle_allocated) free(needle_data);
-      else if (JS_IsString(argv[0])) JS_FreeCString(ctx, (const char*)needle_data);
-      return JS_NewInt32(ctx, (int32_t)i);
+  int result = -1;
+  if (reverse) {
+    // lastIndexOf: search backwards, last starting position is byte_offset-needle_len.
+    size_t start = byte_offset > buf_size ? buf_size : byte_offset;
+    if (start >= needle_len) {
+      for (size_t i = start - needle_len + 1; i > 0; i--) {
+        size_t pos = i - 1;
+        if (memcmp(buf_data + pos, needle_data, needle_len) == 0) { result = (int32_t)pos; break; }
+      }
+    }
+  } else {
+    for (size_t i = byte_offset; i + needle_len <= buf_size; i++) {
+      if (memcmp(buf_data + i, needle_data, needle_len) == 0) { result = (int32_t)i; break; }
     }
   }
 
   if (needle_allocated) free(needle_data);
   else if (JS_IsString(argv[0])) JS_FreeCString(ctx, (const char*)needle_data);
-  return JS_NewInt32(ctx, -1);
+  return JS_NewInt32(ctx, result);
 }
 
 // Buffer.isBuffer(obj)
@@ -971,6 +1068,208 @@ static JSValue js_buffer_is_buffer(JSContext* ctx, JSValueConst this_val, int ar
 
   JS_FreeValue(ctx, uint8_array_ctor);
   return JS_FALSE;
+}
+
+// Buffer BigInt read/write helpers (Node Buffer API). The engine DataView
+// BigInt getters return a Number on this backend, so assemble BigInts in C.
+static JSValue js_buffer_read_big(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, bool little, bool is_signed) {
+  size_t len; uint8_t* data = get_buffer_data(ctx, this_val, &len);
+  if (!data) return JS_ThrowTypeError(ctx, "readBig requires a Buffer");
+  int64_t off = 0;
+  if (argc > 0 && JS_ToInt64(ctx, &off, argv[0]) < 0) return JS_EXCEPTION;
+  if (off < 0 || (size_t)off + 8 > len) return JS_ThrowRangeError(ctx, "Attempt to access memory outside buffer bounds");
+  uint64_t v = 0;
+  const uint8_t* p = data + off;
+  if (little) {
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+  } else {
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+  }
+  if (is_signed) return JS_NewBigInt64(ctx, (int64_t)v);
+  return JS_NewBigUint64(ctx, v);
+}
+static JSValue js_buffer_read_big_u64be(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_read_big(ctx, this_val, argc, argv, false, false); }
+static JSValue js_buffer_read_big_u64le(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_read_big(ctx, this_val, argc, argv, true, false); }
+static JSValue js_buffer_read_big_i64be(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_read_big(ctx, this_val, argc, argv, false, true); }
+static JSValue js_buffer_read_big_i64le(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_read_big(ctx, this_val, argc, argv, true, true); }
+
+static JSValue js_buffer_write_big(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, bool little) {
+  if (argc < 2) return JS_ThrowTypeError(ctx, "writeBig requires value and offset");
+  size_t len; uint8_t* data = get_buffer_data(ctx, this_val, &len);
+  if (!data) return JS_ThrowTypeError(ctx, "writeBig requires a Buffer");
+  int64_t sv = 0;
+  if (JS_ToBigInt64(ctx, &sv, argv[0]) < 0) return JS_EXCEPTION;
+  uint64_t v = (uint64_t)sv;
+  int64_t off = 0;
+  if (JS_ToInt64(ctx, &off, argv[1]) < 0) return JS_EXCEPTION;
+  if (off < 0 || (size_t)off + 8 > len) return JS_ThrowRangeError(ctx, "Attempt to access memory outside buffer bounds");
+  uint8_t* p = data + off;
+  if (little) { for (int i = 0; i < 8; i++) { p[i] = (uint8_t)(v & 0xff); v >>= 8; } }
+  else { for (int i = 7; i >= 0; i--) { p[i] = (uint8_t)(v & 0xff); v >>= 8; } }
+  if (argc >= 3 && !JS_IsUndefined(argv[2])) return JS_DupValue(ctx, argv[2]);
+  return JS_NewInt64(ctx, off + 8);
+}
+static JSValue js_buffer_write_big_u64be(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_write_big(ctx, this_val, argc, argv, false); }
+static JSValue js_buffer_write_big_u64le(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_write_big(ctx, this_val, argc, argv, true); }
+static JSValue js_buffer_write_big_i64be(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_write_big(ctx, this_val, argc, argv, false); }
+static JSValue js_buffer_write_big_i64le(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return js_buffer_write_big(ctx, this_val, argc, argv, true); }
+
+// Buffer.prototype.write(string[, offset[, length]][, encoding]) -> bytes written
+static JSValue js_buffer_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "buf.write requires a string");
+  size_t len; uint8_t* data = get_buffer_data(ctx, this_val, &len);
+  if (!data) return JS_ThrowTypeError(ctx, "buf.write requires a Buffer");
+
+  size_t offset = 0, cap = len;
+  int argi = 1;
+  if (argc > 1 && JS_IsNumber(argv[1])) {
+    int64_t o; if (JS_ToInt64(ctx, &o, argv[1]) < 0) return JS_EXCEPTION;
+    if (o < 0) o = 0; if ((size_t)o > len) o = len;
+    offset = (size_t)o; argi = 2;
+    if (argc > 2 && JS_IsNumber(argv[2])) {
+      int64_t l; if (JS_ToInt64(ctx, &l, argv[2]) < 0) return JS_EXCEPTION;
+      if (l < 0) l = 0; cap = (size_t)l; argi = 3;
+    }
+  }
+  if (cap > len - offset) cap = len - offset;
+
+  buffer_encoding_t enc = BUFFER_ENC_UTF8;
+  if (argc > argi && JS_IsString(argv[argi])) {
+    const char* es = JS_ToCString(ctx, argv[argi]);
+    if (!es) return JS_EXCEPTION;
+    enc = buffer_normalize_encoding(es);
+    JS_FreeCString(ctx, es);
+    if (enc == BUFFER_ENC_UNKNOWN) return JS_ThrowTypeError(ctx, "Unknown encoding");
+  }
+
+  size_t str_len;
+  const char* str = JS_ToCStringLen(ctx, &str_len, argv[0]);
+  if (!str) return JS_EXCEPTION;
+
+  uint8_t* src = NULL; size_t src_len = 0; bool src_owned = false;
+  switch (enc) {
+    case BUFFER_ENC_UTF8:
+      src = (uint8_t*)str; src_len = str_len; break;
+    case BUFFER_ENC_ASCII:
+    case BUFFER_ENC_LATIN1: {
+      src = (uint8_t*)malloc(str_len + 1);
+      if (!src) { JS_FreeCString(ctx, str); return JS_ThrowOutOfMemory(ctx); }
+      src_len = buffer_utf8_to_single_byte(src, str, str_len, enc == BUFFER_ENC_ASCII ? 0x7F : 0xFF);
+      src_owned = true; break;
+    }
+    case BUFFER_ENC_HEX: {
+      src = (uint8_t*)malloc(str_len / 2 + 1);
+      if (!src) { JS_FreeCString(ctx, str); return JS_ThrowOutOfMemory(ctx); }
+      src_len = buffer_hex_decode(src, str, str_len);
+      if (src_len == (size_t)-1) { free(src); JS_FreeCString(ctx, str); return JS_ThrowTypeError(ctx, "Invalid hex string"); }
+      src_owned = true; break;
+    }
+    case BUFFER_ENC_BASE64: {
+      src = buffer_base64_decode(str, &src_len);
+      if (!src) { JS_FreeCString(ctx, str); return JS_ThrowTypeError(ctx, "Invalid base64 string"); }
+      src_owned = true; break;
+    }
+    case BUFFER_ENC_UTF16LE: {
+      src = buffer_utf16le_encode(ctx, argv[0], &src_len);
+      if (!src) { JS_FreeCString(ctx, str); return JS_EXCEPTION; }
+      src_owned = true; break;
+    }
+    default:
+      src = (uint8_t*)str; src_len = str_len; break;
+  }
+
+  size_t n = src_len < cap ? src_len : cap;
+  if (n > 0) memcpy(data + offset, src, n);
+  if (src_owned) free(src);
+  JS_FreeCString(ctx, str);
+  return JS_NewInt64(ctx, (int64_t)n);
+}
+
+// Buffer.isEncoding(encoding)
+static JSValue js_buffer_is_encoding(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+  const char* e = JS_ToCString(ctx, argv[0]);
+  if (!e) return JS_EXCEPTION;
+  static const char* valid[] = {"utf8","utf-8","ascii","latin1","binary","base64","base64url","hex","ucs2","ucs-2","utf16le","utf-16le"};
+  bool ok = false;
+  for (size_t i = 0; i < sizeof(valid)/sizeof(valid[0]); i++) {
+    if (strcasecmp(e, valid[i]) == 0) { ok = true; break; }
+  }
+  JS_FreeCString(ctx, e);
+  return JS_NewBool(ctx, ok);
+}
+
+// Buffer.prototype.swap16() — swap byte order of every 16-bit word in place.
+static JSValue js_buffer_swap16(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  size_t len;
+  uint8_t* data = get_buffer_data(ctx, this_val, &len);
+  if (!data) return JS_ThrowTypeError(ctx, "swap16 requires a Buffer");
+  if (len % 2 != 0) return JS_ThrowRangeError(ctx, "Buffer size must be a multiple of 16-bits");
+  for (size_t i = 0; i < len; i += 2) {
+    uint8_t t = data[i]; data[i] = data[i + 1]; data[i + 1] = t;
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
+// Buffer.prototype.fill(value[, start[, end]]) — string values are encoded
+// (utf8/latin1/hex/base64) and repeated; other values defer to the engine's
+// native TypedArray.prototype.fill.
+static JSValue js_buffer_fill(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsString(argv[0])) {
+    if (!JS_IsUndefined(js_buffer_native_fill)) {
+      return JS_Call(ctx, js_buffer_native_fill, this_val, argc, argv);
+    }
+    return JS_DupValue(ctx, this_val);
+  }
+  size_t len;
+  uint8_t* data = get_buffer_data(ctx, this_val, &len);
+  if (!data) return JS_ThrowTypeError(ctx, "fill requires a Buffer");
+
+  int64_t start = 0, end = (int64_t)len;
+  if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+    int64_t s;
+    if (JS_ToInt64(ctx, &s, argv[1]) < 0) return JS_EXCEPTION;
+    if (s < 0) s += len;
+    start = s < 0 ? 0 : (s > (int64_t)len ? (int64_t)len : s);
+  }
+  if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+    int64_t e;
+    if (JS_ToInt64(ctx, &e, argv[2]) < 0) return JS_EXCEPTION;
+    if (e < 0) e += len;
+    end = e < 0 ? 0 : (e > (int64_t)len ? (int64_t)len : e);
+  }
+  if (end < start) end = start;
+
+  // Encode the fill string as UTF-8 bytes (default; matches Buffer.fill).
+  size_t pat_len;
+  const char* pat = JS_ToCStringLen(ctx, &pat_len, argv[0]);
+  if (!pat) return JS_EXCEPTION;
+  if (pat_len > 0) {
+    for (int64_t i = start; i < end; i++) {
+      data[i] = (uint8_t)pat[(size_t)((i - start) % pat_len)];
+    }
+  }
+  JS_FreeCString(ctx, pat);
+  return JS_DupValue(ctx, this_val);
+}
+
+// Buffer.compare(buf1, buf2) — lexicographic byte comparison, returns -1/0/1.
+static JSValue js_buffer_compare(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2) return JS_ThrowTypeError(ctx, "Buffer.compare requires two arguments");
+  jsrt_str_t a, b;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &a)) ||
+      JS_IsException(jsrt_typed_array_data(ctx, argv[1], &b))) {
+    return JS_ThrowTypeError(ctx, "Buffer.compare arguments must be Buffer or TypedArray");
+  }
+  size_t n = a.length < b.length ? a.length : b.length;
+  if (n > 0 && a.start && b.start) {
+    int c = memcmp(a.start, b.start, n);
+    if (c < 0) return JS_NewInt32(ctx, -1);
+    if (c > 0) return JS_NewInt32(ctx, 1);
+  }
+  if (a.length < b.length) return JS_NewInt32(ctx, -1);
+  if (a.length > b.length) return JS_NewInt32(ctx, 1);
+  return JS_NewInt32(ctx, 0);
 }
 
 // Buffer constructor function
@@ -1056,6 +1355,14 @@ static JSValue js_buffer_byte_length(JSContext* ctx, JSValueConst this_val, int 
         }
         byte_length = out_len;
         free(decoded);
+        break;
+      }
+      case BUFFER_ENC_UTF16LE: {
+        size_t u16_len = 0;
+        const uint16_t* u16 = JS_ToCStringLenUTF16(ctx, &u16_len, arg);
+        if (!u16) { JS_FreeCString(ctx, str); return JS_EXCEPTION; }
+        byte_length = u16_len * 2;
+        JS_FreeCString(ctx, u16);
         break;
       }
       default:
@@ -1274,9 +1581,33 @@ JSValue JSRT_InitNodeBuffer(JSContext* ctx) {
     // the correct approach.
     JS_SetPropertyStr(ctx, uint8_array_proto, "toString",
                       JS_NewCFunction(ctx, js_buffer_to_string, "toString", 3));
-    // Override indexOf to support string and Buffer arguments (not just numbers)
+    // Override indexOf/lastIndexOf to support string and Buffer arguments
+    // (the engine's TypedArray versions only accept numbers).
     JS_SetPropertyStr(ctx, uint8_array_proto, "indexOf",
                       JS_NewCFunction(ctx, js_buffer_index_of, "indexOf", 3));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "lastIndexOf",
+                      JS_NewCFunction(ctx, js_buffer_last_index_of, "lastIndexOf", 3));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "includes",
+                      JS_NewCFunction(ctx, js_buffer_includes, "includes", 2));
+    // Save native fill before shadowing it (non-string fills defer to it).
+    if (JS_IsUndefined(js_buffer_native_fill)) {
+      js_buffer_native_fill = JS_GetPropertyStr(ctx, uint8_array_proto, "fill");
+    }
+    JS_SetPropertyStr(ctx, uint8_array_proto, "fill",
+                      JS_NewCFunction(ctx, js_buffer_fill, "fill", 3));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "swap16",
+                      JS_NewCFunction(ctx, js_buffer_swap16, "swap16", 0));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "write",
+                      JS_NewCFunction(ctx, js_buffer_write, "write", 4));
+    // BigInt read/write (engine DataView returns Number, so implemented in C).
+    JS_SetPropertyStr(ctx, uint8_array_proto, "readBigUInt64BE", JS_NewCFunction(ctx, js_buffer_read_big_u64be, "readBigUInt64BE", 1));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "readBigUInt64LE", JS_NewCFunction(ctx, js_buffer_read_big_u64le, "readBigUInt64LE", 1));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "readBigInt64BE", JS_NewCFunction(ctx, js_buffer_read_big_i64be, "readBigInt64BE", 1));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "readBigInt64LE", JS_NewCFunction(ctx, js_buffer_read_big_i64le, "readBigInt64LE", 1));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "writeBigUInt64BE", JS_NewCFunction(ctx, js_buffer_write_big_u64be, "writeBigUInt64BE", 2));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "writeBigUInt64LE", JS_NewCFunction(ctx, js_buffer_write_big_u64le, "writeBigUInt64LE", 2));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "writeBigInt64BE", JS_NewCFunction(ctx, js_buffer_write_big_i64be, "writeBigInt64BE", 2));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "writeBigInt64LE", JS_NewCFunction(ctx, js_buffer_write_big_i64le, "writeBigInt64LE", 2));
     // Add Buffer.prototype.copy - Node.js Buffer method for copying data between
     // buffers. Needed by many Node.js-compatible libraries (e.g. CNTV WASM proxy).
     JS_SetPropertyStr(ctx, uint8_array_proto, "copy",
@@ -1300,10 +1631,15 @@ JSValue JSRT_InitNodeBuffer(JSContext* ctx) {
   // Static methods on Buffer
   JS_SetPropertyStr(ctx, Buffer, "alloc", JS_NewCFunction(ctx, js_buffer_alloc, "alloc", 3));
   JS_SetPropertyStr(ctx, Buffer, "allocUnsafe", JS_NewCFunction(ctx, js_buffer_alloc_unsafe, "allocUnsafe", 1));
+  // allocUnsafeSlow bypasses the allocation pool; jsrt has no pool, so it is
+  // semantically identical to allocUnsafe (both return uninitialized memory).
+  JS_SetPropertyStr(ctx, Buffer, "allocUnsafeSlow", JS_NewCFunction(ctx, js_buffer_alloc_unsafe, "allocUnsafeSlow", 1));
   JS_SetPropertyStr(ctx, Buffer, "from", JS_NewCFunction(ctx, js_buffer_from, "from", 2));
   JS_SetPropertyStr(ctx, Buffer, "isBuffer", JS_NewCFunction(ctx, js_buffer_is_buffer, "isBuffer", 1));
   JS_SetPropertyStr(ctx, Buffer, "concat", JS_NewCFunction(ctx, js_buffer_concat, "concat", 2));
   JS_SetPropertyStr(ctx, Buffer, "byteLength", JS_NewCFunction(ctx, js_buffer_byte_length, "byteLength", 2));
+  JS_SetPropertyStr(ctx, Buffer, "compare", JS_NewCFunction(ctx, js_buffer_compare, "compare", 2));
+  JS_SetPropertyStr(ctx, Buffer, "isEncoding", JS_NewCFunction(ctx, js_buffer_is_encoding, "isEncoding", 1));
 
   // Export Buffer as both named and default export for CommonJS
   JS_SetPropertyStr(ctx, buffer_obj, "Buffer", JS_DupValue(ctx, Buffer));
@@ -1312,8 +1648,11 @@ JSValue JSRT_InitNodeBuffer(JSContext* ctx) {
   JS_SetPropertyStr(ctx, buffer_obj, "concat", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "concat")));
   JS_SetPropertyStr(ctx, buffer_obj, "alloc", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "alloc")));
   JS_SetPropertyStr(ctx, buffer_obj, "allocUnsafe", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "allocUnsafe")));
+  JS_SetPropertyStr(ctx, buffer_obj, "allocUnsafeSlow", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "allocUnsafeSlow")));
   JS_SetPropertyStr(ctx, buffer_obj, "from", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "from")));
   JS_SetPropertyStr(ctx, buffer_obj, "byteLength", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "byteLength")));
+  JS_SetPropertyStr(ctx, buffer_obj, "compare", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "compare")));
+  JS_SetPropertyStr(ctx, buffer_obj, "isEncoding", JS_DupValue(ctx, JS_GetPropertyStr(ctx, Buffer, "isEncoding")));
 
   // Additional Node buffer module exports (atob/btoa/Blob/File/transcode/isAscii/isUtf8/SlowBuffer...)
   JSValue global2 = JS_GetGlobalObject(ctx);

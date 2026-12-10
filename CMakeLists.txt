@@ -840,13 +840,10 @@ file(GLOB_RECURSE JSRT_MODULE_FILES "src/module/*.c" "src/module/**/*.c")
 
 # URL implementation now uses modular src/url/ directory structure
 
-# Always use static OpenSSL implementations (no runtime loading)
-list(REMOVE_ITEM JSRT_CRYPTO_FILES
-    "${CMAKE_SOURCE_DIR}/src/crypto/crypto_subtle_static.c")
+# fetch.c is pulled in via #include by fetch_static.c; exclude the standalone TU
+# (the old crypto_subtle_static.c / http_client.c were removed as dead files).
 list(REMOVE_ITEM JSRT_HTTP_FILES 
     "${CMAKE_SOURCE_DIR}/src/http/fetch.c")
-list(REMOVE_ITEM JSRT_UTIL_FILES 
-    "${CMAKE_SOURCE_DIR}/src/util/http_client.c")
 
 # js_std_dump_error: prefer the engine-native symbol exported by libqjs.a
 # (quickjs-libc.c.o: JS_IsError + cause chain + non-Error backtrace, closer to
@@ -880,6 +877,23 @@ message(STATUS "Static OpenSSL: Using full static implementations")
 set(NODE_SOURCES "")
 if(JSRT_NODE_COMPAT)
     file(GLOB_RECURSE NODE_SOURCES "src/node/*.c")
+    # node_crypto_module.c / node_dns.c are aggregate translation units: they
+    # #include the implementation files below. Compiling those files a second
+    # time as standalone TUs duplicated every symbol (nm showed two strong
+    # definitions of js_crypto_create_secret_key etc.), doubled compile time
+    # and made "which implementation is actually linked" ambiguous. Keep the
+    # aggregate unit as the single compilation entry point.
+    list(REMOVE_ITEM NODE_SOURCES
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_cipher.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_dh.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_hash.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_hmac.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_kdf.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_keyobject.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_random.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_sign.c"
+        "${CMAKE_SOURCE_DIR}/src/node/crypto/node_crypto_util.c"
+        "${CMAKE_SOURCE_DIR}/src/node/dns/dns_module.c")
 endif()
 
 set(JSRT_LIB_FILES

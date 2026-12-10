@@ -255,6 +255,19 @@ typedef struct {
   char* encoded_value;
 } EncodedPair;
 
+// Node's stringifyPrimitive: only strings/numbers/booleans/bigints are
+// stringified; objects, functions, symbols, null and undefined become "".
+// Returns a borrowed "" (needs_free=0) or a JS_ToCString result (needs_free=1).
+static const char* qs_stringify_primitive(JSContext* ctx, JSValueConst v, int* needs_free) {
+  *needs_free = 0;
+  if (JS_IsString(v) || JS_IsNumber(v) || JS_IsBool(v) || JS_IsBigInt(ctx, v)) {
+    const char* s = JS_ToCString(ctx, v);
+    if (s) *needs_free = 1;
+    return s;
+  }
+  return "";
+}
+
 // querystring.stringify(obj[, sep[, eq[, options]]])
 static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
@@ -294,12 +307,28 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
 
   // Check for custom encodeURIComponent function in options
   JSValue encode_fn = JS_UNDEFINED;
+  bool has_opt_encoder = false;
   if (argc > 3 && JS_IsObject(argv[3])) {
-    encode_fn = JS_GetPropertyStr(ctx, argv[3], "encodeURIComponent");
-    if (!JS_IsFunction(ctx, encode_fn)) {
-      JS_FreeValue(ctx, encode_fn);
-      encode_fn = JS_UNDEFINED;
+    JSValue opt_fn = JS_GetPropertyStr(ctx, argv[3], "encodeURIComponent");
+    if (!JS_IsUndefined(opt_fn)) {
+      has_opt_encoder = true;
+      if (!JS_IsFunction(ctx, opt_fn)) {
+        JS_FreeValue(ctx, opt_fn);
+        opt_fn = JS_UNDEFINED;
+      }
+      encode_fn = opt_fn;
+    } else {
+      JS_FreeValue(ctx, opt_fn);
     }
+  }
+  if (!has_opt_encoder) {
+    // Node stringify uses encodeURIComponent (space -> %20), NOT form encoding
+    // (space -> '+'). url_encode() maps space to '+', so use the JS builtin.
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue enc = JS_GetPropertyStr(ctx, global, "encodeURIComponent");
+    JS_FreeValue(ctx, global);
+    if (JS_IsFunction(ctx, enc)) encode_fn = enc;
+    else JS_FreeValue(ctx, enc);
   }
 
   // Helper: encode a string using custom function or default url_encode
@@ -389,15 +418,9 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
 
             JSValue item = JS_GetPropertyUint32(ctx, value_val, j);
 
-            // Convert value to string
-            const char* value_str = NULL;
+            // Convert value to string (Node stringifyPrimitive semantics)
             int value_str_needs_free = 0;
-            if (JS_IsNull(item) || JS_IsUndefined(item)) {
-              value_str = "";
-            } else {
-              value_str = JS_ToCString(ctx, item);
-              value_str_needs_free = 1;
-            }
+            const char* value_str = qs_stringify_primitive(ctx, item, &value_str_needs_free);
 
             if (value_str) {
               char* encoded_key = NULL;
@@ -453,15 +476,9 @@ static JSValue js_querystring_stringify(JSContext* ctx, JSValueConst this_val, i
           pairs = new_pairs;
         }
 
-        // Handle single value
-        const char* value_str = NULL;
+        // Handle single value (Node stringifyPrimitive semantics)
         int value_str_needs_free = 0;
-        if (JS_IsNull(value_val) || JS_IsUndefined(value_val)) {
-          value_str = "";
-        } else {
-          value_str = JS_ToCString(ctx, value_val);
-          value_str_needs_free = 1;
-        }
+        const char* value_str = qs_stringify_primitive(ctx, value_val, &value_str_needs_free);
 
         if (value_str) {
           char* encoded_key = NULL;

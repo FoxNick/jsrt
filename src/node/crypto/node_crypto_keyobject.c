@@ -1,4 +1,5 @@
 #include "../../crypto/crypto_subtle.h"
+#include <openssl/rand.h>
 #include "../../util/jsutils.h"
 #include "../node_modules.h"
 #include "node_crypto_internal.h"
@@ -448,16 +449,13 @@ JSValue js_crypto_create_secret_key(JSContext* ctx, JSValueConst this_val, int a
   // of going through the JS layer so we can return the KeyObject synchronously,
   // as required by Node.js createSecretKey().
 
-  // Create a copy of key data for import (importKey takes ownership via the
-  // ArrayBuffer's free callback; we use a NULL callback so the buffer is kept
-  // alive for the lifetime of the CryptoKey).
-  uint8_t* key_copy = js_malloc(ctx, key_size);
-  if (!key_copy) {
-    return JS_ThrowOutOfMemory(ctx);
+  // Copy key data into an engine-owned ArrayBuffer. JS_NewArrayBufferCopy
+  // allocates with the engine allocator and is freed by the engine, avoiding
+  // the allocator mismatch of js_malloc + compat free() that crashed on GC.
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, key_data, key_size);
+  if (JS_IsException(key_buffer)) {
+    return JS_EXCEPTION;
   }
-  memcpy(key_copy, key_data, key_size);
-
-  JSValue key_buffer = JS_NewArrayBuffer(ctx, key_copy, key_size, NULL, NULL, 0);
 
   JSValue alg = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, alg, "name", JS_NewString(ctx, "HMAC"));
@@ -640,14 +638,11 @@ JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int a
   // (jsrt_subtle_importKey) directly so we can return the KeyObject
   // synchronously, as required by Node.js createPublicKey().
 
-  // Create a copy of DER data for import
-  uint8_t* der_copy = js_malloc(ctx, der_size);
-  if (!der_copy) {
-    return JS_ThrowOutOfMemory(ctx);
+  // Copy DER data into an engine-owned ArrayBuffer (see createSecretKey).
+  JSValue der_buffer = JS_NewArrayBufferCopy(ctx, der_data, der_size);
+  if (JS_IsException(der_buffer)) {
+    return JS_EXCEPTION;
   }
-  memcpy(der_copy, der_data, der_size);
-
-  JSValue der_buffer = JS_NewArrayBuffer(ctx, der_copy, der_size, NULL, NULL, 0);
 
   // Try RSA first (most common for public keys)
   JSValue alg = JS_NewObject(ctx);
@@ -829,14 +824,11 @@ JSValue js_crypto_create_private_key(JSContext* ctx, JSValueConst this_val, int 
   // (jsrt_subtle_importKey) directly so we can return the KeyObject
   // synchronously, as required by Node.js createPrivateKey().
 
-  // Create a copy of DER data for import
-  uint8_t* der_copy = js_malloc(ctx, der_size);
-  if (!der_copy) {
-    return JS_ThrowOutOfMemory(ctx);
+  // Copy DER data into an engine-owned ArrayBuffer (see createSecretKey).
+  JSValue der_buffer = JS_NewArrayBufferCopy(ctx, der_data, der_size);
+  if (JS_IsException(der_buffer)) {
+    return JS_EXCEPTION;
   }
-  memcpy(der_copy, der_data, der_size);
-
-  JSValue der_buffer = JS_NewArrayBuffer(ctx, der_copy, der_size, NULL, NULL, 0);
 
   // Try RSA first (most common for private keys)
   JSValue alg = JS_NewObject(ctx);
@@ -1607,26 +1599,39 @@ static JSValue js_node_crypto_hash(JSContext* ctx, JSValueConst this_val, int ar
 // crypto.randomFillSync(buffer[, offset[, size]])
 static JSValue js_node_crypto_randomFillSync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) return JS_ThrowTypeError(ctx, "randomFillSync requires buffer");
-  // Extract the caller's buffer view (start already includes byteOffset, which
-  // the old probe ignored). We write into this GC-owned backing store in place.
+  // Extract the caller's buffer view (start already includes byteOffset).
   jsrt_str_t buf_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &buf_view))) return JS_ThrowTypeError(ctx, "randomFillSync requires buffer");
-  size_t offset = 0, size = buf_view.length;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &buf_view)))
+    return JS_ThrowTypeError(ctx, "randomFillSync requires buffer");
+
+  size_t total = buf_view.length;
   uint8_t* buf = (uint8_t*)buf_view.start;
-  if (argc >= 2) { uint32_t o = 0; JS_ToUint32(ctx, &o, argv[1]); offset = o; }
-  if (argc >= 3) { uint32_t sz = 0; JS_ToUint32(ctx, &sz, argv[2]); size = sz; }
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue crypto_obj = JS_GetPropertyStr(ctx, global, "crypto");
-  JSValue grv = JS_GetPropertyStr(ctx, crypto_obj, "getRandomValues");
-  if (JS_IsFunction(ctx, grv)) {
-    // Share the caller's memory so getRandomValues fills it in place.
-    JSValue arr = JS_NewArrayBuffer(ctx, buf + offset, size, NULL, NULL, 0);
-    JSValue u8ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
-    JSValue view = JS_CallConstructor(ctx, u8ctor, 1, &arr);
-    JSValue ret = JS_Call(ctx, grv, crypto_obj, 1, &view);
-    JS_FreeValue(ctx, ret); JS_FreeValue(ctx, view); JS_FreeValue(ctx, u8ctor);
-    JS_FreeValue(ctx, arr);
+  size_t offset = 0, size = total;
+  if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+    uint32_t o = 0;
+    if (JS_ToUint32(ctx, &o, argv[1]) < 0) return JS_EXCEPTION;
+    offset = o;
   }
-  JS_FreeValue(ctx, grv); JS_FreeValue(ctx, crypto_obj); JS_FreeValue(ctx, global);
+  if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+    uint32_t sz = 0;
+    if (JS_ToUint32(ctx, &sz, argv[2]) < 0) return JS_EXCEPTION;
+    size = sz;
+  }
+  // Node standard: validate offset/size against the view length.
+  if (offset > total) return JS_ThrowRangeError(ctx, "offset is out of bounds");
+  if (size > total - offset) return JS_ThrowRangeError(ctx, "size is out of bounds");
+
+  // Fill the caller's GC-owned backing store in place. Do NOT wrap it in a new
+  // ArrayBuffer: the compat realloc callback would free caller-owned memory on
+  // GC and double-free (Buffer.alloc already owns this data).
+  if (size > 0) {
+    if (RAND_bytes(buf + offset, (int)size) != 1) {
+      FILE* f = fopen("/dev/urandom", "rb");
+      if (!f) return JS_ThrowInternalError(ctx, "No source of cryptographic randomness available");
+      size_t got = fread(buf + offset, 1, size, f);
+      fclose(f);
+      if (got != size) return JS_ThrowInternalError(ctx, "Failed to generate cryptographically secure random bytes");
+    }
+  }
   return JS_DupValue(ctx, argv[0]);
 }

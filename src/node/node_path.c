@@ -461,7 +461,15 @@ static JSValue js_path_extname(JSContext* ctx, JSValueConst this_val, int argc, 
 
   JSValue result;
   if (last_dot > last_sep && last_dot > 0) {
-    result = JS_NewString(ctx, path + last_dot);
+    // Node ignores leading dots: the extension dot must come after at least
+    // one non-dot char in the basename. ".." and ".bashrc" have no extension.
+    int first_non_dot = last_sep + 1;
+    while (first_non_dot < last_dot && path[first_non_dot] == '.') first_non_dot++;
+    if (first_non_dot < last_dot) {
+      result = JS_NewString(ctx, path + last_dot);
+    } else {
+      result = JS_NewString(ctx, "");
+    }
   } else {
     result = JS_NewString(ctx, "");
   }

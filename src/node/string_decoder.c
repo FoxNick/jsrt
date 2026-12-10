@@ -331,6 +331,131 @@ static bool normalize_encoding(const char* enc, char* out, size_t out_size) {
 // JS methods
 // ---------------------------------------------------------------------------
 
+// Decode Latin-1 bytes to a JS string (JS_NewStringLen expects UTF-8).
+static JSValue latin1_to_string(JSContext* ctx, const uint8_t* data, size_t len) {
+  size_t utf8_len = len;
+  for (size_t i = 0; i < len; i++) if (data[i] >= 0x80) utf8_len++;
+  char* buf = (char*)js_malloc(ctx, utf8_len + 1);
+  if (!buf) return JS_ThrowOutOfMemory(ctx);
+  size_t j = 0;
+  for (size_t i = 0; i < len; i++) {
+    uint8_t b = data[i];
+    if (b < 0x80) buf[j++] = (char)b;
+    else { buf[j++] = (char)(0xC0 | (b >> 6)); buf[j++] = (char)(0x80 | (b & 0x3F)); }
+  }
+  JSValue r = JS_NewStringLen(ctx, buf, j);
+  js_free(ctx, buf);
+  return r;
+}
+
+// Decode UTF-16LE bytes to a JS string. Odd trailing byte is carried in pending.
+static JSValue utf16le_write_chunk(JSContext* ctx, StringDecoder* d, const uint8_t* data, size_t len) {
+  size_t carry = d->pending_length;  // 0 or 1
+  size_t total = carry + len;
+  uint8_t* buf = NULL;
+  const uint8_t* src = data;
+  if (carry > 0) {
+    buf = (uint8_t*)js_malloc(ctx, total > 0 ? total : 1);
+    if (!buf) return JS_ThrowOutOfMemory(ctx);
+    buf[0] = d->pending_bytes[0];
+    memcpy(buf + 1, data, len);
+    src = buf;
+  }
+  size_t units = total / 2;
+  size_t rem = total % 2;
+  // Worst case UTF-8 bytes: 3 per BMP code unit, 4 per surrogate pair.
+  char* out = (char*)js_malloc(ctx, units * 3 + 1);
+  if (!out) { if (buf) js_free(ctx, buf); return JS_ThrowOutOfMemory(ctx); }
+  size_t j = 0;
+  for (size_t i = 0; i < units; i++) {
+    uint32_t cp = src[i*2] | ((uint32_t)src[i*2+1] << 8);
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < units) {
+      uint32_t lo = src[(i+1)*2] | ((uint32_t)src[(i+1)*2+1] << 8);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        i++;
+      }
+    }
+    if (cp < 0x80) out[j++] = (char)cp;
+    else if (cp < 0x800) { out[j++] = (char)(0xC0 | (cp >> 6)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { out[j++] = (char)(0xE0 | (cp >> 12)); out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+    else { out[j++] = (char)(0xF0 | (cp >> 18)); out[j++] = (char)(0x80 | ((cp >> 12) & 0x3F)); out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+  }
+  if (rem > 0) {
+    if (d->pending_capacity < 1) {
+      uint8_t* np = (uint8_t*)js_realloc(ctx, d->pending_bytes, 1);
+      if (!np) { js_free(ctx, out); if (buf) js_free(ctx, buf); return JS_ThrowOutOfMemory(ctx); }
+      d->pending_bytes = np; d->pending_capacity = 1;
+    }
+    d->pending_bytes[0] = src[total - 1];
+    d->pending_length = 1;
+  } else {
+    d->pending_length = 0;
+  }
+  JSValue r = JS_NewStringLen(ctx, out, j);
+  js_free(ctx, out);
+  if (buf) js_free(ctx, buf);
+  return r;
+}
+
+// Encode bytes to base64 text, incrementally. `d->pending_bytes`/`pending_length`
+// hold the 0-2 trailing bytes that cannot form a full 3-byte quantum yet.
+// Returns a newly allocated JS string.
+static JSValue base64_write_chunk(JSContext* ctx, StringDecoder* d, const uint8_t* data, size_t len) {
+  static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  // Combine any carried bytes with the new input.
+  size_t carry = d->pending_length;
+  size_t total = carry + len;
+  uint8_t* buf = NULL;
+  const uint8_t* src = data;
+  if (carry > 0) {
+    buf = (uint8_t*)js_malloc(ctx, total > 0 ? total : 1);
+    if (!buf) return JS_ThrowOutOfMemory(ctx);
+    memcpy(buf, d->pending_bytes, carry);
+    memcpy(buf + carry, data, len);
+    src = buf;
+  }
+
+  size_t quants = total / 3;
+  size_t rem = total % 3;
+  size_t out_len = quants * 4;
+  char* out = (char*)js_malloc(ctx, out_len + 1);
+  if (!out) {
+    if (buf) js_free(ctx, buf);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  for (size_t i = 0; i < quants; i++) {
+    uint32_t v = (src[i*3] << 16) | (src[i*3+1] << 8) | src[i*3+2];
+    out[i*4+0] = b64[(v >> 18) & 63];
+    out[i*4+1] = b64[(v >> 12) & 63];
+    out[i*4+2] = b64[(v >> 6) & 63];
+    out[i*4+3] = b64[v & 63];
+  }
+
+  // Carry the remainder forward for the next write.
+  if (rem > 0) {
+    if (d->pending_capacity < rem) {
+      uint8_t* np = (uint8_t*)js_realloc(ctx, d->pending_bytes, rem);
+      if (!np) {
+        js_free(ctx, out);
+        if (buf) js_free(ctx, buf);
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      d->pending_bytes = np;
+      d->pending_capacity = rem;
+    }
+    memcpy(d->pending_bytes, src + quants * 3, rem);
+    d->pending_length = rem;
+  } else {
+    d->pending_length = 0;
+  }
+
+  JSValue result = JS_NewStringLen(ctx, out, out_len);
+  js_free(ctx, out);
+  if (buf) js_free(ctx, buf);
+  return result;
+}
+
 // new StringDecoder([encoding])
 static JSValue js_string_decoder_ctor(JSContext* ctx, JSValueConst new_target, int argc,
                                        JSValueConst* argv) {
@@ -450,9 +575,25 @@ static JSValue js_string_decoder_write(JSContext* ctx, JSValueConst this_val, in
   JSValue result;
   if (decoder->is_utf8) {
     result = utf8_write_chunk(ctx, decoder, data, len);
+  } else if (strcmp(decoder->encoding, "base64") == 0) {
+    // Node's base64 StringDecoder encodes bytes to base64 text incrementally.
+    result = base64_write_chunk(ctx, decoder, data, len);
+  } else if (strcmp(decoder->encoding, "hex") == 0) {
+    static const char hexd[] = "0123456789abcdef";
+    char* out = (char*)js_malloc(ctx, len * 2 + 1);
+    if (!out) return JS_ThrowOutOfMemory(ctx);
+    for (size_t i = 0; i < len; i++) {
+      out[i*2] = hexd[(data[i] >> 4) & 15];
+      out[i*2+1] = hexd[data[i] & 15];
+    }
+    result = JS_NewStringLen(ctx, out, len * 2);
+    js_free(ctx, out);
+  } else if (strcmp(decoder->encoding, "utf16le") == 0 || strcmp(decoder->encoding, "utf-16le") == 0 || strcmp(decoder->encoding, "ucs2") == 0 || strcmp(decoder->encoding, "ucs-2") == 0) {
+    result = utf16le_write_chunk(ctx, decoder, data, len);
+  } else if (strcmp(decoder->encoding, "latin1") == 0 || strcmp(decoder->encoding, "binary") == 0) {
+    result = latin1_to_string(ctx, data, len);
   } else {
-    // For non-UTF-8 encodings (ascii/latin1/base64/hex/utf16le) there is no
-    // multi-byte buffering requirement at the byte level, so decode directly.
+    // ascii: byte-to-char (masked to 7 bits).
     result = JS_NewStringLen(ctx, (const char*)data, len);
   }
 
@@ -484,6 +625,19 @@ static JSValue js_string_decoder_end(JSContext* ctx, JSValueConst this_val, int 
   JSValue result;
   if (decoder->is_utf8) {
     result = utf8_decode_with_replacement(ctx, decoder->pending_bytes, decoder->pending_length);
+  } else if (strcmp(decoder->encoding, "base64") == 0 && decoder->pending_length > 0) {
+    static const char b64e[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const uint8_t* p = decoder->pending_bytes;
+    char out[4] = {0, 0, '=', '='};
+    if (decoder->pending_length == 1) {
+      uint32_t v = p[0] << 16;
+      out[0] = b64e[(v >> 18) & 63]; out[1] = b64e[(v >> 12) & 63];
+    } else {  // 2 bytes
+      uint32_t v = (p[0] << 16) | (p[1] << 8);
+      out[0] = b64e[(v >> 18) & 63]; out[1] = b64e[(v >> 12) & 63];
+      out[2] = b64e[(v >> 6) & 63]; out[3] = '=';
+    }
+    result = JS_NewStringLen(ctx, out, 4);
   } else if (decoder->pending_bytes && decoder->pending_length > 0) {
     result = JS_NewStringLen(ctx, (const char*)decoder->pending_bytes, decoder->pending_length);
   } else {

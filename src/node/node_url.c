@@ -349,12 +349,67 @@ static JSValue js_url_format(JSContext* ctx, JSValueConst this_val, int argc, JS
     JS_FreeValue(ctx, pathname_val);
 
     JSValue search_val = JS_GetPropertyStr(ctx, obj, "search");
+    bool has_search = false;
     if (JS_IsString(search_val)) {
       const char* search = JS_ToCString(ctx, search_val);
-      if (search) {
+      if (search && strlen(search) > 0) {
         strcat(result, search);
-        JS_FreeCString(ctx, search);
+        has_search = true;
       }
+      if (search) JS_FreeCString(ctx, search);
+    }
+    if (!has_search) {
+      // Node url.format serializes a `query` object into the query string.
+      JSValue query_val = JS_GetPropertyStr(ctx, obj, "query");
+      if (JS_IsObject(query_val)) {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue enc = JS_GetPropertyStr(ctx, global, "encodeURIComponent");
+        JSPropertyEnum* props = NULL;
+        uint32_t n = 0;
+        if (JS_GetOwnPropertyNames(ctx, &props, &n, query_val,
+                                   JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0 && n > 0) {
+          strcat(result, "?");
+          bool first = true;
+          for (uint32_t i = 0; i < n; i++) {
+            const char* k = JS_AtomToCString(ctx, props[i].atom);
+            if (!k) continue;
+            if (!first) strcat(result, "&");
+            first = false;
+            if (JS_IsFunction(ctx, enc)) {
+              JSValue ka = JS_NewString(ctx, k);
+              JSValue ek = JS_Call(ctx, enc, JS_UNDEFINED, 1, &ka);
+              JS_FreeValue(ctx, ka);
+              const char* eks = JS_ToCString(ctx, ek);
+              if (eks) { strcat(result, eks); JS_FreeCString(ctx, eks); }
+              JS_FreeValue(ctx, ek);
+            } else {
+              strcat(result, k);
+            }
+            strcat(result, "=");
+            JSValue vv = JS_GetProperty(ctx, query_val, props[i].atom);
+            const char* vs = JS_ToCString(ctx, vv);
+            if (vs) {
+              if (JS_IsFunction(ctx, enc)) {
+                JSValue va = JS_NewString(ctx, vs);
+                JSValue ev = JS_Call(ctx, enc, JS_UNDEFINED, 1, &va);
+                JS_FreeValue(ctx, va);
+                const char* evs = JS_ToCString(ctx, ev);
+                if (evs) { strcat(result, evs); JS_FreeCString(ctx, evs); }
+                JS_FreeValue(ctx, ev);
+              } else {
+                strcat(result, vs);
+              }
+              JS_FreeCString(ctx, vs);
+            }
+            JS_FreeValue(ctx, vv);
+            JS_FreeCString(ctx, k);
+          }
+          js_free(ctx, props);
+        }
+        JS_FreeValue(ctx, enc);
+        JS_FreeValue(ctx, global);
+      }
+      JS_FreeValue(ctx, query_val);
     }
     JS_FreeValue(ctx, search_val);
   }

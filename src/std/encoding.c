@@ -1172,7 +1172,10 @@ static JSValue JSRT_DecodeUTF8Chunk(JSContext* ctx, JSRT_TextDecoder* decoder,
     if (decoder->fatal) {
       dbuf_free(&output);
       free(combined_buf);
-      return JS_ThrowTypeError(ctx, "The encoded data was not valid for encoding utf-8");
+      // Node sets code=ERR_ENCODING_INVALID_ENCODED_DATA on this TypeError.
+      JSValue err = JS_NewTypeError(ctx, "The encoded data was not valid for encoding utf-8");
+      JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_ENCODING_INVALID_ENCODED_DATA"));
+      return JS_Throw(ctx, err);
     }
     // Non-fatal: replace the bad byte with U+FFFD and advance by one byte.
     static const uint8_t kReplacement[3] = {0xEF, 0xBF, 0xBD};

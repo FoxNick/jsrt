@@ -1033,8 +1033,10 @@ static JSValue jsrt_assert_throws(JSContext* ctx, JSValueConst this_val, int arg
     }
   }
 
-  // Return the error for inspection (Node.js behavior)
-  return error;
+  // Node standard: assert.throws swallows the expected exception and returns
+  // undefined. Returning the error here leaks the exception to the caller.
+  JS_FreeValue(ctx, error);
+  return JS_UNDEFINED;
 }
 
 // assert.doesNotThrow(block[, error][, message])

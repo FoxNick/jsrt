@@ -187,6 +187,15 @@ JSValue js_event_emitter_emit(JSContext* ctx, JSValueConst this_val, int argc, J
     }
   }
 
+  // Node standard: emitting 'error' with no registered listener throws the
+  // error (an unhandled 'error' event is fatal).
+  if (!had_listeners && strcmp(event_name, "error") == 0 && argc > 1) {
+    JSValue err = JS_DupValue(ctx, argv[1]);
+    JS_FreeValue(ctx, events_obj);
+    JS_FreeCString(ctx, event_name);
+    return JS_Throw(ctx, err);  // unhandled 'error' is fatal in Node
+  }
+
   JS_FreeValue(ctx, events_obj);
   JS_FreeCString(ctx, event_name);
   return JS_NewBool(ctx, had_listeners);
