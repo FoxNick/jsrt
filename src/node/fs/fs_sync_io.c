@@ -241,6 +241,22 @@ JSValue js_fs_exists_sync(JSContext* ctx, JSValueConst this_val, int argc, JSVal
   return JS_NewBool(ctx, result == 0);
 }
 
+// fs.exists(path, callback) — deprecated callback API, always calls back with a boolean.
+JSValue js_fs_exists(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue cb = (argc > 1) ? argv[1] : JS_UNDEFINED;
+  if (!JS_IsFunction(ctx, cb)) return JS_UNDEFINED;
+  int exists = 0;
+  if (argc >= 1) {
+    const char* path = JS_ToCString(ctx, argv[0]);
+    if (path) { exists = (access(path, F_OK) == 0); JS_FreeCString(ctx, path); }
+  }
+  JSValue arg = JS_NewBool(ctx, exists);
+  JSValue ret = JS_Call(ctx, cb, JS_UNDEFINED, 1, &arg);
+  JS_FreeValue(ctx, ret);
+  JS_FreeValue(ctx, arg);
+  return JS_UNDEFINED;
+}
+
 // fs.unlinkSync(path)
 JSValue js_fs_unlink_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {

@@ -1589,6 +1589,7 @@ void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
 
   JSValue readable_ctor =
       JS_NewCFunction2(ctx, JSRT_ReadableStreamConstructor, "ReadableStream", 0, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, readable_ctor, readable_proto);
   JS_SetPropertyStr(ctx, rt->global, "ReadableStream", readable_ctor);
 
   // Register ReadableStreamDefaultController class
@@ -1652,6 +1653,7 @@ void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
 
   JSValue writable_ctor =
       JS_NewCFunction2(ctx, JSRT_WritableStreamConstructor, "WritableStream", 0, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, writable_ctor, writable_proto);
   JS_SetPropertyStr(ctx, rt->global, "WritableStream", writable_ctor);
 
   // Register WritableStreamDefaultWriter class
@@ -1719,5 +1721,6 @@ void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
 
   JSValue transform_ctor =
       JS_NewCFunction2(ctx, JSRT_TransformStreamConstructor, "TransformStream", 0, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, transform_ctor, transform_proto);
   JS_SetPropertyStr(ctx, rt->global, "TransformStream", transform_ctor);
 }

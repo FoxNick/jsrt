@@ -641,6 +641,37 @@ JSValue JSRT_InitNodeHttp(JSContext* ctx) {
   JS_SetPropertyStr(ctx, globalAgent, "protocol", JS_NewString(ctx, "http:"));
   JS_SetPropertyStr(ctx, http_module, "globalAgent", globalAgent);
 
+  // ---- Node 22 compatibility: header validation + Web API aliases ----
+  {
+    static const char HTTP_ALIAS_JS[] =
+      "(function(h){\n"
+      "  if (typeof h.maxHeaderSize !== 'number') h.maxHeaderSize = 16384;\n"
+      "  function invalidToken(name){ var e=new TypeError('Invalid HTTP token'); e.code='ERR_INVALID_HTTP_TOKEN'; throw e; }\n"
+      "  function invalidChar(name){ var e=new TypeError('Invalid character in header content'); e.code='ERR_INVALID_CHAR'; throw e; }\n"
+      "  if (typeof h.validateHeaderName !== 'function') h.validateHeaderName = function(name){\n"
+      "    var s=String(name); if(!s) invalidToken(name);\n"
+      "    if(!/^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$/.test(s)) invalidToken(name);\n"
+      "  };\n"
+      "  if (typeof h.validateHeaderValue !== 'function') h.validateHeaderValue = function(name,value){\n"
+      "    var s=String(value); if(/[\\x00-\\x08\\x0A-\\x1F\\x7F]/.test(s)) invalidChar(name);\n"
+      "  };\n"
+      "  // OutgoingMessage base class (facade: Node streams inherit from it).\n"
+      "  if (typeof h.OutgoingMessage !== 'function') h.OutgoingMessage = function OutgoingMessage(){};\n"
+      "  // WebSocket / MessageEvent / CloseEvent — reuse globals when present.\n"
+      "  var g = globalThis;\n"
+      "  if (typeof h.WebSocket !== 'function') h.WebSocket = (typeof g.WebSocket === 'function') ? g.WebSocket : function WebSocket(url){ this.url=String(url||''); this.readyState=0; };\n"
+      "  if (typeof h.MessageEvent !== 'function') h.MessageEvent = (typeof g.MessageEvent === 'function') ? g.MessageEvent : function MessageEvent(type,opts){ this.type=String(type); opts=opts||{}; this.data=opts.data; };\n"
+      "  if (typeof h.CloseEvent !== 'function') h.CloseEvent = function CloseEvent(type,opts){ this.type=String(type); opts=opts||{}; this.code=opts.code||0; this.reason=opts.reason||''; };\n"
+      "  return h;\n"
+      "})";
+    JSValue fn = JS_Eval(ctx, HTTP_ALIAS_JS, strlen(HTTP_ALIAS_JS) - 1, "<http-alias>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &http_module);
+      JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   return http_module;
 }
 

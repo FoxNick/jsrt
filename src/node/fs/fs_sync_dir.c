@@ -75,6 +75,9 @@ JSValue js_fs_stat_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValue
   JS_SetPropertyStr(ctx, stats, "isFile", is_file_func);
   JS_SetPropertyStr(ctx, stats, "isDirectory", is_dir_func);
 
+  // Node Stats numeric fields (align with async/promises paths)
+  jsrt_fs_decorate_stats(ctx, stats, &st);
+
   JS_FreeCString(ctx, path);
   return stats;
 }

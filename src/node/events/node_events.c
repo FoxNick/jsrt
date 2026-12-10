@@ -159,6 +159,40 @@ JSValue JSRT_InitNodeEvents(JSContext* ctx) {
   JS_SetPropertyStr(ctx, EventEmitter, "EventEmitter", JS_DupValue(ctx, EventEmitter));
   JS_SetPropertyStr(ctx, EventEmitter, "default", JS_DupValue(ctx, EventEmitter));
 
+  // ---- Node 22: captureRejectionSymbol + EventEmitterAsyncResource facade ----
+  {
+    static const char EV_ALIAS_JS[] =
+      "(function(EE){\n"
+      "  if (typeof EE.captureRejectionSymbol === 'undefined') {\n"
+      "    try { EE.captureRejectionSymbol = Symbol.for('nodejs.rejection'); } catch(e){ EE.captureRejectionSymbol = 'nodejs.rejection'; }\n"
+      "  }\n"
+      "  if (typeof EE.EventEmitterAsyncResource !== 'function') {\n"
+      "    function EEAR(opts) {\n"
+      "      if (!(this instanceof EEAR)) return new EEAR(opts);\n"
+      "      // Base EventEmitter requires `new`; build a real instance then adopt it as our this.\n"
+      "      var base = new EE();\n"
+      "      var names = Object.getOwnPropertyNames(base);\n"
+      "      for (var i = 0; i < names.length; i++) this[names[i]] = base[names[i]];\n"
+      "      opts = opts || {}; this.name = opts.name || 'EventEmitterAsyncResource';\n"
+      "      this._asyncId = 1; this._triggerAsyncId = 0;\n"
+      "      var self = this;\n"
+      "      Object.defineProperty(this, 'asyncId', { get: function(){ return self._asyncId; } });\n"
+      "      Object.defineProperty(this, 'triggerAsyncId', { get: function(){ return self._triggerAsyncId; } });\n"
+      "    }\n"
+      "    if (typeof Object.setPrototypeOf === 'function') Object.setPrototypeOf(EEAR.prototype, EE.prototype);\n"
+      "    EEAR.prototype.emitDestroy = function () {};\n"
+      "    EE.EventEmitterAsyncResource = EEAR;\n"
+      "  }\n"
+      "  return EE;\n"
+      "})";
+    JSValue fn = JS_Eval(ctx, EV_ALIAS_JS, strlen(EV_ALIAS_JS) - 1, "<events-alias>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &EventEmitter);
+      JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   // Return EventEmitter directly (not wrapped in an object)
   return EventEmitter;
 }
@@ -170,6 +204,12 @@ int js_node_events_init(JSContext* ctx, JSModuleDef* m) {
   // Export EventEmitter (main export)
   JS_SetModuleExport(ctx, m, "EventEmitter", JS_DupValue(ctx, EventEmitter));
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, EventEmitter));
+  {
+    JSValue v = JS_GetPropertyStr(ctx, EventEmitter, "captureRejectionSymbol");
+    if (!JS_IsUndefined(v)) JS_SetModuleExport(ctx, m, "captureRejectionSymbol", v); else JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, EventEmitter, "EventEmitterAsyncResource");
+    if (!JS_IsUndefined(v)) JS_SetModuleExport(ctx, m, "EventEmitterAsyncResource", v); else JS_FreeValue(ctx, v);
+  }
 
   // Export EventTarget (property of EventEmitter)
   JSValue EventTarget = JS_GetPropertyStr(ctx, EventEmitter, "EventTarget");

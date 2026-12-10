@@ -367,5 +367,6 @@ void JSRT_RuntimeSetupStdFormData(JSRT_Runtime* rt) {
   JS_SetClassProto(ctx, JSRT_FormDataClassID, formdata_proto);
 
   JSValue formdata_ctor = JS_NewCFunction2(ctx, JSRT_FormDataConstructor, "FormData", 1, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, formdata_ctor, formdata_proto);
   JS_SetPropertyStr(ctx, rt->global, "FormData", formdata_ctor);
 }

@@ -29,6 +29,9 @@ static JSValue create_stats_object(JSContext* ctx, const struct stat* st) {
   JS_SetPropertyStr(ctx, stats, "isFile", is_file_func);
   JS_SetPropertyStr(ctx, stats, "isDirectory", is_dir_func);
 
+  // Node Stats numeric fields (align with async/promises paths)
+  jsrt_fs_decorate_stats(ctx, stats, st);
+
   return stats;
 }
 

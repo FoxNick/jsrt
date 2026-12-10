@@ -877,8 +877,9 @@ void JSRT_RuntimeSetupStdEvent(JSRT_Runtime* rt) {
 
   JSValue event_target_ctor =
       JS_NewCFunction2(ctx, JSRT_EventTargetConstructor, "EventTarget", 0, JS_CFUNC_constructor, 0);
-  // Set prototype property on constructor (required for ES6 class extends)
-  JS_SetPropertyStr(ctx, event_target_ctor, "prototype", JS_DupValue(ctx, event_target_proto));
+  // Bind both directions: ctor.prototype <-> proto.constructor (required for ES6 extends
+  // and `x.constructor === EventTarget` per Node/WHATWG).
+  JS_SetConstructor(ctx, event_target_ctor, event_target_proto);
   JS_SetPropertyStr(ctx, rt->global, "EventTarget", event_target_ctor);
 
   // ===== CustomEvent =====

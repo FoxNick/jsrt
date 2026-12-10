@@ -31,11 +31,43 @@ const char* errno_to_node_code(int err);
 JSValue create_buffer_from_data(JSContext* ctx, const uint8_t* data, size_t size);
 JSValue create_fs_error(JSContext* ctx, int err, const char* syscall, const char* path);
 
+/* Node Stats: fill the numeric `*Ms` timestamp fields and inode/dev/blocks
+ * fields on a sync-path Stats object so statSync/lstatSync/fstatSync match
+ * their async/promises counterparts. Inline to avoid an extra TU/symbol. */
+static inline void jsrt_fs_decorate_stats(JSContext* ctx, JSValue stats, const struct stat* st) {
+  double ams, mms, cms;
+#if defined(__APPLE__)
+  ams = st->st_atimespec.tv_sec * 1000.0 + st->st_atimespec.tv_nsec / 1e6;
+  mms = st->st_mtimespec.tv_sec * 1000.0 + st->st_mtimespec.tv_nsec / 1e6;
+  cms = st->st_ctimespec.tv_sec * 1000.0 + st->st_ctimespec.tv_nsec / 1e6;
+#elif defined(_WIN32)
+  ams = (double)st->st_atime * 1000.0;
+  mms = (double)st->st_mtime * 1000.0;
+  cms = (double)st->st_ctime * 1000.0;
+#else
+  ams = st->st_atim.tv_sec * 1000.0 + st->st_atim.tv_nsec / 1e6;
+  mms = st->st_mtim.tv_sec * 1000.0 + st->st_mtim.tv_nsec / 1e6;
+  cms = st->st_ctim.tv_sec * 1000.0 + st->st_ctim.tv_nsec / 1e6;
+#endif
+  JS_SetPropertyStr(ctx, stats, "atimeMs", JS_NewFloat64(ctx, ams));
+  JS_SetPropertyStr(ctx, stats, "mtimeMs", JS_NewFloat64(ctx, mms));
+  JS_SetPropertyStr(ctx, stats, "ctimeMs", JS_NewFloat64(ctx, cms));
+  /* birthtime unavailable in POSIX stat -> fall back to ctime (Node does this on Linux). */
+  JS_SetPropertyStr(ctx, stats, "birthtimeMs", JS_NewFloat64(ctx, cms));
+  JS_SetPropertyStr(ctx, stats, "dev", JS_NewInt64(ctx, (int64_t)st->st_dev));
+  JS_SetPropertyStr(ctx, stats, "ino", JS_NewInt64(ctx, (int64_t)st->st_ino));
+  JS_SetPropertyStr(ctx, stats, "nlink", JS_NewInt64(ctx, (int64_t)st->st_nlink));
+  JS_SetPropertyStr(ctx, stats, "rdev", JS_NewInt64(ctx, (int64_t)st->st_rdev));
+  JS_SetPropertyStr(ctx, stats, "blksize", JS_NewInt64(ctx, (int64_t)st->st_blksize));
+  JS_SetPropertyStr(ctx, stats, "blocks", JS_NewInt64(ctx, (int64_t)st->st_blocks));
+}
+
 // Basic file I/O operations
 JSValue js_fs_read_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_fs_write_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_fs_append_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_fs_exists_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_fs_exists(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_fs_unlink_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // File operations

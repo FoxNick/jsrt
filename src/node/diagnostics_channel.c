@@ -349,6 +349,57 @@ JSValue JSRT_InitNodeDiagnosticsChannel(JSContext* ctx) {
   JS_SetPropertyStr(ctx, diagnostics_obj, "bindSymbol",
                     JS_NewCFunction(ctx, js_diagnostics_channel_bindSymbol, "bindSymbol", 1));
 
+  // ---- Node 22: Channel class + tracingChannel facade (pure JS) ----
+  {
+    static const char DC_ALIAS_JS[] =
+      "(function(d){\n"
+      "  function Channel(name) {\n"
+      "    if (!(this instanceof Channel)) return new Channel(name);\n"
+      "    this.name = String(name || ''); this._subs = [];\n"
+      "  }\n"
+      "  Channel.prototype.subscribe = function (fn) { this._subs.push(fn); d.subscribe(this.name, fn); };\n"
+      "  Channel.prototype.unsubscribe = function (fn) { var i=this._subs.indexOf(fn); if(i>=0)this._subs.splice(i,1); d.unsubscribe(this.name, fn); };\n"
+      "  Channel.prototype.hasSubscribers = function () { return d.hasSubscribers(this.name); };\n"
+      "  Channel.prototype.publish = function (data) { d.publish(this.name, data); };\n"
+      "  Channel.prototype.bindStore = function (s) { this._store = s; };\n"
+      "  Channel.prototype.unbindStore = function (s) { this._store = null; };\n"
+      "  Channel.prototype.runStores = function (data, fn, thisArg) { return fn.apply(thisArg || this, arguments.length > 3 ? [data].concat(Array.prototype.slice.call(arguments,3)) : [data]); };\n"
+      "  if (typeof d.Channel !== 'function') d.Channel = Channel;\n"
+      "  function tracingChannel(name) {\n"
+      "    var base = String(name || '');\n"
+      "    function sub(s){ return d.channel(base + ':' + s); }\n"
+      "    var tc = { start: sub('start'), end: sub('end'), error: sub('error'),\n"
+      "               asyncStart: sub('asyncStart'), asyncEnd: sub('asyncEnd') };\n"
+      "    tc.traceSync = function (fn, thisArg) {\n"
+      "      var ctx = {}; tc.start.publish(ctx);\n"
+      "      try { var r = fn.apply(thisArg, Array.prototype.slice.call(arguments,2)); tc.end.publish(ctx); return r; }\n"
+      "      catch (e) { tc.error.publish({ error: e }); throw e; }\n"
+      "    };\n"
+      "    tc.tracePromise = function (fn, thisArg) {\n"
+      "      var ctx = {}; tc.start.publish(ctx);\n"
+      "      try { return Promise.resolve(fn.apply(thisArg, Array.prototype.slice.call(arguments,2))).then(\n"
+      "        function(v){ tc.end.publish(ctx); return v; },\n"
+      "        function(e){ tc.error.publish({ error: e }); throw e; }); }\n"
+      "      catch (e) { tc.error.publish({ error: e }); return Promise.reject(e); }\n"
+      "    };\n"
+      "    tc.traceCallback = function (fn, thisArg) {\n"
+      "      var ctx = {}, args = Array.prototype.slice.call(arguments, 2); tc.start.publish(ctx);\n"
+      "      args.push(function () { if (arguments[0]) tc.error.publish({ error: arguments[0] }); else tc.end.publish(ctx); });\n"
+      "      return fn.apply(thisArg, args);\n"
+      "    };\n"
+      "    return tc;\n"
+      "  }\n"
+      "  if (typeof d.tracingChannel !== 'function') d.tracingChannel = tracingChannel;\n"
+      "  return d;\n"
+      "})";
+    JSValue fn = JS_Eval(ctx, DC_ALIAS_JS, strlen(DC_ALIAS_JS) - 1, "<diagchan-alias>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &diagnostics_obj);
+      JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   return diagnostics_obj;
 }
 
@@ -365,6 +416,12 @@ int js_node_diagnostics_channel_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "unsubscribe",
                      JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "unsubscribe")));
   JS_SetModuleExport(ctx, m, "bindSymbol", JS_DupValue(ctx, JS_GetPropertyStr(ctx, diagnostics_obj, "bindSymbol")));
+  {
+    JSValue v = JS_GetPropertyStr(ctx, diagnostics_obj, "Channel");
+    if (!JS_IsUndefined(v)) JS_SetModuleExport(ctx, m, "Channel", v); else JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, diagnostics_obj, "tracingChannel");
+    if (!JS_IsUndefined(v)) JS_SetModuleExport(ctx, m, "tracingChannel", v); else JS_FreeValue(ctx, v);
+  }
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, diagnostics_obj));
 
   JS_FreeValue(ctx, diagnostics_obj);

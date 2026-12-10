@@ -818,7 +818,9 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   // constructor (require('stream') returns this constructor, not stream_module).
   static const char* predicate_names[] = {
     "isReadable", "isWritable", "isErrored", "isDestroyed", "isDisturbed",
-    "getDefaultHighWaterMark", "promises", NULL
+    "getDefaultHighWaterMark", "setDefaultHighWaterMark", "promises",
+    "addAbortSignal", "compose", "destroy", "duplexPair",
+    "_isUint8Array", "_isArrayBufferView", "_uint8ArrayToBuffer", NULL
   };
   for (int i = 0; predicate_names[i]; i++) {
     JSValue v = JS_GetPropertyStr(ctx, stream_module, predicate_names[i]);
@@ -850,6 +852,17 @@ int js_node_stream_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "Duplex", JS_GetPropertyStr(ctx, stream_module, "Duplex"));
   JS_SetModuleExport(ctx, m, "Transform", JS_GetPropertyStr(ctx, stream_module, "Transform"));
   JS_SetModuleExport(ctx, m, "PassThrough", JS_GetPropertyStr(ctx, stream_module, "PassThrough"));
+  static const char* util_export_names[] = {
+    "isReadable", "isWritable", "isErrored", "isDestroyed", "isDisturbed",
+    "pipeline", "finished", "getDefaultHighWaterMark", "setDefaultHighWaterMark",
+    "promises", "addAbortSignal", "compose", "destroy", "duplexPair",
+    "_isUint8Array", "_isArrayBufferView", "_uint8ArrayToBuffer", NULL
+  };
+  for (int i = 0; util_export_names[i]; i++) {
+    JSValue v = JS_GetPropertyStr(ctx, stream_module, util_export_names[i]);
+    if (!JS_IsUndefined(v)) JS_SetModuleExport(ctx, m, util_export_names[i], v);
+    else JS_FreeValue(ctx, v);
+  }
 
   // Also export the whole module as default
   JS_SetModuleExport(ctx, m, "default", stream_module);

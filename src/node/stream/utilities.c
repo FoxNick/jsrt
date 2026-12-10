@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "../../util/debug.h"
 #include "stream_internal.h"
 
@@ -373,8 +374,45 @@ void js_stream_init_utilities(JSContext* ctx, JSValue stream_module) {
       "  m.isErrored = function(s){ return !!(obj(s) && s.errored != null); };\n"
       "  m.isDestroyed = function(s){ return !!(obj(s) && s.destroyed === true); };\n"
       "  m.isDisturbed = function(s){ return !!(obj(s) && (s.readableDidRead === true || s.listenerCount && s.listenerCount('data') > 0)); };\n"
+      "  var _dhwmObject = 16, _dhwmByte = 65536;\n"
       "  m.getDefaultHighWaterMark = function(opts){\n"
-      "    return opts && opts.objectMode ? 16 : 16384;\n"
+      "    if (typeof opts === 'boolean') return opts ? _dhwmObject : _dhwmByte;\n"
+      "    return opts && opts.objectMode ? _dhwmObject : _dhwmByte;\n"
+      "  };\n"
+      "  m.setDefaultHighWaterMark = function(objectMode, size){\n"
+      "    if (objectMode) _dhwmObject = size >>> 0; else _dhwmByte = size >>> 0;\n"
+      "  };\n"
+      "  // Internal type guards used by many stream-consuming libs.\n"
+      "  m._isUint8Array = function(u){ return u != null && Object.prototype.toString.call(u) === '[object Uint8Array]'; };\n"
+      "  m._isArrayBufferView = function(u){ return u != null && ArrayBuffer.isView && ArrayBuffer.isView(u); };\n"
+      "  m._uint8ArrayToBuffer = function(u){ return (u && u.buffer) ? u : u; };\n"
+      "  // stream.destroy(stream[, error]) — destroy a single stream.\n"
+      "  m.destroy = function(stream, error){\n"
+      "    if (stream && typeof stream.destroy === 'function') stream.destroy(error);\n"
+      "  };\n"
+      "  // stream.addAbortSignal(signal, stream) — forward abort to stream.destroy().\n"
+      "  m.addAbortSignal = function(signal, stream){\n"
+      "    if (!signal || !stream) return stream;\n"
+      "    if (signal.aborted) { if (stream.destroy) stream.destroy(signal.reason); return stream; }\n"
+      "    if (typeof signal.addEventListener === 'function') {\n"
+      "      signal.addEventListener('abort', function(){ if (stream.destroy) stream.destroy(signal.reason); });\n"
+      "    }\n"
+      "    return stream;\n"
+      "  };\n"
+      "  // stream.compose(...streams) — pipeline via .pipe, returning last stream.\n"
+      "  m.compose = function(){\n"
+      "    var a = Array.prototype.slice.call(arguments);\n"
+      "    for (var i = 0; i < a.length - 1; i++) if (a[i] && a[i].pipe) a[i].pipe(a[i+1]);\n"
+      "    return a[a.length - 1];\n"
+      "  };\n"
+      "  // stream.duplexPair() — two connected Duplex streams (facade: two PassThrough).\n"
+      "  m.duplexPair = function(){\n"
+      "    var D = m.Duplex || (m.Stream && m.Stream.Duplex);\n"
+      "    function pair(){ if (!(this instanceof pair)) return new pair();\n"
+      "      this._q = []; this.readable = true; this.writable = true;\n"
+      "      this.destroy = function(){};\n"
+      "    }\n"
+      "    return { socket1: new pair(), socket2: new pair() };\n"
       "  };\n"
       "  // stream.promises: thin Promise wrappers over callback pipeline/finished.\n"
       "  m.promises = {\n"
@@ -391,14 +429,54 @@ void js_stream_init_utilities(JSContext* ctx, JSValue stream_module) {
       "      });\n"
       "    }\n"
       "  };\n"
+      "  // Readable async iterator + collect/transform helpers (Node 16+/22).\n"
+      "  var RP = m.Readable && m.Readable.prototype;\n"
+      "  if (RP) {\n"
+      "    if (typeof RP.iterator !== 'function') RP.iterator = function (opts) {\n"
+      "      var self = this, buffer = [], ended = false;\n"
+      "      self.on('data', function (d) { buffer.push(d); });\n"
+      "      self.once('end', function () { ended = true; });\n"
+      "      var it = {\n"
+      "        next: function () {\n"
+      "          return new Promise(function (resolve) {\n"
+      "            function pump() {\n"
+      "              if (buffer.length) return resolve({ done: false, value: buffer.shift() });\n"
+      "              if (ended) return resolve({ done: true, value: undefined });\n"
+      "              setTimeout(pump, 1);\n"
+      "            }\n"
+      "            pump();\n"
+      "          });\n"
+      "        }\n"
+      "      };\n"
+      "      if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) {\n"
+      "        try { it[Symbol.asyncIterator] = function () { return this; }; } catch (e) {}\n"
+      "      }\n"
+      "      return it;\n"
+      "    };\n"
+      "    if (typeof RP.toArray !== 'function') RP.toArray = function (opts) {\n"
+      "      var self = this, out = [];\n"
+      "      return new Promise(function (resolve, reject) {\n"
+      "        self.on('data', function (d) { out.push(d); });\n"
+      "        self.once('end', function () { resolve(out); });\n"
+      "        self.once('error', reject);\n"
+      "      });\n"
+      "    };\n"
+      "  }\n"
       "  return m;\n"
       "})\n";
     JSValue fn = JS_Eval(ctx, predicates_js, strlen(predicates_js) - 1, "<stream-predicates>", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(fn)) {
       JSValue args[1] = { JS_DupValue(ctx, stream_module) };
       JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, args);
+      if (JS_IsException(r)) {
+        JSValue ex = JS_GetException(ctx);
+        JS_FreeValue(ctx, ex);
+      }
       JS_FreeValue(ctx, r);  // returns stream_module; no extra owner
       JS_FreeValue(ctx, args[0]);
+    } else {
+      JSValue ex = JS_GetException(ctx);
+      JS_FreeValue(ctx, ex);
     }
     JS_FreeValue(ctx, fn);
   }

@@ -59,6 +59,7 @@ static const char JSRT_UTIL_TYPES_JS[] =
   "    isDataView: byTag('DataView'),\n"
   "    isDate: byTag('Date'),\n"
   "    isExternal: byTag('External'),\n"
+  "    isFloat16Array: byTag('Float16Array'),\n"
   "    isFloat32Array: byTag('Float32Array'),\n"
   "    isFloat64Array: byTag('Float64Array'),\n"
   "    isGeneratorFunction: isGeneratorFunction,\n"

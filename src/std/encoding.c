@@ -1426,6 +1426,9 @@ void JSRT_RuntimeSetupStdEncoding(JSRT_Runtime* rt) {
 
   JSValue text_encoder_ctor =
       JS_NewCFunction2(ctx, JSRT_TextEncoderConstructor, "TextEncoder", 0, JS_CFUNC_constructor, 0);
+  /* Node/WHATWG: constructor.prototype must point at the class proto, otherwise
+   * `x instanceof TextEncoder` throws and `TextEncoder.prototype.encode` is undefined. */
+  JS_SetConstructor(ctx, text_encoder_ctor, text_encoder_proto);
   JS_SetPropertyStr(ctx, rt->global, "TextEncoder", text_encoder_ctor);
 
   // Register TextDecoder class
@@ -1438,6 +1441,7 @@ void JSRT_RuntimeSetupStdEncoding(JSRT_Runtime* rt) {
 
   JSValue text_decoder_ctor =
       JS_NewCFunction2(ctx, JSRT_TextDecoderConstructor, "TextDecoder", 2, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, text_decoder_ctor, text_decoder_proto);
   JS_SetPropertyStr(ctx, rt->global, "TextDecoder", text_decoder_ctor);
 
   JSRT_Debug("Encoding API setup completed");

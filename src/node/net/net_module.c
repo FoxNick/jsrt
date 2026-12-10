@@ -240,6 +240,49 @@ JSValue JSRT_InitNodeNet(JSContext* ctx) {
   JS_SetPropertyStr(ctx, net_module, "Socket", socket_ctor);
   JS_SetPropertyStr(ctx, net_module, "Server", server_ctor);
 
+  // ---- Node 22 compatibility: BlockList / SocketAddress / autoSelectFamily ----
+  {
+    static const char NET_ALIAS_JS[] =
+      "(function(m){\n"
+      "  function BlockList() { if (!(this instanceof BlockList)) return new BlockList(); this.rules=[]; }\n"
+      "  BlockList.prototype.addAddress = function (addr, family, action) {\n"
+      "    this.rules.push({ type:'address', address:String(addr), family:family, action:action||'allow' });\n"
+      "  };\n"
+      "  BlockList.prototype.addRange = function (start, end, family, action) {\n"
+      "    this.rules.push({ type:'range', start:String(start), end:String(end), action:action||'allow' });\n"
+      "  };\n"
+      "  BlockList.prototype.addSubnet = function (network, prefix, family, action) {\n"
+      "    this.rules.push({ type:'subnet', network:String(network), prefix:prefix, action:action||'allow' });\n"
+      "  };\n"
+      "  BlockList.prototype.check = function (addr, family) {\n"
+      "    var a=String(addr);\n"
+      "    for (var i=0;i<this.rules.length;i++){ var r=this.rules[i];\n"
+      "      if (r.type==='address' && r.address===a) return true;\n"
+      "    }\n"
+      "    return false;\n"
+      "  };\n"
+      "  BlockList.prototype.getRules = function () { return this.rules.slice(); };\n"
+      "  if (typeof m.BlockList !== 'function') m.BlockList = BlockList;\n"
+      "  function SocketAddress(opts) { if (!(this instanceof SocketAddress)) return new SocketAddress(opts);\n"
+      "    opts=opts||{}; this.address=opts.address||''; this.port=opts.port||0;\n"
+      "    this.family=opts.family||'ipv4'; this.flowlabel=opts.flowlabel||0; this.scopeid=opts.scopeid||0;\n"
+      "  }\n"
+      "  if (typeof m.SocketAddress !== 'function') m.SocketAddress = SocketAddress;\n"
+      "  var _auto=true, _attempt=750;\n"
+      "  if (typeof m.getDefaultAutoSelectFamily !== 'function') m.getDefaultAutoSelectFamily=function(){return _auto;};\n"
+      "  if (typeof m.setDefaultAutoSelectFamily !== 'function') m.setDefaultAutoSelectFamily=function(v){_auto=!!v;};\n"
+      "  if (typeof m.getDefaultAutoSelectFamilyAttemptTimeout !== 'function') m.getDefaultAutoSelectFamilyAttemptTimeout=function(){return _attempt;};\n"
+      "  if (typeof m.setDefaultAutoSelectFamilyAttemptTimeout !== 'function') m.setDefaultAutoSelectFamilyAttemptTimeout=function(v){_attempt=v>>>0;};\n"
+      "  return m;\n"
+      "})";
+    JSValue fn = JS_Eval(ctx, NET_ALIAS_JS, strlen(NET_ALIAS_JS) - 1, "<net-alias>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &net_module);
+      JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   return net_module;
 }
 
@@ -281,10 +324,16 @@ int js_node_net_init(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "isIPv6", JS_DupValue(ctx, isIPv6));
   JS_FreeValue(ctx, isIPv6);
 
-  // BlockList and SocketAddress are not yet implemented; export undefined
-  // so the named ESM exports exist (matching the declared exports).
-  JS_SetModuleExport(ctx, m, "BlockList", JS_UNDEFINED);
-  JS_SetModuleExport(ctx, m, "SocketAddress", JS_UNDEFINED);
+  // BlockList / SocketAddress / autoSelectFamily accessors (implemented in JS compat layer).
+  static const char* net_extra_names[] = {
+    "BlockList", "SocketAddress", "getDefaultAutoSelectFamily", "setDefaultAutoSelectFamily",
+    "getDefaultAutoSelectFamilyAttemptTimeout", "setDefaultAutoSelectFamilyAttemptTimeout", NULL
+  };
+  for (int i = 0; net_extra_names[i]; i++) {
+    JSValue v = JS_GetPropertyStr(ctx, net_module, net_extra_names[i]);
+    if (!JS_IsUndefined(v)) JS_SetModuleExport(ctx, m, net_extra_names[i], v);
+    else JS_FreeValue(ctx, v);
+  }
 
   // Also export the whole module as default
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, net_module));

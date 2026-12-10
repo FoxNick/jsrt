@@ -63,6 +63,7 @@ JSValue JSRT_InitNodeFs(JSContext* ctx) {
   JS_SetPropertyStr(ctx, fs_module, "rmdirSync", JS_NewCFunction(ctx, js_fs_rmdir_sync, "rmdirSync", 2));
   JS_SetPropertyStr(ctx, fs_module, "accessSync", JS_NewCFunction(ctx, js_fs_access_sync, "accessSync", 2));
   JS_SetPropertyStr(ctx, fs_module, "existsSync", JS_NewCFunction(ctx, js_fs_exists_sync, "existsSync", 1));
+  JS_SetPropertyStr(ctx, fs_module, "exists", JS_NewCFunction(ctx, js_fs_exists, "exists", 2));
   JS_SetPropertyStr(ctx, fs_module, "statSync", JS_NewCFunction(ctx, js_fs_stat_sync, "statSync", 1));
   JS_SetPropertyStr(ctx, fs_module, "readdirSync", JS_NewCFunction(ctx, js_fs_readdir_sync, "readdirSync", 1));
   JS_SetPropertyStr(ctx, fs_module, "mkdirSync", JS_NewCFunction(ctx, js_fs_mkdir_sync, "mkdirSync", 2));
@@ -175,13 +176,97 @@ JSValue JSRT_InitNodeFs(JSContext* ctx) {
   JS_SetPropertyStr(ctx, fs_module, "watchFile", JS_NewCFunction(ctx, js_fs_watch_stub, "watchFile", 3));
   JS_SetPropertyStr(ctx, fs_module, "unwatchFile", JS_NewCFunction(ctx, js_fs_watch_stub, "unwatchFile", 2));
 
-  // Constants
+  // Constants — Node 22 fs.constants full public surface.
+  // POSIX values come from system macros (platform-correct); UV_* mirror libuv ABI.
   JSValue constants = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, constants, "F_OK", JS_NewInt32(ctx, F_OK));
-  JS_SetPropertyStr(ctx, constants, "R_OK", JS_NewInt32(ctx, R_OK));
-  JS_SetPropertyStr(ctx, constants, "W_OK", JS_NewInt32(ctx, W_OK));
-  JS_SetPropertyStr(ctx, constants, "X_OK", JS_NewInt32(ctx, X_OK));
+#define JSRT_FS_CONST(name, val) JS_SetPropertyStr(ctx, constants, name, JS_NewInt32(ctx, (int)(val)))
+  JSRT_FS_CONST("F_OK", F_OK);
+  JSRT_FS_CONST("R_OK", R_OK);
+  JSRT_FS_CONST("W_OK", W_OK);
+  JSRT_FS_CONST("X_OK", X_OK);
+  JSRT_FS_CONST("O_RDONLY", O_RDONLY);
+  JSRT_FS_CONST("O_WRONLY", O_WRONLY);
+  JSRT_FS_CONST("O_RDWR", O_RDWR);
+#ifdef O_APPEND
+  JSRT_FS_CONST("O_APPEND", O_APPEND);
+#endif
+#ifdef O_CREAT
+  JSRT_FS_CONST("O_CREAT", O_CREAT);
+#endif
+#ifdef O_DIRECT
+  JSRT_FS_CONST("O_DIRECT", O_DIRECT);
+#endif
+#ifdef O_DIRECTORY
+  JSRT_FS_CONST("O_DIRECTORY", O_DIRECTORY);
+#endif
+#ifdef O_DSYNC
+  JSRT_FS_CONST("O_DSYNC", O_DSYNC);
+#endif
+#ifdef O_EXCL
+  JSRT_FS_CONST("O_EXCL", O_EXCL);
+#endif
+#ifdef O_NOATIME
+  JSRT_FS_CONST("O_NOATIME", O_NOATIME);
+#endif
+#ifdef O_NOCTTY
+  JSRT_FS_CONST("O_NOCTTY", O_NOCTTY);
+#endif
+#ifdef O_NOFOLLOW
+  JSRT_FS_CONST("O_NOFOLLOW", O_NOFOLLOW);
+#endif
+#ifdef O_NONBLOCK
+  JSRT_FS_CONST("O_NONBLOCK", O_NONBLOCK);
+#endif
+#ifdef O_SYNC
+  JSRT_FS_CONST("O_SYNC", O_SYNC);
+#endif
+#ifdef O_TRUNC
+  JSRT_FS_CONST("O_TRUNC", O_TRUNC);
+#endif
+  JSRT_FS_CONST("S_IFMT", S_IFMT);
+  JSRT_FS_CONST("S_IFBLK", S_IFBLK);
+  JSRT_FS_CONST("S_IFCHR", S_IFCHR);
+  JSRT_FS_CONST("S_IFDIR", S_IFDIR);
+  JSRT_FS_CONST("S_IFIFO", S_IFIFO);
+  JSRT_FS_CONST("S_IFLNK", S_IFLNK);
+  JSRT_FS_CONST("S_IFREG", S_IFREG);
+  JSRT_FS_CONST("S_IFSOCK", S_IFSOCK);
+  JSRT_FS_CONST("S_IRUSR", S_IRUSR);
+  JSRT_FS_CONST("S_IWUSR", S_IWUSR);
+  JSRT_FS_CONST("S_IXUSR", S_IXUSR);
+  JSRT_FS_CONST("S_IRWXU", S_IRWXU);
+  JSRT_FS_CONST("S_IRGRP", S_IRGRP);
+  JSRT_FS_CONST("S_IWGRP", S_IWGRP);
+  JSRT_FS_CONST("S_IXGRP", S_IXGRP);
+  JSRT_FS_CONST("S_IRWXG", S_IRWXG);
+  JSRT_FS_CONST("S_IROTH", S_IROTH);
+  JSRT_FS_CONST("S_IWOTH", S_IWOTH);
+  JSRT_FS_CONST("S_IXOTH", S_IXOTH);
+  JSRT_FS_CONST("S_IRWXO", S_IRWXO);
+  JSRT_FS_CONST("COPYFILE_EXCL", 1);
+  JSRT_FS_CONST("COPYFILE_FICLONE", 2);
+  JSRT_FS_CONST("COPYFILE_FICLONE_FORCE", 4);
+  JSRT_FS_CONST("UV_FS_COPYFILE_EXCL", 1);
+  JSRT_FS_CONST("UV_FS_COPYFILE_FICLONE", 2);
+  JSRT_FS_CONST("UV_FS_COPYFILE_FICLONE_FORCE", 4);
+  JSRT_FS_CONST("UV_FS_SYMLINK_DIR", 1);
+  JSRT_FS_CONST("UV_FS_SYMLINK_JUNCTION", 2);
+  JSRT_FS_CONST("UV_FS_O_FILEMAP", 0);
+  JSRT_FS_CONST("UV_DIRENT_UNKNOWN", 0);
+  JSRT_FS_CONST("UV_DIRENT_FILE", 1);
+  JSRT_FS_CONST("UV_DIRENT_DIR", 2);
+  JSRT_FS_CONST("UV_DIRENT_LINK", 3);
+  JSRT_FS_CONST("UV_DIRENT_FIFO", 4);
+  JSRT_FS_CONST("UV_DIRENT_SOCKET", 5);
+  JSRT_FS_CONST("UV_DIRENT_CHAR", 6);
+  JSRT_FS_CONST("UV_DIRENT_BLOCK", 7);
+#undef JSRT_FS_CONST
   JS_SetPropertyStr(ctx, fs_module, "constants", constants);
+  // Node also exposes F_OK/R_OK/W_OK/X_OK directly on the fs module.
+  JS_SetPropertyStr(ctx, fs_module, "F_OK", JS_GetPropertyStr(ctx, constants, "F_OK"));
+  JS_SetPropertyStr(ctx, fs_module, "R_OK", JS_GetPropertyStr(ctx, constants, "R_OK"));
+  JS_SetPropertyStr(ctx, fs_module, "W_OK", JS_GetPropertyStr(ctx, constants, "W_OK"));
+  JS_SetPropertyStr(ctx, fs_module, "X_OK", JS_GetPropertyStr(ctx, constants, "X_OK"));
 
   // Phase 3: Promise API namespace
   JSValue promises = JSRT_InitNodeFsPromises(ctx);
@@ -317,6 +402,11 @@ int js_node_fs_init(JSContext* ctx, JSModuleDef* m) {
 
   // Export constants
   JS_SetModuleExport(ctx, m, "constants", JS_GetPropertyStr(ctx, fs_module, "constants"));
+  JS_SetModuleExport(ctx, m, "exists", JS_GetPropertyStr(ctx, fs_module, "exists"));
+  JS_SetModuleExport(ctx, m, "F_OK", JS_GetPropertyStr(ctx, fs_module, "F_OK"));
+  JS_SetModuleExport(ctx, m, "R_OK", JS_GetPropertyStr(ctx, fs_module, "R_OK"));
+  JS_SetModuleExport(ctx, m, "W_OK", JS_GetPropertyStr(ctx, fs_module, "W_OK"));
+  JS_SetModuleExport(ctx, m, "X_OK", JS_GetPropertyStr(ctx, fs_module, "X_OK"));
 
   // Export Phase 3: Promise API namespace
   JS_SetModuleExport(ctx, m, "promises", JS_GetPropertyStr(ctx, fs_module, "promises"));

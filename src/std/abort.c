@@ -719,6 +719,7 @@ void JSRT_RuntimeSetupStdAbort(JSRT_Runtime* rt) {
   JS_SetClassProto(ctx, JSRT_AbortSignalClassID, signal_proto);
 
   JSValue signal_ctor = JS_NewCFunction2(ctx, JSRT_AbortSignalConstructor, "AbortSignal", 0, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, signal_ctor, signal_proto);
 
   // Static methods
   JS_SetPropertyStr(ctx, signal_ctor, "abort", JS_NewCFunction(ctx, JSRT_AbortSignalAbort, "abort", 1));
@@ -746,6 +747,7 @@ void JSRT_RuntimeSetupStdAbort(JSRT_Runtime* rt) {
 
   JSValue controller_ctor =
       JS_NewCFunction2(ctx, JSRT_AbortControllerConstructor, "AbortController", 0, JS_CFUNC_constructor, 0);
+  JS_SetConstructor(ctx, controller_ctor, controller_proto);
   JS_SetPropertyStr(ctx, rt->global, "AbortController", controller_ctor);
 
   JSRT_Debug("AbortController/AbortSignal API setup completed");
