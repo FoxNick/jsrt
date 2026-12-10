@@ -74,6 +74,27 @@ static char* JSRT_StripURLControlCharacters(const char* input, size_t input_len)
     end--;
   }
 
+  // Fast path: the overwhelmingly common case is a plain printable ASCII URL
+  // (0x21..0x7E) with no tabs/newlines, no C0 controls and no UTF-8 sequences.
+  // The full pass below would allocate input_len*3 bytes and copy byte by byte;
+  // here a single scan plus one exact-size allocation suffices.
+  {
+    size_t i = 0;
+    for (; i < input_len; i++) {
+      unsigned char c = (unsigned char)input[i];
+      if (c < 0x21 || c > 0x7E)
+        break;
+    }
+    if (i == input_len) {
+      char* out = malloc(input_len + 1);
+      if (out) {
+        memcpy(out, input, input_len);
+        out[input_len] = '\0';
+      }
+      return out;
+    }
+  }
+
   // Calculate maximum possible length
   char* result = malloc(input_len * 3 + 1);
   if (!result)

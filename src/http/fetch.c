@@ -1540,21 +1540,10 @@ static JSValue headers_create_iterator(JSContext* ctx, JSValueConst headers_map,
 
   for (; i < len; i++) {
     JSAtom atom = tab[i].atom;
-    JSValue key_val = JS_AtomToString(ctx, atom);
-    if (JS_IsException(key_val)) {
-      JS_FreeAtom(ctx, atom);
-      goto error;
-    }
-
-    const char* key_cstr = JS_ToCString(ctx, key_val);
-    JS_FreeValue(ctx, key_val);
-    if (!key_cstr) {
-      JS_FreeAtom(ctx, atom);
-      goto error;
-    }
-
-    JSValue key_js = JS_NewString(ctx, key_cstr);
-    JS_FreeCString(ctx, key_cstr);
+    // The atom is a string atom: AtomToString already yields the JS string.
+    // Avoid the ToCString -> NewString round trip (two heap allocations) that
+    // the old code performed for both key and value on every entry.
+    JSValue key_js = JS_AtomToString(ctx, atom);
     if (JS_IsException(key_js)) {
       JS_FreeAtom(ctx, atom);
       goto error;
@@ -1566,17 +1555,8 @@ static JSValue headers_create_iterator(JSContext* ctx, JSValueConst headers_map,
       JS_FreeAtom(ctx, atom);
       goto error;
     }
-
-    const char* value_cstr = JS_ToCString(ctx, value);
+    JSValue value_js = JS_ToString(ctx, value);
     JS_FreeValue(ctx, value);
-    if (!value_cstr) {
-      JS_FreeValue(ctx, key_js);
-      JS_FreeAtom(ctx, atom);
-      goto error;
-    }
-
-    JSValue value_js = JS_NewString(ctx, value_cstr);
-    JS_FreeCString(ctx, value_cstr);
     if (JS_IsException(value_js)) {
       JS_FreeValue(ctx, key_js);
       JS_FreeAtom(ctx, atom);

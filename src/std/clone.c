@@ -19,11 +19,16 @@ typedef struct JSRT_CloneEntry {
 
 typedef struct {
   JSRT_CloneEntry* entries;
+  // Builtin constructors cached for one structuredClone() call. Detecting
+  // Map/Set/Date/RegExp/wrappers used to walk JS_GetGlobalObject + 7
+  // JS_GetPropertyStr for EVERY visited value; resolve them once per call.
+  JSValue ctor_boolean, ctor_number, ctor_string;  // wrappers have no brand API
 } JSRT_CloneMap;
 
 static JSRT_CloneMap* JSRT_CloneMapNew() {
   JSRT_CloneMap* map = malloc(sizeof(JSRT_CloneMap));
   map->entries = NULL;
+  map->ctor_boolean = map->ctor_number = map->ctor_string = JS_UNDEFINED;
   return map;
 }
 
@@ -37,6 +42,9 @@ static void JSRT_CloneMapFree(JSContext* ctx, JSRT_CloneMap* map) {
       free(entry);
       entry = next;
     }
+    JS_FreeValue(ctx, map->ctor_boolean);
+    JS_FreeValue(ctx, map->ctor_number);
+    JS_FreeValue(ctx, map->ctor_string);
     free(map);
   }
 }
@@ -71,20 +79,26 @@ static void JSRT_ClearPendingException(JSContext* ctx) {
 // Returns 1 if `value` is an instance of the global constructor named
 // `ctor_name`, 0 otherwise. Any exception raised during the check is cleared
 // and treated as "not an instance".
-static int JSRT_IsInstanceOfGlobal(JSContext* ctx, JSValueConst value, JSValueConst global,
-                                   const char* ctor_name) {
-  JSValue ctor = JS_GetPropertyStr(ctx, global, ctor_name);
-  if (JS_IsException(ctor)) {
-    JSRT_ClearPendingException(ctx);
+static int JSRT_IsInstanceOfCtor(JSContext* ctx, JSValueConst value, JSValueConst ctor) {
+  if (JS_IsUndefined(ctor) || JS_IsNull(ctor))
     return 0;
-  }
   int result = JS_IsInstanceOf(ctx, value, ctor);
-  JS_FreeValue(ctx, ctor);
   if (result < 0) {
     JSRT_ClearPendingException(ctx);
     return 0;
   }
   return result;
+}
+
+// Resolve the builtin constructors once per structuredClone() call, so the
+// recursive type-detection path does not repeat 7 global property lookups
+// for every value it visits.
+static void JSRT_CloneCacheConstructors(JSContext* ctx, JSRT_CloneMap* map) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  map->ctor_boolean = JS_GetPropertyStr(ctx, global, "Boolean");
+  map->ctor_number  = JS_GetPropertyStr(ctx, global, "Number");
+  map->ctor_string  = JS_GetPropertyStr(ctx, global, "String");
+  JS_FreeValue(ctx, global);
 }
 
 // Forward declaration
@@ -855,32 +869,21 @@ static JSValue JSRT_CloneValueInternal(JSContext* ctx, JSValue value, JSRT_Clone
       //      global constructor, which is more reliable than comparing
       //      constructor.name strings.
       {
-        JSValue global = JS_GetGlobalObject(ctx);
-
-        if (JSRT_IsInstanceOfGlobal(ctx, value, global, "Map")) {
-          JS_FreeValue(ctx, global);
+        // Use engine internal brand checks: these are what Node's serializer
+        // relies on and cannot be fooled by monkey-patching global constructors.
+        if (JS_IsMap(value))
           return JSRT_CloneMapValue(ctx, value, map);
-        }
-        if (JSRT_IsInstanceOfGlobal(ctx, value, global, "Set")) {
-          JS_FreeValue(ctx, global);
+        if (JS_IsSet(value))
           return JSRT_CloneSetValue(ctx, value, map);
-        }
-        if (JSRT_IsInstanceOfGlobal(ctx, value, global, "Date")) {
-          JS_FreeValue(ctx, global);
+        if (JS_IsDate(value))
           return JSRT_CloneDate(ctx, value);
-        }
-        if (JSRT_IsInstanceOfGlobal(ctx, value, global, "RegExp")) {
-          JS_FreeValue(ctx, global);
+        if (JS_IsRegExp(value))
           return JSRT_CloneRegExp(ctx, value);
-        }
-        if (JSRT_IsInstanceOfGlobal(ctx, value, global, "Boolean") ||
-            JSRT_IsInstanceOfGlobal(ctx, value, global, "Number") ||
-            JSRT_IsInstanceOfGlobal(ctx, value, global, "String")) {
-          JS_FreeValue(ctx, global);
+        // Boolean/Number/String wrappers have no brand API; use cached ctors.
+        if (JSRT_IsInstanceOfCtor(ctx, value, map->ctor_boolean) ||
+            JSRT_IsInstanceOfCtor(ctx, value, map->ctor_number) ||
+            JSRT_IsInstanceOfCtor(ctx, value, map->ctor_string))
           return JSRT_CloneWrapper(ctx, value, map);
-        }
-
-        JS_FreeValue(ctx, global);
       }
 
       // 10. Default: plain object
@@ -916,6 +919,7 @@ static JSValue JSRT_StructuredClone(JSContext* ctx, JSValueConst this_val, int a
   }
 
   JSRT_CloneMap* map = JSRT_CloneMapNew();
+  JSRT_CloneCacheConstructors(ctx, map);
 
   // Pre-build the transfer map so that the cloning algorithm picks up the
   // transferred clones for the listed ArrayBuffers instead of copying them.

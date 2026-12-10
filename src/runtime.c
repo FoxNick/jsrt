@@ -363,6 +363,26 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // Cleanup FFI module
   JSRT_RuntimeCleanupStdFFI(rt->ctx);
 
+  // Detach every global root before tearing down the runtime. quickjs requires
+  // the embedder to drop its roots first: JS_FreeRuntime only reclaims objects
+  // whose refcount reached 0, and rt->global is still referenced by ctx, so the
+  // global object (and everything hanging off it: the std streams, navigator,
+  // the registered builtin constructors/prototypes) would otherwise survive
+  // until process exit as an arena leak.  Doing it here also runs the stream
+  // finalizers while the uv loop is still alive, so they can close their handles.
+  jsrt_process_cleanup(rt->ctx);  // frees static g_process_module + signal/event state
+  {
+    JSPropertyEnum* props = NULL;
+    uint32_t count = 0;
+    if (JS_GetOwnPropertyNames(rt->ctx, &props, &count, rt->global,
+                               JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) == 0) {
+      for (uint32_t i = 0; i < count; i++) {
+        JS_DeleteProperty(rt->ctx, rt->global, props[i].atom, 0);
+      }
+      js_free(rt->ctx, props);
+    }
+    JS_RunGC(rt->rt);  // reclaim now-unreachable objects + fire their finalizers
+  }
   JSRT_RuntimeFreeValue(rt, rt->global);
   rt->global = JS_UNDEFINED;
 

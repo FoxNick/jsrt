@@ -435,13 +435,11 @@ static JSValue create_uint8_array(JSContext* ctx, JSValue array_buffer) {
   JSValue uint8_array_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
   JSValue uint8_array = JS_CallConstructor(ctx, uint8_array_ctor, 1, &array_buffer);
 
-  // Add Buffer-specific methods to the Uint8Array instance
+  // Buffer-specific toString/indexOf/copy are already installed on
+  // Uint8Array.prototype at init time, so there is no need to allocate a fresh
+  // CFunction and shadow them on every single Buffer instance.
+  // Keep only the cheap marker (Buffer.isBuffer fast path).
   if (!JS_IsException(uint8_array)) {
-    // Add toString method that converts bytes to string with encoding support
-    JSValue toString_func = JS_NewCFunction(ctx, js_buffer_to_string, "toString", 3);
-    JS_SetPropertyStr(ctx, uint8_array, "toString", toString_func);
-
-    // Add a special marker to identify this as a Buffer
     JS_SetPropertyStr(ctx, uint8_array, "_isBuffer", JS_TRUE);
   }
 
