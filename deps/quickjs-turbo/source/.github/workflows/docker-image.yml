@@ -1,0 +1,266 @@
+name: Runtime Docker Image (GHCR)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "vm/docker/**"
+      - ".github/workflows/docker-image.yml"
+      - "vm/ci/docker_image_tags.py"
+      - "vm/ci/docker_runtime_smoke.sh"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "vm/docker/**"
+      - ".github/workflows/docker-image.yml"
+      - "vm/ci/docker_image_tags.py"
+      - "vm/ci/docker_runtime_smoke.sh"
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Validated release tag from release.yml (e.g. v0.17.0-turbo.11)
+        type: string
+        required: false
+        default: ""
+      prerelease:
+        description: Whether release_tag is a prerelease (skips :latest)
+        type: boolean
+        required: false
+        default: false
+      push_image:
+        description: Push multi-arch runtime image to GHCR (linux/amd64, linux/arm64)
+        type: boolean
+        required: false
+        default: true
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: Push multi-arch runtime image to GHCR (linux/amd64, linux/arm64)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-${{ github.ref }}-${{ inputs.release_tag }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke-only:
+    name: Build & Smoke-Test Runtime (${{ matrix.arch }} · Read-Only)
+    if: >-
+      github.event_name == 'pull_request' ||
+      format('{0}', inputs.push_image) == 'false'
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.platform }} runtime image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: vm/docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: quickjs-turbo:smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+
+      - name: Smoke-test disk execution, ESM, timezone, qjsc & loopback CDP WebSocket
+        shell: bash
+        run: bash vm/ci/docker_runtime_smoke.sh "quickjs-turbo:smoke-${{ matrix.arch }}" "${{ matrix.arch }}"
+
+  build-and-push:
+    name: Build, Smoke-Test & Push Runtime (${{ matrix.arch }})
+    if: >-
+      github.event_name != 'pull_request' &&
+      format('{0}', inputs.push_image) != 'false'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.platform }} runtime image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: vm/docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: quickjs-turbo:smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+          cache-to: type=gha,scope=runtime-${{ matrix.arch }},mode=max
+
+      - name: Smoke-test disk execution, ESM, timezone, qjsc & loopback CDP WebSocket
+        shell: bash
+        run: bash vm/ci/docker_runtime_smoke.sh "quickjs-turbo:smoke-${{ matrix.arch }}" "${{ matrix.arch }}"
+
+      - name: Compute lowercase GHCR repository
+        id: repo
+        shell: bash
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push ${{ matrix.platform }} image by digest to GHCR
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: vm/docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+          cache-to: type=gha,scope=runtime-${{ matrix.arch }},mode=max
+
+      - name: Export image digest
+        shell: bash
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload image digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: runtime-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifest:
+    name: Publish Multi-Arch GHCR Manifest
+    needs: build-and-push
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download architecture digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: runtime-digest-*
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and inspect multi-arch manifest
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          mapfile -t TAG_LIST < <(
+            python3 -B vm/ci/docker_image_tags.py \
+              --image "${IMAGE}" \
+              --sha "${GITHUB_SHA}" \
+              --event-name "${GITHUB_EVENT_NAME}" \
+              --ref "${GITHUB_REF}" \
+              --release-tag "${RELEASE_TAG}" \
+              --prerelease "${PRERELEASE:-false}"
+          )
+          test "${#TAG_LIST[@]}" -ge 1
+          TAGS=()
+          for t in "${TAG_LIST[@]}"; do
+            TAGS+=(-t "$t")
+          done
+          SOURCES=()
+          for f in /tmp/digests/*; do
+            SOURCES+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          test "${#SOURCES[@]}" -eq 2
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          for t in "${TAG_LIST[@]}"; do
+            docker buildx imagetools inspect "$t"
+          done
+
+      - name: Verify anonymous OCI manifest pull for published tags
+        if: inputs.release_tag != ''
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REPO_LOWER: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B -c '
+          import json, os, time, urllib.request
+          repo = os.environ["REPO_LOWER"].lower()
+          tag = os.environ["RELEASE_TAG"]
+          last_err = None
+          for attempt in range(1, 4):
+              try:
+                  tok_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo}:pull"
+                  tok = json.loads(urllib.request.urlopen(tok_url, timeout=15).read())["token"]
+                  req = urllib.request.Request(
+                      f"https://ghcr.io/v2/{repo}/manifests/{tag}",
+                      headers={
+                          "Authorization": f"Bearer {tok}",
+                          "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      idx = json.loads(r.read())
+                  plats = {
+                      (m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture"))
+                      for m in idx.get("manifests", [])
+                  }
+                  assert ("linux", "amd64") in plats and ("linux", "arm64") in plats, plats
+                  print("ANONYMOUS_GHCR_RELEASE_TAG_OK", tag, sorted(plats))
+                  last_err = None
+                  break
+              except Exception as exc:
+                  last_err = exc
+                  if attempt < 3:
+                      time.sleep(2)
+          if last_err is not None:
+              raise last_err
+          '

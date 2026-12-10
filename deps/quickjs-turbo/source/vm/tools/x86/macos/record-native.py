@@ -9,24 +9,27 @@ from x86.common.paths_x86 import activate_tools as _act_x86, upstream_root
 _act_x86()
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
-from x86.macos.macho64 import (
-    MH_ALLOW_STACK_EXECUTION,
-    MH_EXECUTE,
-    MH_PIE,
-    VM_PROT_EXECUTE,
-    VM_PROT_READ,
-    VM_PROT_WRITE,
-    MachO64,
+
+from common.macho.verify import (
+    FAST_OPT_LEAVES,
+    FDE_ROW_RE,
+    collect_git_metadata,
+    has_unwind_coverage,
+    lookup_compact_unwind,
+    parse_compact_unwind,
+    parse_eh_frame_fdes,
+    require_in_section,
+    sha,
+    verify_adapt_receipt,
+    verify_alias_identity,
+    verify_hot_opt_section,
+    verify_macho_security,
+    verify_pure_code_section,
 )
-
-
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+from x86.macos.macho64 import MachO64
 
 
 REQUIRED_CVM_BODY_RULES = (
@@ -68,53 +71,6 @@ CVM_EPILOGUE_STEPS = (
     (-2, "CFA=RSP+16:"),
     (-1, "CFA=RSP+8:"),
 )
-
-FDE_BLOCK_RE = re.compile(
-    r"^([0-9a-fA-F]+) [0-9a-fA-F]+ [0-9a-fA-F]+ FDE .*?pc=([0-9a-fA-F]+)\.\.\.([0-9a-fA-F]+)"
-    r"[\s\S]*?(?=\n[0-9a-fA-F]+ [0-9a-fA-F]+ [0-9a-fA-F]+ (?:CIE|FDE)|\Z)",
-    re.M,
-)
-FDE_ROW_RE = re.compile(r"^\s*0x([0-9a-fA-F]+):\s*(.+)$", re.M)
-
-
-def verify_adapt_receipt(adapt, generated_dir):
-    """Verify MACOS-ADAPT.json completeness and SHA-256 hashes of all adapted inputs."""
-    generated_dir = Path(generated_dir)
-    for field, expected_type in (
-        ("c_files", dict),
-        ("asm_files", dict),
-        ("adapted_includes", list),
-        ("adapted_include_files", dict),
-    ):
-        if field not in adapt or not isinstance(adapt[field], expected_type):
-            raise ValueError(f"Missing or invalid {field} in MACOS-ADAPT.json")
-
-    expected_inc_keys = {"macos-inc/" + rel for rel in adapt["adapted_includes"]}
-    actual_inc_keys = set(adapt["adapted_include_files"].keys())
-    if actual_inc_keys != expected_inc_keys:
-        missing = sorted(expected_inc_keys - actual_inc_keys)
-        extra = sorted(actual_inc_keys - expected_inc_keys)
-        raise ValueError(
-            f"adapted_include_files mismatch in MACOS-ADAPT.json: missing={missing[:5]}, extra={extra[:5]}"
-        )
-
-    all_inputs = {
-        **adapt["c_files"],
-        **adapt["asm_files"],
-        **adapt["adapted_include_files"],
-    }
-    for name, expected_hash in all_inputs.items():
-        target = generated_dir / name
-        if not target.is_file() or sha(target) != expected_hash:
-            raise ValueError("Generated macOS native input changed or missing: " + name)
-
-
-def parse_eh_frame_fdes(eh_text):
-    """Parse dwarfdump --eh-frame FDE blocks into (fde_offset, lo, hi, block_text)."""
-    return [
-        (int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16), m.group(0))
-        for m in FDE_BLOCK_RE.finditer(eh_text)
-    ]
 
 
 def verify_cvm_unwind(
@@ -231,6 +187,42 @@ def verify_cvm_unwind(
     return fde_offset, fde_lo, fde_hi
 
 
+REQUIRED_OPT_ASM_SYMS = (
+    "JS_FrameLinuxNullProtoOpcode",
+    "JS_LinuxPutVar",
+    "JS_LinuxGetArrayElStrObj",
+    "JS_LinuxPutArrayElStrKey",
+    "JS_LinuxPutArrayElRcFree",
+    "JS_LinuxPutArrayElObjInt",
+    "JS_LinuxForInNext",
+    "JS_LinuxDefineField",
+    "JS_LinuxFClosure",
+    "JS_LinuxFClosure8",
+    "JS_LinuxCheckBrand",
+    "JS_LinuxAddBrand",
+    "JS_LinuxIn",
+    "JS_LinuxForInStart",
+    "JS_LinuxCopyDataProperties",
+    "JS_LinuxCloseLoc",
+    "JS_LinuxGetPrivateField",
+    "JS_LinuxPutPrivateField",
+    "JS_LinuxDefinePrivateField",
+    "JS_LinuxForOfStart",
+    "JS_LinuxForOfNext",
+    "JS_LinuxIteratorClose",
+    "JS_LinuxDefineArrayEl",
+    "JS_LinuxArrayFrom",
+    "JS_LinuxDelete",
+)
+HYBRID_GC_OPT_ASM_SYMS = ("JS_LinuxGetArrayElStrKey",)
+
+
+def expected_opt_asm_syms(layout):
+    if layout.get("offsets", {}).get("JSRuntime.drc_ok") is not None:
+        return REQUIRED_OPT_ASM_SYMS + HYBRID_GC_OPT_ASM_SYMS
+    return REQUIRED_OPT_ASM_SYMS
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", type=Path, required=True)
@@ -242,32 +234,22 @@ def main():
     generated = build / "generated/macos-native"
     adapt = json.loads((generated / "MACOS-ADAPT.json").read_text(encoding="utf-8"))
     vm = json.loads((generated / "VM.json").read_text(encoding="utf-8"))
+    layout = json.loads((build / "generated/macos-abi/layout.json").read_text(encoding="utf-8"))
 
     verify_adapt_receipt(adapt, generated)
 
     macho = MachO64.read(binary)
-    if macho.filetype != MH_EXECUTE:
-        raise ValueError("Expected Mach-O MH_EXECUTE binary")
-    if not (macho.flags & MH_PIE):
-        raise ValueError("Expected PIE Mach-O binary (MH_PIE)")
-    if macho.flags & MH_ALLOW_STACK_EXECUTION:
-        raise ValueError("Mach-O binary must have non-executable stack")
-    for seg in macho.segments:
-        if (seg["initprot"] & VM_PROT_WRITE) and (seg["initprot"] & VM_PROT_EXECUTE):
-            raise ValueError("W^X violation in Mach-O segment: " + seg["segname"])
-    text_seg = next(s for s in macho.segments if s["segname"] == "__TEXT")
-    if (text_seg["initprot"] & (VM_PROT_READ | VM_PROT_EXECUTE)) != (
-        VM_PROT_READ | VM_PROT_EXECUTE
-    ) or (text_seg["initprot"] & VM_PROT_WRITE):
-        raise ValueError(f"Expected __TEXT RX permissions, got {hex(text_seg['initprot'])}")
+    text_seg = verify_macho_security(macho)
 
     varg_section = macho.section("__TEXT", "__qjs_varg")
     if varg_section["size"] == 0:
         raise ValueError("Empty virtual arguments code section")
-    cvm_section = macho.section("__TEXT", "__qjs_cvm")
-    if cvm_section["size"] == 0:
-        raise ValueError("Empty CVM fast-segment code section")
+    cvm_section = verify_pure_code_section(macho, "__qjs_cvm", label="CVM fast-segment code")
     const_section = macho.section("__TEXT", "__const")
+    opt_section = macho.section("__TEXT", "__qjs_opt")
+    verify_hot_opt_section(opt_section, const_section)
+    if layout.get("property_ic"):
+        verify_pure_code_section(macho, "__qjs_icext", label="extended IC code")
 
     defined_symbols = {s["name"]: s for s in macho.symbols() if s["defined"]}
     required = [
@@ -276,6 +258,8 @@ def main():
         *vm.get("extra_native_functions", []),
         *vm.get("extra_vm_functions", []),
         *vm.get("returning_forward_functions", []),
+        *FAST_OPT_LEAVES,
+        "JS_FastNullProto",
         "JS_Call",
         "JS_FrameCallEntryDispatch",
         "JS_LinuxVirtualArgumentsStep",
@@ -286,18 +270,56 @@ def main():
         "JS_CVMRunFastSegment",
         "JS_CVMFastEligible",
     ]
+    opt_asm_syms = expected_opt_asm_syms(layout)
+    if vm.get("native_c_invoke"):
+        required.extend(opt_asm_syms)
+        required.extend(
+            (
+                "JS_LinuxHostExtraFast",
+                "qjs_linux_charcodeat_private",
+                "qjs_linux_math_imul_private",
+            )
+        )
     missing = [name for name in sorted(set(required)) if ("_" + name) not in defined_symbols]
     if missing:
         raise ValueError("Missing required native Mach-O symbols: " + ", ".join(missing[:20]))
 
-    def require_in_section(sym_name, sec, sec_label):
-        sym_addr = defined_symbols["_" + sym_name]["value"]
-        if not (sec["addr"] <= sym_addr < sec["addr"] + sec["size"]):
-            raise ValueError(f"Symbol {sym_name} ({hex(sym_addr)}) outside {sec_label}")
-
-    require_in_section("JS_CVMRunFastSegment", cvm_section, "__TEXT,__qjs_cvm")
-    require_in_section("JS_CVMFastEligible", const_section, "__TEXT,__const")
-    require_in_section("JS_LinuxVirtualArgumentsStep", varg_section, "__TEXT,__qjs_varg")
+    require_in_section(defined_symbols, "JS_CVMRunFastSegment", cvm_section, "__TEXT,__qjs_cvm")
+    require_in_section(defined_symbols, "JS_CVMFastEligible", const_section, "__TEXT,__const")
+    require_in_section(
+        defined_symbols, "JS_LinuxVirtualArgumentsStep", varg_section, "__TEXT,__qjs_varg"
+    )
+    for leaf_sym in (*FAST_OPT_LEAVES, "JS_FastNullProto"):
+        require_in_section(defined_symbols, leaf_sym, opt_section, "__TEXT,__qjs_opt")
+    for opt_asm_sym in opt_asm_syms:
+        if vm.get("native_c_invoke") or ("_" + opt_asm_sym) in defined_symbols:
+            require_in_section(defined_symbols, opt_asm_sym, opt_section, "__TEXT,__qjs_opt")
+        dirty_sym = "dirty_" + opt_asm_sym
+        if ("_" + dirty_sym) in defined_symbols:
+            require_in_section(defined_symbols, dirty_sym, opt_section, "__TEXT,__qjs_opt")
+    if vm.get("native_c_invoke"):
+        cspc_section = verify_pure_code_section(
+            macho, "__qjs_cspc", label="C-special fast-leaf code"
+        )
+        require_in_section(
+            defined_symbols, "qjs_linux_charcodeat_private", cspc_section, "__TEXT,__qjs_cspc"
+        )
+        require_in_section(
+            defined_symbols, "qjs_linux_math_imul_private", cspc_section, "__TEXT,__qjs_cspc"
+        )
+        verify_alias_identity(
+            defined_symbols,
+            (
+                ("qjs_linux_core_js_function_apply", "js_function_apply"),
+                ("qjs_linux_core_js_function_call", "js_function_call"),
+                ("qjs_linux_core_js_array_push", "js_array_push"),
+                ("qjs_linux_core_js_math_imul", "js_math_imul"),
+                ("qjs_linux_core_js_math_min_max", "js_math_min_max"),
+                ("qjs_linux_core_js_string_charCodeAt", "js_string_charCodeAt"),
+                ("qjs_linux_core_js_object_create", "js_object_create"),
+                ("qjs_linux_core_js_reflect_apply", "js_reflect_apply"),
+            ),
+        )
 
     # Verify DWARF EH frame coverage for assembly VM entries and compact unwind / EH frame
     # coverage for compiled C entries.
@@ -307,32 +329,8 @@ def main():
     if not spans:
         raise ValueError("Missing DWARF EH frame FDE entries in Mach-O binary")
 
-    text_base = text_seg["vmaddr"]
     unwind_out = subprocess.check_output(["objdump", "--unwind-info", str(binary)], text=True)
-    compact_entries = [
-        (text_base + int(m.group(1), 16), int(m.group(2), 16))
-        for m in re.finditer(
-            r"\[\d+\]:\s+function offset=0x([0-9a-fA-F]+),\s+encoding(?:\[\d+\])?=0x([0-9a-fA-F]+)",
-            unwind_out,
-        )
-    ]
-    compact_entries.sort(key=lambda item: item[0])
-
-    def lookup_compact_unwind(addr):
-        lo_idx, hi_idx = 0, len(compact_entries) - 1
-        found = -1
-        while lo_idx <= hi_idx:
-            mid = (lo_idx + hi_idx) // 2
-            if compact_entries[mid][0] <= addr:
-                found = mid
-                lo_idx = mid + 1
-            else:
-                hi_idx = mid - 1
-        return compact_entries[found] if found >= 0 else None
-
-    def has_compact_unwind(addr):
-        entry = lookup_compact_unwind(addr)
-        return entry is not None and entry[1] != 0
+    compact_entries = parse_compact_unwind(unwind_out, text_seg["vmaddr"])
 
     for check_sym in (vm["private_entry"], "JS_Call", "JS_CVMRunFastSegment"):
         addr = defined_symbols["_" + check_sym]["value"]
@@ -350,13 +348,13 @@ def main():
         cvm_section,
         macho.section_data(cvm_section),
         cvm_section_symbols,
-        lookup_compact_unwind(cvm_addr),
+        lookup_compact_unwind(compact_entries, cvm_addr),
         fde_blocks,
     )
 
     for check_sym in ("JS_LinuxVirtualArgumentsStep", "JS_LinuxVirtualArgumentsPush"):
         addr = defined_symbols["_" + check_sym]["value"]
-        if not any(lo <= addr < hi for lo, hi in spans) and not has_compact_unwind(addr):
+        if not has_unwind_coverage(addr, spans, compact_entries):
             raise ValueError("Missing unwind coverage for native C symbol: " + check_sym)
 
     otool_out = subprocess.check_output(["otool", "-l", str(binary)], text=True)
@@ -365,11 +363,13 @@ def main():
     cvm_c_enabled = (
         "_JS_CVMResumeEntry" in defined_symbols and "_JS_CVMResumeInternal" in defined_symbols
     )
+    debugger_enabled = "_QJS_DebugAttach" in defined_symbols
     record = dict(
         status="built-normal-CMake-macos-x86_64-native-backend",
         register_vm=True,
         cvm_asm_linked=True,
         cvm_fast_segments=cvm_c_enabled,
+        debugger=debugger_enabled,
         internal_quota=True,
         internal_entry_routed=True,
         source=str(source),
@@ -386,20 +386,7 @@ def main():
         layout=str(build / "generated/macos-abi/layout.json"),
         layout_sha256=sha(build / "generated/macos-abi/layout.json"),
     )
-    git_root = upstream_root(source)
-    git = subprocess.run(
-        ["git", "-C", git_root, "rev-parse", "--show-toplevel"], text=True, capture_output=True
-    )
-    if git.returncode == 0 and Path(git.stdout.strip()).resolve() in {
-        source.resolve(),
-        git_root.resolve(),
-    }:
-        record["source_commit"] = subprocess.check_output(
-            ["git", "-C", git_root, "rev-parse", "HEAD"], text=True
-        ).strip()
-        record["source_dirty"] = subprocess.check_output(
-            ["git", "-C", git_root, "status", "--porcelain"], text=True
-        )
+    record.update(collect_git_metadata(source, upstream_root(source)))
     (build / "BUILD.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     print("MACOS NATIVE CMAKE IMAGE BOUND", binary)
 

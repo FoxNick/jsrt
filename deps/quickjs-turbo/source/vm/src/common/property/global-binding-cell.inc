@@ -35,6 +35,30 @@ static uintptr_t js_global_binding_cell_resolve(JSContext *ctx, JSPropertyIC *ic
     return (uintptr_t)&pr->u.value | kind;
 }
 
+static uintptr_t js_global_binding_cell_resolve_write(JSContext *ctx, JSPropertyIC *ic, JSAtom atom)
+{
+    JSObject *lexical = JS_VALUE_GET_OBJ(ctx->global_var_obj);
+    JSObject *global = JS_VALUE_GET_OBJ(ctx->global_obj);
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    uintptr_t kind = 1;
+    if (lexical->class_id != JS_CLASS_OBJECT || lexical->is_exotic ||
+        global->class_id != JS_CLASS_OBJECT || global->is_exotic)
+        return 2;
+    prs = find_own_property(&pr, lexical, atom);
+    if (!prs) {
+        prs = find_own_property(&pr, global, atom);
+        kind = 3;
+    }
+    if (!prs ||
+        (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE)
+        return 2;
+    lexical->is_prototype = true;
+    global->is_prototype = true;
+    ic->binding_realm = ctx;
+    return (uintptr_t)&pr->u.value | kind;
+}
+
 #if defined(_MSC_VER)
 #define BINDING_CELL_INLINE static __forceinline
 #elif defined(__GNUC__)
@@ -54,7 +78,7 @@ BINDING_CELL_INLINE JSValue js_global_binding_cell_get(JSContext *ctx, JSFunctio
      * the same bounded slab once,at an already published global slow read.
      * No-by-id/oversized functions and optional OOM retain the old lookup. */
     if (!js_property_ic_is_ptr(ic) && ic != JS_IC_DISABLED && ctx->rt->property_ic_mode == 1 &&
-        ctx == b->realm) {
+        !(ctx->rt->property_ic_gc_mode & JS_IC_DISABLE_BINDING_CELL) && ctx == b->realm) {
         (void)js_ic_site(ctx, b, pc);
         ic = b->property_ic;
     }
@@ -73,7 +97,7 @@ BINDING_CELL_INLINE JSValue js_global_binding_cell_get(JSContext *ctx, JSFunctio
         ic = b->property_ic;
         if (js_property_ic_is_ptr(ic) && ctx->rt->property_ic_mode == 1 && pos < ic->map_count &&
             !ic->map[pos]) {
-            entry = qjs_turbo_default_binding_cell_disabled()
+            entry = (ctx->rt->property_ic_gc_mode & JS_IC_DISABLE_BINDING_CELL)
                         ? 2
                         : js_global_binding_cell_resolve(ctx, ic, atom);
             ic->map[pos] = (JSPropertyICSite *)entry;

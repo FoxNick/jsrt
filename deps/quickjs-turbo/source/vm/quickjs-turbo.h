@@ -27,6 +27,9 @@ typedef enum QJSTurboBackend {
     QJS_TURBO_BACKEND_LINUX_AARCH64 = 2,
     QJS_TURBO_BACKEND_MACOS_X86_64 = 3,
     QJS_TURBO_BACKEND_WIN_X86_64 = 4,
+    QJS_TURBO_BACKEND_MACOS_ARM64 = 5,
+    QJS_TURBO_BACKEND_ANDROID_ARM64 = 6,
+    QJS_TURBO_BACKEND_WASM32_TURBO = 7,
 } QJSTurboBackend;
 
 typedef struct QJSTurboOptions {
@@ -85,7 +88,13 @@ static inline void QJS_TurboOptionsInit(QJSTurboOptions *opts)
 JS_EXTERN int QJS_SetTurboDefaults(const QJSTurboOptions *opts);
 JS_EXTERN void QJS_GetTurboDefaults(QJSTurboOptions *opts);
 
-/* Configure per-runtime turbo options (property_ic, property_ic_warmup, frame_backend).
+/* Configure per-runtime turbo options (property_ic, property_ic_warmup, frame_backend,
+ * hybrid_gc, binding_cell). Process-wide own_bytecode_tail must be left as
+ * QJS_TURBO_DEFAULT here and configured via QJS_SetTurboDefaults().
+ * Note on hot-toggling binding_cell: ON->OFF invalidates cached cells immediately and
+ * OFF->ON re-learns global read sites on subsequent calls; however, already-warmed global
+ * write sites (OP_put_var) on an existing IC slab remain on hash fallback after an
+ * ON->OFF->ON cycle until idle slabs are rebuilt (e.g. via JS_PurgePropertyIC(rt)).
  * Returns 0 on success, < 0 on invalid arguments. */
 JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *opts);
 
@@ -94,8 +103,58 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
 JS_EXTERN size_t JS_PurgePropertyIC(JSRuntime *rt);
 
 /* Structured read-only diagnostics. rt may be NULL for process-level info.
+ * Callers should initialize info->struct_size = sizeof(*info) (or 0 for exact
+ * header-matched builds); the implementation never writes past info->struct_size.
  * Returns 0 on success, < 0 on invalid arguments. */
 JS_EXTERN int QJS_GetTurboInfo(JSRuntime *rt, QJSTurboInfo *info);
+
+/* Safely read the [[DateValue]] internal slot without invoking user-overridable
+ * Date.prototype methods. Returns 0 on success (writing *epoch_ms, which may be
+ * NaN for an invalid Date), or -1 with a TypeError thrown if v is not a Date. */
+JS_EXTERN int QJS_GetDateValue(JSContext *ctx, JSValueConst v, double *epoch_ms);
+
+/* Create an ordinary fixed-length ArrayBuffer sharing the backing store of obj.
+ * Both wrappers keep the backing allocation alive via reference counting; detaching
+ * either wrapper is independent. Rejects detached, immutable, shared, and resizable
+ * source buffers with a TypeError.
+ *
+ * Host-borrowed storage: if the source buffer was created with a NULL realloc/free
+ * callback, reference counting tracks wrapper lifetime only and cannot extend the
+ * host memory's lifetime; the host must keep the borrowed storage alive until every
+ * wrapper sharing it is detached or finalized.
+ *
+ * Transfer semantics: non-zero same-length mutable transfer()/transferToFixedLength()
+ * hands off the shared wrapper reference without copying (so the underlying free
+ * callback fires only when the last surviving wrapper, including the transferred
+ * result, is detached or finalized); resizing transfers, zero-length transfers
+ * (including 0 -> 0, which detaches the receiver before returning), and
+ * transferToImmutable() allocate a fresh engine-owned buffer and detach only the
+ * receiver, leaving surviving sibling aliases intact. */
+JS_EXTERN JSValue QJS_NewArrayBufferAlias(JSContext *ctx, JSValueConst obj);
+
+/* Zero-heap-allocation diagnostics captured on an engine hard unwind
+ * (interrupt handler timeout or debugger terminate-from-pause). */
+typedef struct JSHardUnwindDiag {
+    int has_frame;      /* 1 = valid bytecode frame & PC found; 0 = no bytecode frame */
+    int has_line_info;  /* 1 = non-empty pc2line_buf decoded; 0 = no line table (line=-1, col=-1) */
+    uint32_t script_id; /* unique non-zero debugger scriptId if registered, else 0 */
+    int line_num;       /* 1-based line when has_line_info == 1; strictly -1 otherwise */
+    int col_num;        /* 1-based col when has_line_info == 1; strictly -1 otherwise */
+    uint32_t filename_utf8_len; /* full untruncated UTF-8 byte length (incl. int atom text) */
+    uint64_t filename_fnv1a64;  /* streaming FNV-1a 64-bit digest of full untruncated filename */
+    uint8_t filename_truncated; /* 1 = full UTF-8 len > 255; prefix stops before overflowing cp */
+    char filename[256];         /* NUL-terminated valid UTF-8 prefix */
+} JSHardUnwindDiag;
+
+/* Returns 1 if rt->hard_unwind_active is currently set, 0 otherwise. */
+JS_EXTERN int JS_IsHardUnwindActive(JSRuntime *rt);
+
+/* Consume an active hard-unwind exception without allocating JS heap memory or
+ * invoking JS callbacks.
+ * Returns 1 if a hard unwind was active and consumed (populating *out_diag when non-NULL
+ * and draining rt->current_exception), 0 if no hard unwind is active (leaving ordinary
+ * exceptions untouched), or -1 on invalid arguments. */
+JS_EXTERN int JS_ConsumeHardUnwindException(JSContext *ctx, JSHardUnwindDiag *out_diag);
 
 #ifdef __cplusplus
 }

@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,6 +19,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_android_ndk
 import install_win64_mingw
 import release_version
 import verify_pe_imports
@@ -62,22 +67,22 @@ def _build_synthetic_pe32_plus(dll_names: list[str], *, opt_magic: int = 0x20B) 
 def _create_mock_runner(tmp: Path, payload: dict) -> Path:
     impl = tmp / "mock_impl.py"
     payload_file = tmp / "mock_payload.json"
-    payload_file.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
-    impl.write_text(
-        "\n".join(
-            [
-                "import json, sys",
-                "from pathlib import Path",
-                f"data = json.loads(Path({str(payload_file)!r}).read_text(encoding='utf-8'))",
-                "sys.stdout.write(data.get('stdout', ''))",
-                "sys.stderr.write(data.get('stderr', ''))",
-                "raise SystemExit(data.get('exit_code', 0))",
-            ]
+    with payload_file.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(payload))
+    with impl.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(
+            "\n".join(
+                [
+                    "import json, sys",
+                    "from pathlib import Path",
+                    f"data = json.loads(Path({str(payload_file)!r}).read_text(encoding='utf-8'))",
+                    "sys.stdout.write(data.get('stdout', ''))",
+                    "sys.stderr.write(data.get('stderr', ''))",
+                    "raise SystemExit(data.get('exit_code', 0))",
+                ]
+            )
+            + "\n"
         )
-        + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
     if os.name == "nt":
         runner = tmp / "run-test262.cmd"
         runner.write_text(
@@ -86,11 +91,8 @@ def _create_mock_runner(tmp: Path, payload: dict) -> Path:
         )
         return runner
     runner = tmp / "run-test262"
-    runner.write_text(
-        f'#!/bin/sh\nexec "{sys.executable}" -B "{impl}" "$@"\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    with runner.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f'#!/bin/sh\nexec "{sys.executable}" -B "{impl}" "$@"\n')
     runner.chmod(0o755)
     return runner
 
@@ -165,19 +167,19 @@ class VerifyTest262Tests(unittest.TestCase):
         script = Path(__file__).resolve().with_name("verify_test262.py")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            (tmp / "test262.conf").write_text("[config]\n", encoding="utf-8", newline="\n")
-            (tmp / "test262_errors.txt").write_text(
-                "\n".join(
-                    [
-                        "test262/test/known/a.js:1: TypeError: err",
-                        "test262/test/known/b.js:2: strict mode: TypeError: err",
-                        "test262/test/known/fixed_target.js:3: TypeError: old",
-                    ]
+            with (tmp / "test262.conf").open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write("[config]\n")
+            with (tmp / "test262_errors.txt").open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(
+                    "\n".join(
+                        [
+                            "test262/test/known/a.js:1: TypeError: err",
+                            "test262/test/known/b.js:2: strict mode: TypeError: err",
+                            "test262/test/known/fixed_target.js:3: TypeError: old",
+                        ]
+                    )
+                    + "\n"
                 )
-                + "\n",
-                encoding="utf-8",
-                newline="\n",
-            )
             pass_runner = _create_mock_runner(
                 tmp,
                 {
@@ -295,18 +297,20 @@ class ReleaseVersionTests(unittest.TestCase):
     def _make_vm_tree(self, root: Path, version: str, upstream_version: str = "0.15.1") -> Path:
         cmake_dir = root / "cmake"
         cmake_dir.mkdir(parents=True, exist_ok=True)
-        (root / "VERSION").write_text(f"{version}\n", encoding="utf-8", newline="\n")
-        (cmake_dir / "QuickJSUpstreamPin.cmake").write_text(
-            "\n".join(
-                [
-                    'set(QJS_UPSTREAM_REVISION "bf8988fc401e737f9946cd10a3463b48aab0fd7e")',
-                    f'set(QJS_UPSTREAM_VERSION "{upstream_version}")',
-                ]
+        with (root / "VERSION").open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"{version}\n")
+        with (cmake_dir / "QuickJSUpstreamPin.cmake").open(
+            "w", encoding="utf-8", newline="\n"
+        ) as fh:
+            fh.write(
+                "\n".join(
+                    [
+                        'set(QJS_UPSTREAM_REVISION "bf8988fc401e737f9946cd10a3463b48aab0fd7e")',
+                        f'set(QJS_UPSTREAM_VERSION "{upstream_version}")',
+                    ]
+                )
+                + "\n"
             )
-            + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
         return root
 
     def test_official_and_prerelease_versions_and_tag_validation(self) -> None:
@@ -388,6 +392,2147 @@ class ReleaseVersionTests(unittest.TestCase):
             self.assertIn("v0.15.1-turbo.1", notes_text)
             self.assertIn("0.15.1", notes_text)
             self.assertIn(sha, notes_text)
+
+
+class Arm64PrepareVmContractTests(unittest.TestCase):
+    def test_js_call_internal_guards_non_normal_func_kind(self) -> None:
+        prepare_vm = Path(__file__).resolve().parents[1] / "tools/arm64/vm/prepare_vm.py"
+        text = prepare_vm.read_text(encoding="utf-8")
+        self.assertIn("function_bytecode->func_kind!=JS_FUNC_NORMAL", text)
+
+
+class AndroidNdkHelperTests(unittest.TestCase):
+    def test_abi_routing_matrix(self) -> None:
+        self.assertEqual(
+            build_android_ndk.ABI_METADATA["arm64-v8a"]["expected_backend"], "ANDROID_ARM64"
+        )
+        self.assertTrue(build_android_ndk.ABI_METADATA["arm64-v8a"]["is_64bit"])
+        for abi in ("armeabi-v7a", "x86_64", "x86"):
+            self.assertEqual(build_android_ndk.ABI_METADATA[abi]["expected_backend"], "PORTABLE")
+
+    def test_find_ndk_validates_toolchain_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ndk = Path(td) / "ndk"
+            tc = ndk / "build/cmake/android.toolchain.cmake"
+            tc.parent.mkdir(parents=True)
+            with tc.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write("# mock toolchain\n")
+            self.assertEqual(build_android_ndk.find_ndk(ndk), ndk.resolve())
+            with self.assertRaises(FileNotFoundError):
+                build_android_ndk.find_ndk(Path(td) / "missing")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(FileNotFoundError):
+                    build_android_ndk.find_ndk(None)
+
+    def test_linux_build_peers_android_cohort_excludes_node_jitless(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "tools/common/bench/linux-build-peers.py"
+        spec = importlib.util.spec_from_file_location("linux_build_peers_mod", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            out_dir = root / "peers-out"
+            qjs_linux = root / "qjs-linux"
+            qjs_android = root / "qjs-android"
+            fake_node = root / "node"
+            for bin_path in (qjs_linux, qjs_android, fake_node):
+                bin_path.write_bytes(b"\x7fELF-mock-" + bin_path.name.encode("ascii"))
+
+            with patch.object(mod, "host_elf_machine", return_value=183):
+                with self.assertRaises(SystemExit):
+                    mod.main(
+                        [
+                            "--output",
+                            str(out_dir),
+                            "--android-cohort",
+                            "--qjs-android",
+                            str(qjs_android),
+                            "--fetch-node",
+                            "--skip-primjs",
+                            "--skip-hermes",
+                        ]
+                    )
+                with self.assertRaises(SystemExit):
+                    mod.main(
+                        [
+                            "--output",
+                            str(out_dir),
+                            "--android-cohort",
+                            "--qjs-android",
+                            str(qjs_android),
+                            "--node",
+                            str(fake_node),
+                            "--skip-primjs",
+                            "--skip-hermes",
+                        ]
+                    )
+                rc = mod.main(
+                    [
+                        "--output",
+                        str(out_dir),
+                        "--android-cohort",
+                        "--qjs",
+                        str(qjs_linux),
+                        "--qjs-android",
+                        str(qjs_android),
+                        "--skip-primjs",
+                        "--skip-hermes",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            engines = json.loads((out_dir / "engines.json").read_text(encoding="utf-8"))
+            names = [e["name"] for e in engines]
+            kinds = {e["engine"] for e in engines}
+            self.assertEqual(names, ["cand", "android"])
+            self.assertNotIn("node", kinds)
+            self.assertNotIn("node", names)
+
+            # Reject missing explicit engine paths and empty manifests
+            with patch.object(mod, "host_elf_machine", return_value=183):
+                with self.assertRaises(SystemExit):
+                    mod.main(
+                        [
+                            "--output",
+                            str(root / "missing-out"),
+                            "--qjs",
+                            str(root / "does-not-exist"),
+                            "--skip-primjs",
+                            "--skip-hermes",
+                        ]
+                    )
+                with self.assertRaises(SystemExit):
+                    mod.main(
+                        [
+                            "--output",
+                            str(root / "empty-out"),
+                            "--skip-primjs",
+                            "--skip-hermes",
+                        ]
+                    )
+
+    def test_cdp_core_symbol_gate_catches_exact_and_prefixed_symbols(self) -> None:
+        nm_clean = "cdp-protocol.c.o:\n                 U malloc\n                 U JS_Eval\n"
+        self.assertEqual(build_android_ndk.find_forbidden_cdp_core_symbols(nm_clean), [])
+
+        for sym in ("pthread_create", "cdp_server_poll", "QJS_CdpStartServer", "socket"):
+            nm_bad = f"bad.c.o:\n                 U malloc\n                 U {sym}\n"
+            self.assertEqual(build_android_ndk.find_forbidden_cdp_core_symbols(nm_bad), [sym])
+
+    def test_prepare_android_arm64_windows_objdump_discovery_and_shim(self) -> None:
+        script = (
+            Path(__file__).resolve().parents[1] / "tools/arm64/android/prepare_android_arm64.py"
+        )
+        spec = importlib.util.spec_from_file_location("prepare_android_arm64_mod", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ndk_bin = root / "Android SDK/ndk/toolchains/llvm/prebuilt/windows-x86_64/bin"
+            ndk_bin.mkdir(parents=True)
+            clang_exe = ndk_bin / "clang.exe"
+            objdump_exe = ndk_bin / "llvm-objdump.exe"
+            clang_exe.write_bytes(b"")
+            objdump_exe.write_bytes(b"")
+
+            bld = root / "build/sub"
+            bld.mkdir(parents=True)
+            # Quoted POSIX-slash command string with spaces in directory path
+            (root / "build/compile_commands.json").write_text(
+                json.dumps([{"command": f'"{clang_exe.as_posix()}" -c foo.c'}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.find_ndk_objdump(clang_exe, bld), objdump_exe)
+            self.assertEqual(mod.find_ndk_objdump(None, bld), objdump_exe)
+
+            # Quoted native-separator command string with spaces in directory path
+            (root / "build/compile_commands.json").write_text(
+                json.dumps([{"command": f'"{clang_exe}" -c foo.c'}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.find_ndk_objdump(None, bld), objdump_exe)
+
+            # Structured arguments[] list with spaces in directory path
+            (root / "build/compile_commands.json").write_text(
+                json.dumps([{"arguments": [str(clang_exe), "-c", "foo.c"]}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.find_ndk_objdump(None, bld), objdump_exe)
+
+            shim_dir = root / "shim"
+            mod.prepare_objdump_shim(objdump_exe, shim_dir, is_windows=True)
+            self.assertTrue((shim_dir / "aarch64-linux-gnu-objdump.cmd").is_file())
+            self.assertTrue((shim_dir / "objdump.cmd").is_file())
+            self.assertIn(
+                str(objdump_exe),
+                (shim_dir / "aarch64-linux-gnu-objdump.cmd").read_text(encoding="utf-8"),
+            )
+
+    def test_export_pregen_detects_debug_from_abi_receipt_and_parent_cache(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "tools/common/export-pregen.py"
+        spec = importlib.util.spec_from_file_location("export_pregen_mod", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            # Root build: CMakeCache.txt in parent, generated ABI receipt in child vm/
+            parent_build = root / "root-dbg"
+            sub_build = parent_build / "vm"
+            abi_dir = sub_build / "generated/abi"
+            abi_dir.mkdir(parents=True)
+            (parent_build / "CMakeCache.txt").write_text(
+                "CMAKE_BUILD_TYPE:STRING=Debug\nQJS_PROPERTY_IC:BOOL=ON\n",
+                encoding="utf-8",
+            )
+            (abi_dir / "layout.json").write_text(
+                json.dumps({"sizes": {"JSString": 40}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(sub_build), "ON")
+            self.assertEqual(mod.detect_core_option(sub_build, "property_ic"), "ON")
+
+            # Measured ABI receipt wins even without CMakeCache.txt (e.g. header-only backend)
+            hdr_build = root / "hdr-rel"
+            hdr_dir = hdr_build / "generated/vm"
+            hdr_dir.mkdir(parents=True)
+            (hdr_dir / "interpreter-private-abi.h").write_text(
+                "#define QJS_ABI_SIZE_JSString (24)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(hdr_build), "OFF")
+            (hdr_dir / "interpreter-private-abi.h").write_text(
+                "#define QJS_ABI_SIZE_JSString (40)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(hdr_build), "ON")
+
+            # Parent CMakeCache.txt fallback when no ABI receipt exists
+            cache_only = root / "cache-only/vm"
+            cache_only.mkdir(parents=True)
+            (cache_only.parent / "CMakeCache.txt").write_text(
+                "CMAKE_BUILD_TYPE:STRING=Debug\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(cache_only), "ON")
+
+    def test_export_pregen_detects_32bit_wasm_debug_and_release_abi(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "tools/common/export-pregen.py"
+        spec = importlib.util.spec_from_file_location("export_pregen_wasm_mod", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            rel_build = root / "wasm-rel"
+            rel_dir = rel_build / "generated/wasm32-vm"
+            rel_dir.mkdir(parents=True)
+            (rel_dir / "layout.json").write_text(
+                json.dumps({"pointer_size": 4, "sizes": {"JSValue": 8, "JSString": 16}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(rel_build), "OFF")
+
+            dbg_build = root / "wasm-dbg"
+            dbg_dir = dbg_build / "generated/wasm32-vm"
+            dbg_dir.mkdir(parents=True)
+            (dbg_dir / "layout.json").write_text(
+                json.dumps({"pointer_size": 4, "sizes": {"JSValue": 8, "JSString": 24}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(dbg_build), "ON")
+
+            hdr_build = root / "wasm-hdr"
+            hdr_dir = hdr_build / "generated/wasm32-vm"
+            hdr_dir.mkdir(parents=True)
+            (hdr_dir / "interpreter-private-abi.h").write_text(
+                "#define QJS_ABI_POINTER_SIZE (4)\n#define QJS_ABI_SIZE_JSString (16)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(hdr_build), "OFF")
+            (hdr_dir / "interpreter-private-abi.h").write_text(
+                "#define QJS_ABI_POINTER_SIZE (4)\n#define QJS_ABI_SIZE_JSString (24)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.detect_debug_build(hdr_build), "ON")
+
+
+class UnifiedBenchAndChartTests(unittest.TestCase):
+    def _load_module(self, name: str, rel_path: str):
+        script = Path(__file__).resolve().parents[2] / rel_path
+        spec = importlib.util.spec_from_file_location(name, script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_run_bench_target_detection_and_parsers(self) -> None:
+        mod = self._load_module("run_bench_mod", "vm/tools/common/bench/run_bench.py")
+
+        class Args:
+            target = "auto"
+            wasi_sdk = None
+            wasmtime = None
+            binaryen = None
+            engine = None
+            android_cohort = False
+            android_ndk = None
+
+        self.assertEqual(mod.detect_target(Args(), "linux"), "linux")
+        self.assertEqual(mod.detect_target(Args(), "darwin"), "macos")
+        self.assertEqual(mod.detect_target(Args(), "win32"), "windows")
+
+        wasm_args = Args()
+        wasm_args.engine = ["turbo=/tmp/qjs.wasm"]
+        self.assertEqual(mod.detect_target(wasm_args, "linux"), "wasm")
+
+        android_args = Args()
+        android_args.android_cohort = True
+        self.assertEqual(mod.detect_target(android_args, "linux"), "android")
+
+        self.assertEqual(
+            mod.parse_peak_rss_mib(" 134217728  maximum resident set size\n", "darwin"), 128.0
+        )
+        self.assertEqual(mod.parse_peak_rss_mib("QJS_MAXRSS_KB=16384\n", "linux"), 16.0)
+        self.assertEqual(
+            mod.parse_peak_rss_mib("Maximum resident set size (kbytes): 20480\n", "linux"), 20.0
+        )
+        self.assertIsNone(mod.effective_cpu_pin(2, "darwin"))
+        self.assertIsNone(mod.effective_cpu_pin(None, "win32"))
+        self.assertEqual(mod.effective_cpu_pin(2, "win32"), 2)
+
+        v8_score, v8_cases = mod.parse_v8_output(
+            "Richards: 3100\nDeltaBlue: 2400\nScore (version 7): 2376.5\n"
+        )
+        self.assertEqual(v8_score, 2376.5)
+        self.assertEqual(v8_cases["Richards"], 3100.0)
+
+        micro = mod.parse_micro56_output(
+            " TEST N TIME (ns)\n empty_loop 200000 10.00\n prop_read 50000 40.00\n total 50.00\n"
+        )
+        self.assertEqual(micro["case_count"], 2)
+        self.assertEqual(micro["geomean_ns_per_op"], 20.0)
+        self.assertEqual(micro["total_ns"], 50.0)
+
+    def test_wasm_bench_parsers_and_manifests(self) -> None:
+        mod = self._load_module("bench_wasm32_mod", "vm/tools/wasm/bench_wasm32.py")
+        # Minimal valid wasm binary: magic + version + section 10 (code, 3 bytes)
+        wasm_blob = b"\x00asm\x01\x00\x00\x00\x0a\x03\x00\x00\x00"
+        self.assertEqual(mod.parse_wasm_sections(wasm_blob), {10: 3})
+
+        for wl in mod.JETSTREAM11_WORKLOADS:
+            kind, case = mod.load_jetstream_case(wl)
+            self.assertIn(kind, ("jet10", "extra8"))
+            self.assertEqual(case["name"], wl)
+
+        self.assertEqual(
+            mod.parse_jetstream_ms(
+                'JETSTREAM10_RESULT {"name":"Air","cold_ms":50.0,"samples_ms":[40.0,44.0]}\n',
+                "Air",
+            ),
+            42.0,
+        )
+        self.assertEqual(
+            mod.parse_jetstream_ms(
+                'DONE {"name":"js-tokens","cold":{"body_ms":10},"samples":[{"body_ms":8},{"body_ms":12}]}\n',
+                "js-tokens",
+            ),
+            10.0,
+        )
+
+    def test_readme_svg_charts_are_fresh(self) -> None:
+        script = Path(__file__).resolve().parent / "generate_readme_charts.py"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_test262_ic_off_workflow_and_env_forwarding(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        wf_text = (repo_root / ".github" / "workflows" / "test262.yml").read_text(encoding="utf-8")
+        m = re.search(r"(?m)^  linux-x86_64-ic-off:\n(.*?)(?:^  \S|\Z)", wf_text, re.S)
+        self.assertIsNotNone(m, "linux-x86_64-ic-off job missing from test262.yml")
+        job_block = m.group(1)
+        self.assertIn("--extra-env QJS_DISABLE_PROPERTY_IC=1", job_block)
+        self.assertNotIn("QJS_DISABLE_PROPERTY_IC=1 python3", job_block)
+
+        verifier = repo_root / "vm" / "ci" / "verify_test262.py"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "test262_errors.txt").write_text("", encoding="utf-8")
+            probe_py = tmp / "fake_runner.py"
+            probe_py.write_text(
+                "import os, sys\n"
+                "val = os.environ.get('QJS_DISABLE_PROPERTY_IC', 'unset')\n"
+                "print(f'IC_ENV={val}')\n"
+                "print('Result: 0/1 errors, 0 excluded, 0 skipped', file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            if sys.platform.startswith("win"):
+                runner = tmp / "fake_runner.cmd"
+                runner.write_text(
+                    f'@echo off\r\n"{sys.executable}" -B "{probe_py}" %*\r\n',
+                    encoding="utf-8",
+                )
+            else:
+                runner = tmp / "fake_runner.sh"
+                runner.write_text(
+                    f'#!/bin/sh\nexec "{sys.executable}" -B "{probe_py}" "$@"\n',
+                    encoding="utf-8",
+                )
+                runner.chmod(0o755)
+
+            parent_env = dict(os.environ)
+            parent_env["QJS_DISABLE_PROPERTY_IC"] = "1"
+
+            # Control 1: default invocation must strip inherited QJS_* from parent env.
+            out_default = tmp / "default.json"
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(verifier),
+                    "--repo-root",
+                    str(tmp),
+                    "--skip-corpus-pin",
+                    "--runner",
+                    str(runner),
+                    "--name",
+                    "default",
+                    "--output",
+                    str(out_default),
+                ],
+                env=parent_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            self.assertIn("IC_ENV=unset", (tmp / "default.stdout").read_text(encoding="utf-8"))
+
+            # Control 2: explicit --extra-env must deliver QJS_DISABLE_PROPERTY_IC=1 to child.
+            out_ic_off = tmp / "ic-off.json"
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(verifier),
+                    "--repo-root",
+                    str(tmp),
+                    "--skip-corpus-pin",
+                    "--runner",
+                    str(runner),
+                    "--extra-env",
+                    "QJS_DISABLE_PROPERTY_IC=1",
+                    "--name",
+                    "ic-off",
+                    "--output",
+                    str(out_ic_off),
+                ],
+                env=parent_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn("IC_ENV=1", (tmp / "ic-off.stdout").read_text(encoding="utf-8"))
+
+    def test_stability_wrapper_enforces_exit_code_and_marker(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        wrapper = repo_root / "vm" / "tests" / "common" / "stability" / "run_stability_test.py"
+        marker = r"STABILITY_SOAK_MEMORY_OK.*drift_pct=.*live=0 bytes=0"
+
+        # 1. Valid marker + non-zero exit code 23 -> MUST fail with 23.
+        p_nz = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--expect-regex",
+                marker,
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; print('STABILITY_SOAK_MEMORY_OK drift_pct=0.00 live=0 bytes=0'); sys.exit(23)",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_nz.returncode, 23, p_nz.stdout + p_nz.stderr)
+
+        # 2. Exit code 0 + missing marker -> MUST fail non-zero.
+        p_miss = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--expect-regex",
+                marker,
+                "--",
+                sys.executable,
+                "-c",
+                "print('WRONG_OUTPUT')",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(p_miss.returncode, 0, p_miss.stdout + p_miss.stderr)
+
+        # 3. Exit code 0 + valid marker -> MUST pass.
+        p_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--expect-regex",
+                marker,
+                "--",
+                sys.executable,
+                "-c",
+                "print('STABILITY_SOAK_MEMORY_OK drift_pct=0.00 live=0 bytes=0')",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+    def test_differential_scripts_reject_mutual_failure_and_empty_output(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        fuzz_script = repo_root / "vm" / "tests" / "common" / "fuzzing" / "fuzz_eval_diff.py"
+        eco_script = (
+            repo_root / "vm" / "tests" / "common" / "stability" / "test_ecosystem_differential.py"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fail_stub = tmp / "fail_stub.py"
+            fail_stub.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+            empty_stub = tmp / "empty_stub.py"
+            empty_stub.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            bare_prefix_stub = tmp / "bare_prefix.py"
+            bare_prefix_stub.write_text(
+                "import sys; sys.stdout.buffer.write(b'FUZZ_RES:\\n')\n", encoding="utf-8"
+            )
+            ok_lf_stub = tmp / "ok_lf.py"
+            ok_lf_stub.write_text(
+                "import re, sys\n"
+                "m = re.search(r'fuzz_(\\d+)\\.js$', sys.argv[1])\n"
+                "seed = m.group(1) if m else '0'\n"
+                "sys.stdout.buffer.write(f'FUZZ_RES:seed={seed}|1|2|3|4|5\\n'.encode())\n",
+                encoding="utf-8",
+            )
+            ok_crlf_stub = tmp / "ok_crlf.py"
+            ok_crlf_stub.write_text(
+                "import re, sys\n"
+                "m = re.search(r'fuzz_(\\d+)\\.js$', sys.argv[1])\n"
+                "seed = m.group(1) if m else '0'\n"
+                "sys.stdout.buffer.write(f'FUZZ_RES:seed={seed}|1|2|3|4|5\\r\\n'.encode())\n",
+                encoding="utf-8",
+            )
+            ok_diff_stub = tmp / "ok_diff.py"
+            ok_diff_stub.write_text(
+                "import re, sys\n"
+                "m = re.search(r'fuzz_(\\d+)\\.js$', sys.argv[1])\n"
+                "seed = m.group(1) if m else '0'\n"
+                "sys.stdout.buffer.write(f'FUZZ_RES:seed={seed}|9|8|7|6|5\\n'.encode())\n",
+                encoding="utf-8",
+            )
+
+            def cmd_for(stub: Path) -> str:
+                return f'"{sys.executable}" -B "{stub}"'
+
+            # Mutual exit 1 -> fuzz_eval_diff MUST fail.
+            r1 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(fuzz_script),
+                    "--candidate",
+                    cmd_for(fail_stub),
+                    "--reference",
+                    cmd_for(fail_stub),
+                    "--count",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+            # Mutual exit 0 + empty stdout -> fuzz_eval_diff MUST fail.
+            r2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(fuzz_script),
+                    "--candidate",
+                    cmd_for(empty_stub),
+                    "--reference",
+                    cmd_for(empty_stub),
+                    "--count",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
+            # Mutual bare prefix `FUZZ_RES:` without structured payload -> MUST fail.
+            r_bare = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(fuzz_script),
+                    "--candidate",
+                    cmd_for(bare_prefix_stub),
+                    "--reference",
+                    cmd_for(bare_prefix_stub),
+                    "--count",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_bare.returncode, 0, r_bare.stdout + r_bare.stderr)
+
+            # LF vs CRLF line ending difference -> raw byte check MUST fail.
+            r_crlf = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(fuzz_script),
+                    "--candidate",
+                    cmd_for(ok_lf_stub),
+                    "--reference",
+                    cmd_for(ok_crlf_stub),
+                    "--count",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_crlf.returncode, 0, r_crlf.stdout + r_crlf.stderr)
+
+            # Single-sided mismatch -> fuzz_eval_diff MUST fail.
+            r3 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(fuzz_script),
+                    "--candidate",
+                    cmd_for(ok_lf_stub),
+                    "--reference",
+                    cmd_for(ok_diff_stub),
+                    "--count",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+
+            # Non-positive --count -> fuzz_eval_diff MUST fail.
+            for bad_count in ("0", "-2"):
+                r_bad = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(fuzz_script),
+                        "--candidate",
+                        cmd_for(ok_lf_stub),
+                        "--reference",
+                        cmd_for(ok_lf_stub),
+                        "--count",
+                        bad_count,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r_bad.returncode, 0, r_bad.stdout + r_bad.stderr)
+
+            # Matching valid structured payload bytes -> fuzz_eval_diff MUST pass.
+            r_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(fuzz_script),
+                    "--candidate",
+                    cmd_for(ok_lf_stub),
+                    "--reference",
+                    cmd_for(ok_lf_stub),
+                    "--count",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Mutual exit 0 + empty stdout -> ecosystem diff MUST fail.
+            e_empty = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(eco_script),
+                    "--candidate",
+                    cmd_for(empty_stub),
+                    "--reference",
+                    cmd_for(empty_stub),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(e_empty.returncode, 0, e_empty.stdout + e_empty.stderr)
+
+            # LF vs CRLF raw byte mismatch -> ecosystem diff MUST fail.
+            e_crlf = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(eco_script),
+                    "--candidate",
+                    cmd_for(ok_lf_stub),
+                    "--reference",
+                    cmd_for(ok_crlf_stub),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(e_crlf.returncode, 0, e_crlf.stdout + e_crlf.stderr)
+
+            # Matching non-empty raw bytes -> ecosystem diff MUST pass.
+            e_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(eco_script),
+                    "--candidate",
+                    cmd_for(ok_lf_stub),
+                    "--reference",
+                    cmd_for(ok_lf_stub),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(e_ok.returncode, 0, e_ok.stdout + e_ok.stderr)
+
+    def test_stability_and_wasi_pr_workflow_contracts(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        stab_wf = (repo_root / ".github" / "workflows" / "stability.yml").read_text(
+            encoding="utf-8"
+        )
+        # P2-04: never expand workflow_dispatch inputs directly inside run: shell scripts.
+        in_run = False
+        run_indent = 0
+        for lineno, line in enumerate(stab_wf.splitlines(), 1):
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if re.match(r"run:\s*\|", stripped):
+                in_run = True
+                run_indent = indent
+                continue
+            if in_run:
+                if stripped and indent <= run_indent:
+                    in_run = False
+                elif "${{ inputs." in line or "${{ github.event.inputs." in line:
+                    self.fail(f"Direct input expansion in stability.yml run block line {lineno}")
+
+        # P1-02: sanitizer job must run exhaustive OOM sweep.
+        m_san = re.search(r"(?m)^  sanitizers-and-gc-stress:\n(.*?)(?:^  \S|\Z)", stab_wf, re.S)
+        self.assertIsNotNone(m_san)
+        self.assertIn('QJS_OOM_SWEEP_FULL: "1"', m_san.group(1))
+
+        # P2-01 (round 2): arbitrary-precision input validators must reject 64-bit overflow & bad bounds.
+        py_snippets = [
+            m.group(1) or m.group(2)
+            for m in re.finditer(r"""python3? -c (?:'([^']+)'|"([^"]+)")""", stab_wf)
+        ]
+        scale_validators = [s for s in py_snippets if "SOAK_SCALE_INPUT" in s]
+        fuzz_validators = [s for s in py_snippets if "FUZZ_COUNT_INPUT" in s]
+        self.assertEqual(
+            len(scale_validators),
+            3,
+            f"Expected 3 SOAK_SCALE_INPUT validators, found {len(scale_validators)}",
+        )
+        self.assertEqual(
+            len(fuzz_validators),
+            1,
+            f"Expected 1 FUZZ_COUNT_INPUT validator, found {len(fuzz_validators)}",
+        )
+        for scale_validator in scale_validators:
+            for val, should_pass in (
+                ("1", True),
+                ("6", True),
+                ("100", True),
+                ("0", False),
+                ("-1", False),
+                ("01", False),
+                ("101", False),
+                ("9223372036854775808", False),
+                ("9999999999999999999999999999", False),
+                ("1; id", False),
+            ):
+                env = dict(os.environ, SOAK_SCALE_INPUT=val)
+                p = subprocess.run(
+                    [sys.executable, "-c", scale_validator],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p.returncode == 0, should_pass, f"soak_scale={val!r}: {p.stderr}")
+        fuzz_validator = fuzz_validators[0]
+        for val, should_pass in (
+            ("1", True),
+            ("200", True),
+            ("50000", True),
+            ("0", False),
+            ("-5", False),
+            ("0200", False),
+            ("50001", False),
+            ("9223372036854775808", False),
+            ("9999999999999999999999999999", False),
+            ("200 && uname", False),
+        ):
+            env = dict(os.environ, FUZZ_COUNT_INPUT=val)
+            p = subprocess.run(
+                [sys.executable, "-c", fuzz_validator],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p.returncode == 0, should_pass, f"fuzz_count={val!r}: {p.stderr}")
+
+        # Verify all 8 platforms are wired into stability.yml with exhaustive OOM sweep.
+        for expected_job in (
+            "native-and-debug-soak",
+            "windows-stability",
+            "macos-stability",
+            "android-arm64-stability",
+            "sanitizers-and-gc-stress",
+            "differential-and-libfuzzer",
+            "wasm32-stability",
+        ):
+            self.assertIn(f"\n  {expected_job}:\n", stab_wf)
+        for expected_backend in (
+            "LINUX_X86_64",
+            "LINUX_AARCH64",
+            "WIN_X86_64",
+            "MACOS_X86_64",
+            "MACOS_ARM64",
+            "ANDROID_ARM64",
+            "WASM32_TURBO",
+        ):
+            self.assertIn(expected_backend, stab_wf)
+
+        # P1-01 & P2-01 (audit): WASI L2 job must forward env vars into Wasmtime, assert
+        # effective == WASM32_TURBO, and verify mode=full + scale=2 markers on ctest output.
+        m_wasi_l2 = re.search(r"(?m)^  wasm32-stability:\n(.*?)(?:^  \S|\Z)", stab_wf, re.S)
+        self.assertIsNotNone(m_wasi_l2)
+        wasi_l2 = m_wasi_l2.group(1)
+        self.assertIn("--env;QJS_OOM_SWEEP_FULL=1;--env;QJS_SOAK_SCALE=2", wasi_l2)
+        self.assertIn('assert d["effective"] == "WASM32_TURBO"', wasi_l2)
+        self.assertIn("STABILITY_OOM_SWEEP_OK mode=full", wasi_l2)
+        self.assertIn(
+            "STABILITY_SOAK_MEMORY_OK backend=WASM32_TURBO scale=2 contexts=500 rounds=600",
+            wasi_l2,
+        )
+
+        # P2-02: PR WASI job in ci.yml must build and filter all 7 stability targets with --no-tests=error.
+        ci_wf = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        m_wasi = re.search(
+            r"Build WASM32_TURBO & run WASI CTest regression suite(.*?)Verify zero-Python Pregen",
+            ci_wf,
+            re.S,
+        )
+        self.assertIsNotNone(m_wasi)
+        wasi_block = m_wasi.group(1)
+        self.assertIn("--no-tests=error", wasi_block)
+        for target in (
+            "stability-oom-sweep",
+            "stability-soak-memory",
+            "stability-fault-recovery",
+            "stability-mt-runtime",
+            "stability-bytecode-roundtrip",
+            "stability-fuzz-bytecode-read",
+            "stability-fuzz-regexp-json",
+        ):
+            self.assertIn(target, wasi_block)
+
+    def test_perf_site_render_gate_and_negative_controls(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        ci_wf = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        pages_wf = (repo_root / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+        self.assertIn("python -B vm/ci/check_release_peers.py", ci_wf)
+        self.assertIn("actions/setup-node@v7", pages_wf)
+        self.assertIn("python3 vm/ci/check_release_peers.py", pages_wf)
+
+        script = repo_root / "vm" / "ci" / "check_release_peers.py"
+        app_js = repo_root / "perf-site" / "app.js"
+        site_data = repo_root / "perf-site" / "data" / "benchmarks.json"
+
+        # Positive control: current perf-site/app.js + benchmarks.json MUST pass rendered DOM check.
+        res0 = subprocess.run(
+            [sys.executable, "-B", str(script)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(res0.returncode, 0, res0.stderr)
+        self.assertIn("rendered perf-site DOM", res0.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Negative control 1: / 1024 -> / 1000 produces wrong +15.1 KiB badge and MUST be rejected.
+            bad_app = tmp_dir / "app_bad_badge.js"
+            orig_app = app_js.read_text(encoding="utf-8")
+            mutated_app = orig_app.replace(
+                "(turboSize.opt_oz_gzip9_bytes - portSize.opt_oz_gzip9_bytes) / 1024",
+                "(turboSize.opt_oz_gzip9_bytes - portSize.opt_oz_gzip9_bytes) / 1000",
+                1,
+            )
+            self.assertNotEqual(orig_app, mutated_app)
+            bad_app.write_text(mutated_app, encoding="utf-8")
+            res1 = subprocess.run(
+                [sys.executable, "-B", str(script), "--app-js", str(bad_app)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertIn("Wasm footprint badge mismatch", res1.stderr)
+
+            # Negative control 2: stale 4-cohort history summary MUST be rejected.
+            bad_site = tmp_dir / "benchmarks_stale_history.json"
+            data = json.loads(site_data.read_text(encoding="utf-8"))
+            data["versionHistory"][-1]["summary"] = (
+                "Cross-platform Web Framework & Modern-JS fast-path parity: "
+                "-2.5% to -4.8% JetStream-17 across all 4 cohorts."
+            )
+            bad_site.write_text(json.dumps(data), encoding="utf-8")
+            res2 = subprocess.run(
+                [sys.executable, "-B", str(script), "--site-data", str(bad_site)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("latest summary mismatch", res2.stderr)
+
+            # Release notes generator must embed curated notes for current vm/VERSION when present.
+            notes_out = tmp_dir / "release-notes.md"
+            res3 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(repo_root / "vm" / "ci" / "release_version.py"),
+                    "--write-release-notes",
+                    str(notes_out),
+                    "--git-sha",
+                    "deadbeef",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            notes_text = notes_out.read_text(encoding="utf-8")
+            self.assertIn("v0.17.0-turbo.11", notes_text)
+            self.assertIn("ghcr.io/rowanellis-113/quickjs-turbo", notes_text)
+            self.assertIn("QJS_SANITIZE_NATIVE_VM", notes_text)
+
+        dbg_wf = (repo_root / ".github" / "workflows" / "debugger.yml").read_text(encoding="utf-8")
+        self.assertIn("wasm32-wasi-debugger:", dbg_wf)
+        self.assertIn('assert d["effective"] == "WASM32_TURBO"', dbg_wf)
+        self.assertIn("interpreter-wasi-cdp-reactor", dbg_wf)
+        self.assertIn("interpreter-wasi-cdp-shipped", dbg_wf)
+        self.assertIn("interpreter-wasi-cdp-shipped-off", dbg_wf)
+        self.assertIn("NODE_WASI_OK", dbg_wf)
+        self.assertIn("v*-turbo.*", dbg_wf)
+
+        stab_wf = (repo_root / ".github" / "workflows" / "stability.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("v*-turbo.*", stab_wf)
+
+        # Verify run_stability_test.py --stream both rejects non-zero exit & 0/0 counts.
+        wrapper = repo_root / "vm" / "tests" / "common" / "stability" / "run_stability_test.py"
+        w_fail_rc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--stream",
+                "both",
+                "--expect-regex",
+                "Result: 0/122 errors",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('Result: 0/122 errors\\n'); sys.exit(23)",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(w_fail_rc.returncode, 23)
+        w_fail_zero = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--stream",
+                "both",
+                "--expect-regex",
+                "Result: 0/122 errors",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('Result: 0/0 errors\\n')",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertNotEqual(w_fail_zero.returncode, 0)
+        w_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--stream",
+                "both",
+                "--expect-regex",
+                "Result: 0/122 errors",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('Result: 0/122 errors, 9 excluded\\n')",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(w_ok.returncode, 0, w_ok.stderr)
+
+        # Verify targeted --retry-on-regex retries matching transient failures
+        # but never retries unrelated failures or sanitizer errors.
+        with tempfile.TemporaryDirectory() as retry_tmp:
+            marker_file = Path(retry_tmp) / "count.txt"
+            w_retry_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wrapper),
+                    "--stream",
+                    "both",
+                    "--expect-regex",
+                    "^$",
+                    "--max-retries",
+                    "2",
+                    "--retry-on-regex",
+                    "second pipe handler was not called",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    (
+                        "from pathlib import Path; import sys; "
+                        f"p = Path({str(marker_file)!r}); "
+                        "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                        "p.write_text(str(n)); "
+                        "sys.stderr.write('second pipe handler was not called\\n') if n == 1 else None; "
+                        "sys.exit(1 if n == 1 else 0)"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(w_retry_ok.returncode, 0, w_retry_ok.stderr)
+            self.assertEqual(marker_file.read_text(encoding="utf-8"), "2")
+            self.assertIn("STABILITY_WRAPPER_RETRY", w_retry_ok.stderr)
+
+            asan_marker = Path(retry_tmp) / "asan_count.txt"
+            w_no_retry_asan = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wrapper),
+                    "--stream",
+                    "both",
+                    "--expect-regex",
+                    "^$",
+                    "--max-retries",
+                    "2",
+                    "--retry-on-regex",
+                    "second pipe handler was not called",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    (
+                        "from pathlib import Path; import sys; "
+                        f"p = Path({str(asan_marker)!r}); "
+                        "n = int(p.read_text()) + 1 if p.exists() else 1; "
+                        "p.write_text(str(n)); "
+                        "sys.stderr.write('AddressSanitizer: heap-use-after-free\\nsecond pipe handler was not called\\n'); "
+                        "sys.exit(1)"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(w_no_retry_asan.returncode, 0)
+            self.assertEqual(asan_marker.read_text(encoding="utf-8"), "1")
+
+        # Upstream QuickJS-NG test suite wiring & Test262 backend enforcement.
+        t262_wf = (repo_root / ".github" / "workflows" / "test262.yml").read_text(encoding="utf-8")
+        for backend in (
+            "LINUX_X86_64",
+            "LINUX_AARCH64",
+            "WIN_X86_64",
+            "MACOS_ARM64",
+            "MACOS_X86_64",
+            "PORTABLE",
+        ):
+            self.assertIn(f"--expect-backend {backend}", t262_wf)
+
+        common_tests = (repo_root / "vm" / "cmake" / "common" / "InterpreterTests.cmake").read_text(
+            encoding="utf-8"
+        )
+        for name in ("upstream-tests-suite", "upstream-lre", "upstream-function-source"):
+            self.assertIn(name, common_tests)
+
+        cmakelists = (repo_root / "vm" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("if(qjs_use_turbo_regexp)", cmakelists)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_runner = tmp_dir / "run-test262"
+            fake_runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            (tmp_dir / "interpreter-backend.json").write_text(
+                json.dumps({"effective": "PORTABLE"}), encoding="utf-8"
+            )
+            bad_be = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(repo_root / "vm" / "ci" / "verify_test262.py"),
+                    "--runner",
+                    str(fake_runner),
+                    "--expect-backend",
+                    "LINUX_X86_64",
+                    "--skip-corpus-pin",
+                    "--name",
+                    "neg-backend",
+                    "--output",
+                    str(tmp_dir / "report.json"),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(bad_be.returncode, 0)
+            self.assertIn("effective backend 'PORTABLE' != expected 'LINUX_X86_64'", bad_be.stderr)
+
+
+class RealworldNpm100BenchExitCodeTests(unittest.TestCase):
+    def _load_mod(self):
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "tools/common/bench/realworld-npm100/run_realworld_bench.py"
+        )
+        spec = importlib.util.spec_from_file_location("run_realworld_bench_mod", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_primary_timed_block_failures_return_nonzero_and_unverified(self) -> None:
+        mod = self._load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            dist = work / "dist"
+            dist.mkdir()
+            (dist / "acorn.mjs").write_text("// mock bundle\n", encoding="utf-8")
+
+            # Case 1: Precheck passes, both timed blocks fail on primary turbo -> rc=1, verified=0
+            seq_both_fail = [
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": False, "err": "timeout>30s"},
+                {"ok": False, "err": "timeout>30s"},
+            ]
+            out1 = work / "both_fail.json"
+            with patch.object(mod, "run_bundle", side_effect=seq_both_fail):
+                rc1 = mod.main(
+                    [
+                        "--work-dir",
+                        str(work),
+                        "--turbo",
+                        "/mock/qjs-turbo",
+                        "--node",
+                        "/mock/node",
+                        "--no-node-jitless",
+                        "--only",
+                        "acorn",
+                        "--blocks",
+                        "2",
+                        "--out-json",
+                        str(out1),
+                    ]
+                )
+            self.assertNotEqual(rc1, 0)
+            data1 = json.loads(out1.read_text(encoding="utf-8"))
+            self.assertEqual(data1["verified_count"], 0)
+            self.assertFalse(data1["packages"][0]["digest_match"])
+            self.assertTrue(data1["primary_failures"])
+
+            # Case 2: Precheck passes, only 1/2 timed blocks succeed on primary turbo -> rc=1, verified=0
+            seq_one_fail = [
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": True, "digest": "d1", "body_ms": 1.2, "load_ms": 0.1, "wall_ms": 2.2},
+                {"ok": False, "err": "rc=1"},
+            ]
+            out2 = work / "one_fail.json"
+            with patch.object(mod, "run_bundle", side_effect=seq_one_fail):
+                rc2 = mod.main(
+                    [
+                        "--work-dir",
+                        str(work),
+                        "--turbo",
+                        "/mock/qjs-turbo",
+                        "--node",
+                        "/mock/node",
+                        "--no-node-jitless",
+                        "--only",
+                        "acorn",
+                        "--blocks",
+                        "2",
+                        "--out-json",
+                        str(out2),
+                    ]
+                )
+            self.assertNotEqual(rc2, 0)
+            data2 = json.loads(out2.read_text(encoding="utf-8"))
+            self.assertEqual(data2["verified_count"], 0)
+            self.assertFalse(data2["packages"][0]["digest_match"])
+
+            # Case 3: Primary turbo completes 2/2 blocks, optional bellard fails -> rc=0, verified=1, peer_failures listed
+            seq_peer_fail = [
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                # Block 1: turbo, bellard
+                {"ok": True, "digest": "d1", "body_ms": 1.1, "load_ms": 0.1, "wall_ms": 2.1},
+                {"ok": False, "err": "DOMException not defined"},
+                # Block 2 (reversed): bellard, turbo
+                {"ok": False, "err": "DOMException not defined"},
+                {"ok": True, "digest": "d1", "body_ms": 1.2, "load_ms": 0.1, "wall_ms": 2.2},
+            ]
+            out3 = work / "peer_fail.json"
+            with patch.object(mod, "run_bundle", side_effect=seq_peer_fail):
+                rc3 = mod.main(
+                    [
+                        "--work-dir",
+                        str(work),
+                        "--turbo",
+                        "/mock/qjs-turbo",
+                        "--bellard",
+                        "/mock/qjs-bellard",
+                        "--node",
+                        "/mock/node",
+                        "--no-node-jitless",
+                        "--only",
+                        "acorn",
+                        "--blocks",
+                        "2",
+                        "--out-json",
+                        str(out3),
+                    ]
+                )
+            self.assertEqual(rc3, 0)
+            data3 = json.loads(out3.read_text(encoding="utf-8"))
+            self.assertEqual(data3["verified_count"], 1)
+            self.assertTrue(data3["packages"][0]["digest_match"])
+            self.assertEqual(len(data3["primary_failures"]), 0)
+            self.assertEqual(len(data3["peer_failures"]), 2)
+
+            # Case 4: Precheck fails on primary turbo, both timed blocks succeed -> rc=1, verified=0
+            seq_precheck_fail = [
+                {"ok": True, "digest": "d1", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": True, "digest": "WRONG", "body_ms": 1.0, "load_ms": 0.1, "wall_ms": 2.0},
+                {"ok": True, "digest": "d1", "body_ms": 1.1, "load_ms": 0.1, "wall_ms": 2.1},
+                {"ok": True, "digest": "d1", "body_ms": 1.2, "load_ms": 0.1, "wall_ms": 2.2},
+            ]
+            out4 = work / "precheck_fail.json"
+            with patch.object(mod, "run_bundle", side_effect=seq_precheck_fail):
+                rc4 = mod.main(
+                    [
+                        "--work-dir",
+                        str(work),
+                        "--turbo",
+                        "/mock/qjs-turbo",
+                        "--node",
+                        "/mock/node",
+                        "--no-node-jitless",
+                        "--only",
+                        "acorn",
+                        "--blocks",
+                        "2",
+                        "--out-json",
+                        str(out4),
+                    ]
+                )
+            self.assertNotEqual(rc4, 0)
+            data4 = json.loads(out4.read_text(encoding="utf-8"))
+            self.assertEqual(data4["verified_count"], 0)
+            self.assertFalse(data4["packages"][0]["digest_match"])
+            self.assertTrue(data4["primary_failures"])
+
+
+class DockerBenchEnvTests(unittest.TestCase):
+    def test_docker_bench_assets_and_bootstrap_helpers(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        bench_dir = repo_root / "vm/tools/common/bench"
+        dockerfile = (bench_dir / "docker/Dockerfile").read_text(encoding="utf-8")
+        devcontainer = json.loads(
+            (repo_root / ".devcontainer/devcontainer.json").read_text(encoding="utf-8")
+        )
+        wf = (repo_root / ".github/workflows/bench-image.yml").read_text(encoding="utf-8")
+        readme = (repo_root / "README.md").read_text(encoding="utf-8")
+
+        self.assertIn("safe.directory '*'", dockerfile)
+        self.assertIn("sha256sum -c -", dockerfile)
+        self.assertIn("PREINSTALL_V8", dockerfile)
+        self.assertIn("PREINSTALL_JETSTREAM", dockerfile)
+        self.assertIn("PREINSTALL_NPM100", dockerfile)
+        self.assertIn("bootstrap.corpus_fingerprint", dockerfile)
+        self.assertEqual(
+            devcontainer["build"]["dockerfile"], "../vm/tools/common/bench/docker/Dockerfile"
+        )
+        self.assertIn("--network=none", wf)
+        self.assertIn("v8-native.json", wf)
+        self.assertIn("jetstream10-native.json", wf)
+        self.assertIn("ghcr.io/rowanellis-113/quickjs-turbo-bench", readme)
+        self.assertIn("vm/tools/common/bench/bootstrap.py", readme)
+        self.assertIn("PRODUCTION.md", readme)
+
+        release_wf = (repo_root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("actions/attest-build-provenance@v2", release_wf)
+        fuzz_wf = (repo_root / ".github/workflows/fuzz-continuous.yml").read_text(encoding="utf-8")
+        self.assertIn("fuzz_bytecode_read", fuzz_wf)
+        self.assertIn("fuzz_regexp_json", fuzz_wf)
+        pc_in = (repo_root / "vm/cmake/common/quickjs-turbo.pc.in").read_text(encoding="utf-8")
+        self.assertIn("Name: quickjs-turbo", pc_in)
+        self.assertIn("prefix=@QJS_TURBO_PC_PREFIX@", pc_in)
+        self.assertIn("libdir=@QJS_TURBO_PC_LIBDIR@", pc_in)
+        self.assertIn("includedir=@QJS_TURBO_PC_INCLUDEDIR@", pc_in)
+        self.assertIn("Libs: -L${libdir} -lqjs@QJS_TURBO_PC_LIBS@", pc_in)
+        self.assertIn("Cflags: -I${includedir}@QJS_TURBO_PC_CFLAGS@", pc_in)
+        cdp_pc_in = (repo_root / "vm/cmake/common/quickjs-turbo-cdp.pc.in").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Name: quickjs-turbo-cdp", cdp_pc_in)
+        self.assertIn("Requires: quickjs-turbo = @QJS_TURBO_PC_VERSION@", cdp_pc_in)
+        self.assertIn("-lqjs-cdp -lqjs-cdp-core", cdp_pc_in)
+        self.assertNotIn("-lws2_32", cdp_pc_in)
+        self.assertIn("-DQJS_DEBUGGER", cdp_pc_in)
+        wasi_cdp_pc_in = (repo_root / "vm/cmake/common/quickjs-turbo-wasi-cdp.pc.in").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Name: quickjs-turbo-wasi-cdp", wasi_cdp_pc_in)
+        self.assertIn("Requires: quickjs-turbo = @QJS_TURBO_PC_VERSION@", wasi_cdp_pc_in)
+        self.assertIn("-lqjs-wasi-cdp -lqjs-cdp-core", wasi_cdp_pc_in)
+        self.assertIn("-DQJS_DEBUGGER", wasi_cdp_pc_in)
+        vm_cmake = (repo_root / "vm/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertNotIn(
+            'file(RELATIVE_PATH _qjs_pc_prefix_rel "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")',
+            vm_cmake,
+        )
+        self.assertIn("${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}/pkgconfig", vm_cmake)
+        self.assertIn("foreach(_qjs_lib IN LISTS qjs_libs)", vm_cmake)
+        self.assertIn('list(APPEND _qjs_pc_dep_libs "-lpthread")', vm_cmake)
+        self.assertIn("quickjs-turbo-cdp.pc.in", vm_cmake)
+        self.assertIn("quickjs-turbo-wasi-cdp.pc.in", vm_cmake)
+        self.assertNotIn("-lws2_32", vm_cmake)
+        self.assertIn("-c -o /work/app.c /work/app.js", readme)
+        cmake_bin = shutil.which("cmake")
+        if cmake_bin:
+            with tempfile.TemporaryDirectory() as tmp:
+                probe = Path(tmp) / "probe_pc_rel.cmake"
+                with probe.open("w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(
+                        'set(CMAKE_CURRENT_BINARY_DIR "' + Path(tmp).as_posix() + '")\n'
+                        'foreach(libdir IN ITEMS "lib" "lib/x86_64-linux-gnu")\n'
+                        '  file(RELATIVE_PATH rel "${CMAKE_CURRENT_BINARY_DIR}/${libdir}/pkgconfig" "${CMAKE_CURRENT_BINARY_DIR}")\n'
+                        '  string(REGEX REPLACE "/$" "" rel "${rel}")\n'
+                        '  message(STATUS "PC_REL:${libdir}=${rel}")\n'
+                        "endforeach()\n"
+                    )
+                pc_res = subprocess.run(
+                    [cmake_bin, "-P", str(probe)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("PC_REL:lib=../..", pc_res.stdout)
+                self.assertIn("PC_REL:lib/x86_64-linux-gnu=../../..", pc_res.stdout)
+        prod_doc = (repo_root / "vm/docs/architecture/common/PRODUCTION.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("QJS_DISABLE_PROPERTY_IC=1", prod_doc)
+        self.assertIn("trusted, integrity-verified writer", prod_doc)
+        self.assertIn("verify bytecode origin", prod_doc)
+        self.assertIn("qjs_lre_compile_cached", prod_doc)
+        self.assertIn("v0.17.0-turbo.11", prod_doc)
+
+        bs_path = bench_dir / "bootstrap.py"
+        spec = importlib.util.spec_from_file_location("qjs_bench_bootstrap", bs_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.parse_csv_choices("all", mod.ALL_SUITES, "--suite"),
+            ["v8", "micro56", "jetstream", "npm100"],
+        )
+        self.assertEqual(len(mod.V8_V7_FILES), 10)
+        self.assertEqual(len(mod.BELLARD_SHA256), 64)
+        self.assertEqual(
+            mod.parse_csv_choices("turbo,ng,turbo", mod.ALL_PEERS, "--peers"),
+            ["turbo", "ng"],
+        )
+        with self.assertRaises(SystemExit):
+            mod.parse_csv_choices("bogus", mod.ALL_PEERS, "--peers")
+
+        for os_name, arch in (
+            ("linux", "x86_64"),
+            ("linux", "arm64"),
+            ("macos", "arm64"),
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+        ):
+            wasi_url, wasi_kind, wasi_sha = mod.toolchain_download_spec("wasi-sdk", os_name, arch)
+            wt_url, wt_kind, wt_sha = mod.toolchain_download_spec("wasmtime", os_name, arch)
+            self.assertTrue(wasi_url.startswith("https://github.com/WebAssembly/wasi-sdk/"))
+            self.assertEqual(wasi_kind, "tar.gz")
+            self.assertEqual(len(wasi_sha), 64)
+            self.assertTrue(wt_url.startswith("https://github.com/bytecodealliance/wasmtime/"))
+            self.assertIn(wt_kind, {"tar.xz", "zip"})
+            self.assertEqual(len(wt_sha), 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "tool"
+            with patch.object(
+                mod.urllib.request,
+                "urlretrieve",
+                side_effect=lambda _url, path: Path(path).write_bytes(b"tampered-bytes"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                    mod._download_and_extract(
+                        "https://example.invalid/tool.tar.gz", "tar.gz", dest, "bin/tool", "0" * 64
+                    )
+            self.assertFalse((Path(tmp) / "tool.tar.gz").exists())
+
+        npm100_src = bench_dir / "realworld-npm100"
+        fp1 = mod.corpus_fingerprint(npm100_src)
+        fp2 = mod.corpus_fingerprint(npm100_src)
+        self.assertEqual(fp1, fp2)
+        self.assertEqual(len(fp1), 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prebaked = Path(tmp) / "prebaked"
+            (prebaked / "dist").mkdir(parents=True)
+            (prebaked / "corpus.sha256").write_text(fp1 + "\n", encoding="utf-8")
+            with patch.object(mod, "_run", side_effect=AssertionError("should not rebuild")):
+                resolved = mod.resolve_npm100_work_dir(
+                    repo_root, Path(tmp) / "cache", "/mock/node", prebaked_dir=prebaked
+                )
+            self.assertEqual(resolved, prebaked)
+
+        # P1-1: print_wasm_bench_summary must consume bench_wasm32.py jetstream11 schema (geomean_ms + cases)
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm_json = Path(tmp) / "jetstream11-wasm.json"
+            wasm_json.write_text(
+                json.dumps(
+                    {
+                        "runtimes": {
+                            "wasmtime": {
+                                "v8": {
+                                    "turbo": {"median_score": 1052.0},
+                                    "bellard": {"median_score": 780.0},
+                                    "ng": {"median_score": 745.0},
+                                },
+                                "jetstream11": {
+                                    "turbo": {"geomean_ms": 112.5, "cases": {"Air": 95.0}},
+                                    "bellard": {"geomean_ms": 160.0, "cases": {"Air": 140.0}},
+                                    "ng": {"geomean_ms": 150.0, "cases": {"Air": 135.0}},
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mod.print_wasm_bench_summary("WASI test", wasm_json)
+
+        # P1-2: Bellard WASI minimal host must expose --std, std.loadScript/loadFile/out.flush/exit, os.now
+        wasi_peers_src = (repo_root / "vm/tools/wasm/build_wasi_peers.py").read_text(
+            encoding="utf-8"
+        )
+        for sym in ("--std", "js_std_load_script", "js_std_load_file", "js_os_now", "loadScript"):
+            self.assertIn(sym, wasi_peers_src)
+        self.assertIn("bellard", mod.SUITE_SUPPORTED_PEERS[("v8", "wasm")])
+        self.assertIn("bellard", mod.SUITE_SUPPORTED_PEERS[("jetstream", "wasm")])
+        self.assertNotIn("bellard", mod.SUITE_SUPPORTED_PEERS[("micro56", "wasm")])
+
+        # P1-3: Windows npm100 bundler must use win32-safe npm-cli.js / cmd.exe npm.cmd invocation
+        bundler_src = (npm100_src / "build_bundles.mjs").read_text(encoding="utf-8")
+        self.assertIn("runNpmInstall", bundler_src)
+        self.assertIn("npm-cli.js", bundler_src)
+        self.assertIn("npm.cmd", bundler_src)
+
+        # P2-1: Changing build flags must invalidate build key & artifact stamp
+        fp_default = mod.build_env_fingerprint({"CC": "gcc"})
+        fp_flags = mod.build_env_fingerprint({"CC": "gcc", "CFLAGS": "-O2 -DTEST=1"})
+        self.assertNotEqual(fp_default, fp_flags)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_bin = Path(tmp) / "qjs-turbo"
+            out_bin.write_bytes(b"fake-bin")
+            mod._write_stamp(out_bin, "old-key")
+            self.assertTrue(mod._stamp_matches(out_bin, "old-key"))
+            self.assertFalse(mod._stamp_matches(out_bin, "new-key"))
+
+        # P2-2: corpus_fingerprint must change when build_bundles.mjs changes
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_src = Path(tmp) / "npm100"
+            (fake_src / "workloads").mkdir(parents=True)
+            (fake_src / "build_bundles.mjs").write_text("v1\n", encoding="utf-8")
+            (fake_src / "manifest.json").write_text("{}\n", encoding="utf-8")
+            (fake_src / "shim.mjs").write_text("// shim\n", encoding="utf-8")
+            (fake_src / "workloads/part1.mjs").write_text("// p1\n", encoding="utf-8")
+            fp_a = mod.corpus_fingerprint(fake_src)
+            (fake_src / "build_bundles.mjs").write_text("v2\n", encoding="utf-8")
+            fp_b = mod.corpus_fingerprint(fake_src)
+            self.assertNotEqual(fp_a, fp_b)
+
+        # P2-1b: Untracked nested subdir files must change repo_build_key; non-git dir disables reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            nogit = Path(tmp) / "nogit"
+            nogit.mkdir()
+            self.assertFalse(mod.repo_has_verified_vcs(nogit))
+            self.assertTrue(mod.repo_build_key(nogit).endswith("-nogit"))
+
+            git_repo = Path(tmp) / "gitrepo"
+            git_repo.mkdir()
+            subprocess.run(["git", "-C", str(git_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "config", "user.email", "t@e"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "config", "user.name", "t"], check=True)
+            (git_repo / "base.c").write_text("int x = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(git_repo), "add", "base.c"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "init"], check=True)
+            self.assertTrue(mod.repo_has_verified_vcs(git_repo))
+            nested = git_repo / "newdir" / "extra.h"
+            nested.parent.mkdir()
+            nested.write_text("#define VAL 99\n", encoding="utf-8")
+            k1, ok1 = mod.resolve_repo_build_key(git_repo)
+            self.assertTrue(ok1)
+            nested.write_text("#define VAL 115\n", encoding="utf-8")
+            k2, ok2 = mod.resolve_repo_build_key(git_repo)
+            self.assertTrue(ok2)
+            self.assertNotEqual(k1, k2)
+
+            # Unreadable untracked file inside a Git checkout must mark cacheable=False
+            with patch.object(Path, "read_bytes", side_effect=PermissionError("unreadable")):
+                k_unreadable, ok_unreadable = mod.resolve_repo_build_key(git_repo)
+            self.assertFalse(ok_unreadable)
+            self.assertTrue(k_unreadable.endswith("-unverified"))
+
+        # P2-2b: Explicit --v8-dir must verify all 10 file SHA-256 digests (reject tampered richards.js)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_v8 = Path(tmp) / "v8-tampered"
+            bad_v8.mkdir()
+            for fname in mod.V8_V7_FILES:
+                (bad_v8 / fname).write_text("tampered\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx_exc:
+                mod.ensure_v8_corpus(bad_v8, Path(tmp) / "cache", allow_download=False)
+            self.assertIn("SHA-256", str(ctx_exc.exception))
+
+        # P2-3: jetstream10.py must apply affinity outside assert (safe under PYTHONOPTIMIZE=1),
+        # query actual mask, and record requested_cpu separately when affinity API is unavailable
+        jet10_src = (bench_dir / "jetstream10.py").read_text(encoding="utf-8")
+        self.assertIn('"--cpu"', jet10_src)
+        self.assertIn("sched_setaffinity", jet10_src)
+        self.assertIn("GetProcessAffinityMask", jet10_src)
+        self.assertIn("requested_cpu", jet10_src)
+        self.assertIn("unpinned (requested CPU", jet10_src)
+        self.assertNotIn("assert affinity(", jet10_src)
+        self.assertNotIn("unmodified workload files; CPU2;", jet10_src)
+
+        # P2-4: run_bench.py must hash .wasm guest module (not host wasmtime) as engine sha256
+        run_bench_src = (bench_dir / "run_bench.py").read_text(encoding="utf-8")
+        self.assertIn("host_runtime_sha256", run_bench_src)
+        self.assertIn("guest_module", run_bench_src)
+
+    def test_sanitizer_turbo_vm_and_gc_contracts(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        elf_dir = repo_root / "vm" / "tools" / "common" / "elf"
+        sys.path.insert(0, str(elf_dir))
+        try:
+            import layout_input  # type: ignore[import-not-found]
+
+            # Qualified probe-stripped sanitizer flags: only ASan/UBSan + recover/sub-check toggles.
+            self.assertTrue(layout_input._is_probe_stripped_sanitizer_flag("-fsanitize=address"))
+            self.assertTrue(layout_input._is_probe_stripped_sanitizer_flag("-fsanitize=undefined"))
+            self.assertTrue(
+                layout_input._is_probe_stripped_sanitizer_flag("-fsanitize=address,undefined")
+            )
+            self.assertTrue(
+                layout_input._is_probe_stripped_sanitizer_flag("-fno-sanitize-recover=all")
+            )
+            self.assertTrue(layout_input._is_probe_stripped_sanitizer_flag("-fno-sanitize=function"))
+            self.assertTrue(
+                layout_input._is_probe_stripped_sanitizer_flag("-fsanitize-trap=undefined")
+            )
+            self.assertTrue(layout_input._is_probe_stripped_sanitizer_flag("-fsanitize-trap=all"))
+            self.assertFalse(layout_input._is_probe_stripped_sanitizer_flag("-O2"))
+            # TSan, MSan, and fuzzer flags must never be silently stripped on native ASM probes.
+            for bad in (
+                "-fsanitize=thread",
+                "-fsanitize=memory",
+                "-fsanitize=fuzzer-no-link",
+                "-fsanitize=address,thread",
+            ):
+                with self.assertRaises(ValueError):
+                    layout_input._is_probe_stripped_sanitizer_flag(bad)
+        finally:
+            if str(elf_dir) in sys.path:
+                sys.path.remove(str(elf_dir))
+
+        # CMake must NOT unconditionally force QJS_HYBRID_GC OFF under sanitizers and must
+        # expose QJS_SANITIZE_NATIVE_VM, QJS_ASAN_POISON_ARENA, WASI/Android UBSan-trap mode,
+        # and QJS_USE_PREGEN_ASM sanitizer mutual exclusion.
+        cmake_src = (repo_root / "vm" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("xoption(\n    QJS_SANITIZE_NATIVE_VM", cmake_src)
+        self.assertIn("xoption(QJS_ASAN_POISON_ARENA", cmake_src)
+        self.assertIn("-fsanitize-trap=undefined", cmake_src)
+        self.assertIn(
+            "QJS_USE_PREGEN_ASM=ON cannot be combined with sanitized native VM builds",
+            cmake_src,
+        )
+        self.assertIn("if(QJS_USE_PREGEN_ASM\n   AND QJS_ENABLE_INTERP_FRAME", cmake_src)
+        self.assertNotIn("disabling QJS_HYBRID_GC", cmake_src)
+
+        # CI & stability workflows must wire Hybrid GC + JSArena poisoning + native/WASI/Android/macOS sanitizers.
+        ci_src = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("-DQJS_ASAN_POISON_ARENA=ON", ci_src)
+        stab_src = (repo_root / ".github" / "workflows" / "stability.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("-DQJS_SANITIZE_NATIVE_VM=ON", stab_src)
+        self.assertIn("sanitizers-arm64-native:", stab_src)
+        self.assertIn("sanitizers-macos-arm64-native:", stab_src)
+        self.assertIn("valgrind-native-x64:", stab_src)
+        self.assertIn("ANDROID_ARM64 UBSan-trap", stab_src)
+        self.assertIn("WASM32_TURBO UBSan-trap", stab_src)
+        self.assertIn("verify_wasi_ubsan_subset.py", stab_src)
+        self.assertIn("stability-fuzz-gc-graph", stab_src)
+        self.assertIn("fuzz_gc_graph", stab_src)
+        dbg_src = (repo_root / ".github" / "workflows" / "debugger.yml").read_text(encoding="utf-8")
+        self.assertIn("arena-asan-default-bypass", dbg_src)
+        self.assertIn("interpreter-test-turbo_api", dbg_src)
+        self.assertIn("api-test", dbg_src)
+        self.assertIn("^upstream-api$", dbg_src)
+        docker_file = (repo_root / "vm" / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ARG QJS_DEBUGGER=ON", docker_file)
+        self.assertIn("WORKDIR /work", docker_file)
+        self.assertIn('ENTRYPOINT ["/usr/local/bin/qjs"]', docker_file)
+        self.assertIn("EXPOSE 9229", docker_file)
+        self.assertNotIn("-p 9229:9229", docker_file)
+        self.assertNotIn('-v "$PWD":/work', docker_file)
+        docker_wf = (repo_root / ".github" / "workflows" / "docker-image.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("linux/amd64", docker_wf)
+        self.assertIn("linux/arm64", docker_wf)
+        self.assertIn("workflow_call:", docker_wf)
+        self.assertIn("smoke-only:", docker_wf)
+        self.assertIn("format('{0}', inputs.push_image) == 'false'", docker_wf)
+        self.assertIn("format('{0}', inputs.push_image) != 'false'", docker_wf)
+        self.assertIn("vm/ci/docker_runtime_smoke.sh", docker_wf)
+        self.assertIn("vm/ci/docker_image_tags.py", docker_wf)
+        # Least-privilege: top-level permissions must remain read-only; PR smoke has no package write.
+        wf_header = docker_wf.split("\njobs:\n", 1)[0]
+        self.assertNotIn("packages: write", wf_header)
+        self.assertIn("default: false", wf_header.split("workflow_dispatch:", 1)[1])
+
+        smoke_sh = (repo_root / "vm" / "ci" / "docker_runtime_smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("-p 127.0.0.1:19229:9229", smoke_sh)
+        self.assertIn("--inspect-brk=0.0.0.0:9229", smoke_sh)
+        self.assertIn('HostIp") == "127.0.0.1"', smoke_sh)
+        self.assertIn("Debugger.enable", smoke_sh)
+        self.assertIn("Debugger.paused", smoke_sh)
+        self.assertIn("Debugger.resume", smoke_sh)
+        self.assertIn("debug_smoke.js", smoke_sh)
+        self.assertIn("quickjs-turbo/", smoke_sh)
+
+        release_wf = (repo_root / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("publish-docker:", release_wf)
+        self.assertIn("uses: ./.github/workflows/docker-image.yml", release_wf)
+
+        readme_src = (repo_root / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("-p 9229:9229", readme_src)
+        self.assertIn("-p 127.0.0.1:9229:9229", readme_src)
+        self.assertNotIn('-v "$PWD":', readme_src)
+        self.assertIn('-v "${PWD}:/work"', readme_src)
+        site_html = (repo_root / "perf-site" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('-v "$PWD":/work', site_html)
+        self.assertIn('-v "${PWD}:/work"', site_html)
+
+        import docker_image_tags  # noqa: PLC0415
+
+        sha = "abcdef1234567890abcdef1234567890abcdef12"
+        img = "ghcr.io/rowanellis-113/quickjs-turbo"
+        # Non-main test branch must NEVER emit :latest.
+        branch_tags = docker_image_tags.compute_tags(
+            image=img,
+            sha=sha,
+            event_name="workflow_dispatch",
+            ref="refs/heads/test-branch",
+        )
+        self.assertEqual(branch_tags, [f"{img}:sha-abcdef123456"])
+        # Trusted main push emits :sha and :latest.
+        main_tags = docker_image_tags.compute_tags(
+            image=img,
+            sha=sha,
+            event_name="push",
+            ref="refs/heads/main",
+        )
+        self.assertEqual(main_tags, [f"{img}:sha-abcdef123456", f"{img}:latest"])
+        # Stable release tag via workflow_call emits :sha, :vTag, :tag, and :latest.
+        stable_tags = docker_image_tags.compute_tags(
+            image=img,
+            sha=sha,
+            event_name="workflow_call",
+            ref="refs/tags/v0.17.0-turbo.11",
+            release_tag="v0.17.0-turbo.11",
+            prerelease=False,
+        )
+        self.assertEqual(
+            stable_tags,
+            [
+                f"{img}:sha-abcdef123456",
+                f"{img}:v0.17.0-turbo.11",
+                f"{img}:0.17.0-turbo.11",
+                f"{img}:latest",
+            ],
+        )
+        # Prerelease / RC tag must NEVER emit :latest.
+        rc_tags = docker_image_tags.compute_tags(
+            image=img,
+            sha=sha,
+            event_name="workflow_call",
+            ref="refs/tags/v0.17.0-turbo.11-rc.1",
+            release_tag="v0.17.0-turbo.11-rc.1",
+            prerelease=False,
+        )
+        self.assertEqual(
+            rc_tags,
+            [
+                f"{img}:sha-abcdef123456",
+                f"{img}:v0.17.0-turbo.11-rc.1",
+                f"{img}:0.17.0-turbo.11-rc.1",
+            ],
+        )
+        flag_pre_tags = docker_image_tags.compute_tags(
+            image=img,
+            sha=sha,
+            event_name="workflow_call",
+            ref="refs/heads/main",
+            release_tag="v0.17.0-turbo.11",
+            prerelease=True,
+        )
+        self.assertNotIn(f"{img}:latest", flag_pre_tags)
+        t262_src = (repo_root / ".github" / "workflows" / "test262.yml").read_text(encoding="utf-8")
+        self.assertIn("linux-x86_64-asan-ubsan:", t262_src)
+        fuzz_src = (repo_root / ".github" / "workflows" / "fuzz-continuous.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("fuzz_gc_graph", fuzz_src)
+        self.assertIn("-DQJS_ASAN_POISON_ARENA=ON", fuzz_src)
+
+        # P1-1: backport-core.py must detect Clang __has_feature(address_sanitizer) as well as GCC.
+        bp_src = (repo_root / "vm" / "tools" / "common" / "backports" / "backport-core.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("__has_feature(address_sanitizer)", bp_src)
+        self.assertIn("QJS_COMPILER_HAS_ASAN", bp_src)
+
+        # P1-2, P2 & P3: InterpreterTests.cmake must forward WASI --env for all 4 hybrid-gc modes,
+        # assert guest-reported mode (3/0/2/1), wrap arena tests via run_stability_test.py,
+        # register hybrid-gc/double-free traps + fuzz_gc_graph, and prepend ASAN_OPTIONS on native ASan.
+        tests_cmake = (repo_root / "vm" / "cmake" / "common" / "InterpreterTests.cmake").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("--env QJS_HYBRID_GC_REPORT=1", tests_cmake)
+        self.assertIn('HYBRID_GC \\\\{\\"mode\\":${hybrid_expected_mode},', tests_cmake)
+        self.assertIn("ARENA_ASAN_POISON_OK host_mallocs=[1-4]", tests_cmake)
+        self.assertIn("ARENA_ASAN_DEFAULT_BYPASS_OK host_mallocs=[0-9]+", tests_cmake)
+        self.assertIn('--expect-regex "TURBO_API_PASS" --', tests_cmake)
+        self.assertIn("interpreter-arena-asan-default-bypass", tests_cmake)
+        self.assertIn("interpreter-arena-asan-hybrid-gc-trap", tests_cmake)
+        self.assertIn("interpreter-arena-asan-double-free-trap", tests_cmake)
+        self.assertIn("stability-fuzz-gc-graph", tests_cmake)
+        self.assertIn("ASAN_OPTIONS=string_prepend:detect_stack_use_after_return=0:", tests_cmake)
+
+        # P1-01 regression gate: every stability.yml build+ctest pair selecting stability- or fuzz-
+        # MUST explicitly build stability-fuzz-gc-graph so CTest never fails with rc=8 (missing exe).
+        # Walk job/step blocks in stability.yml and verify every --target list that builds
+        # stability-fuzz-regexp-json also builds stability-fuzz-gc-graph.
+        joined_cmds: list[str] = []
+        cur = ""
+        for raw_line in stab_src.splitlines():
+            s = raw_line.strip()
+            if cur:
+                cur = cur + " " + s
+            else:
+                cur = s
+            if cur.endswith("\\") or cur.endswith("`"):
+                cur = cur[:-1].rstrip()
+            else:
+                joined_cmds.append(cur)
+                cur = ""
+        if cur:
+            joined_cmds.append(cur)
+        fuzz_blocks = [
+            c
+            for c in joined_cmds
+            if ("cmake --build" in c or "$cmake --build" in c)
+            and "stability-fuzz-regexp-json" in c
+        ]
+        self.assertGreaterEqual(len(fuzz_blocks), 11)
+        for idx, blk in enumerate(fuzz_blocks):
+            self.assertIn(
+                "stability-fuzz-gc-graph",
+                blk,
+                f"stability.yml build command #{idx} builds stability-fuzz-regexp-json without stability-fuzz-gc-graph:\n{blk}",
+            )
+
+        # P2-01: run_stability_test.py --expect-nonzero must reject rc==0 even when marker matches,
+        # reject forbidden markers, and pass only when rc!=0 and marker matches.
+        wrapper = repo_root / "vm" / "tests" / "common" / "stability" / "run_stability_test.py"
+        p_zero = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--expect-nonzero",
+                "--stream",
+                "both",
+                "--forbid-regex",
+                "UNEXPECTED_SURVIVAL",
+                "--expect-regex",
+                "AddressSanitizer: use-after-poison",
+                "--",
+                sys.executable,
+                "-c",
+                'import sys; sys.stderr.write("ERROR: AddressSanitizer: use-after-poison\\n")',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(p_zero.returncode, 0)
+        self.assertIn("expected non-zero exit status", p_zero.stderr)
+
+        p_forbid = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--expect-nonzero",
+                "--stream",
+                "both",
+                "--forbid-regex",
+                "UNEXPECTED_SURVIVAL",
+                "--expect-regex",
+                "AddressSanitizer: use-after-poison",
+                "--",
+                sys.executable,
+                "-c",
+                'import sys; sys.stderr.write("AddressSanitizer: use-after-poison UNEXPECTED_SURVIVAL\\n"); sys.exit(1)',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(p_forbid.returncode, 0)
+        self.assertIn("forbidden marker", p_forbid.stderr)
+
+        p_trap_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper),
+                "--expect-nonzero",
+                "--stream",
+                "both",
+                "--forbid-regex",
+                "UNEXPECTED_SURVIVAL",
+                "--expect-regex",
+                "JSArena double-free detected[\\s\\S]*AddressSanitizer: use-after-poison",
+                "--",
+                sys.executable,
+                "-c",
+                'import sys; sys.stderr.write("JSArena double-free detected\\nAddressSanitizer: use-after-poison\\n"); sys.exit(1)',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_trap_ok.returncode, 0, p_trap_ok.stderr)
+
+        # P2-01 in InterpreterTests.cmake: negative ASan traps must pass --expect-nonzero.
+        self.assertIn("--expect-nonzero", tests_cmake)
+        self.assertIn("FUZZ_GC_GRAPH_OK runs=131 curated_steps=18", tests_cmake)
+
+        # P1 WASI UBSan-trap pinned subset manifest must exist, point to 14 real files with
+        # matching pinned SHA-256 digests, reject mismatched build identity (PORTABLE / UBSan OFF),
+        # and reject tampered corpus files.
+        wasi_subset_path = repo_root / "vm" / "ci" / "verify_wasi_ubsan_subset.py"
+        wasi_spec = importlib.util.spec_from_file_location(
+            "verify_wasi_ubsan_subset_mod", wasi_subset_path
+        )
+        assert wasi_spec is not None and wasi_spec.loader is not None
+        wasi_subset_mod = importlib.util.module_from_spec(wasi_spec)
+        wasi_spec.loader.exec_module(wasi_subset_mod)
+        self.assertEqual(len(wasi_subset_mod.PINNED_WASI_SUBSET), 14)
+        for rel, _flags, _marker, expected_sha in wasi_subset_mod.PINNED_WASI_SUBSET:
+            script_file = repo_root / rel
+            self.assertTrue(script_file.is_file(), f"Missing WASI subset script: {rel}")
+            self.assertEqual(
+                hashlib.sha256(script_file.read_bytes()).hexdigest(),
+                expected_sha,
+                f"Pinned SHA-256 drift for WASI subset script: {rel}",
+            )
+        self.assertGreaterEqual(len(wasi_subset_mod.PINNED_WASI_HELPERS), 1)
+        for rel_helper, expected_helper_sha in wasi_subset_mod.PINNED_WASI_HELPERS:
+            helper_file = repo_root / rel_helper
+            self.assertTrue(helper_file.is_file(), f"Missing WASI helper module: {rel_helper}")
+            self.assertEqual(
+                hashlib.sha256(helper_file.read_bytes()).hexdigest(),
+                expected_helper_sha,
+                f"Pinned SHA-256 drift for WASI helper module: {rel_helper}",
+            )
+        wasi_src = wasi_subset_path.read_text(encoding="utf-8")
+        self.assertIn('"qjs_wasm_sha256"', wasi_src)
+        self.assertIn('"corpus_sha256"', wasi_src)
+        self.assertIn('"sha256": script_sha256', wasi_src)
+        self.assertIn("qjs-cli-build-receipt.json", wasi_src)
+        self.assertIn("WriteCliBuildReceipt.cmake", cmake_src)
+        self.assertIn("qjs_cli_backend_probe", cmake_src)
+        self.assertIn("target_compile_options(qjs_cli_backend_probe PRIVATE -fno-lto)", cmake_src)
+        self.assertIn('PROPERTY LINK_DEPENDS "$<TARGET_OBJECTS:qjs_cli_backend_probe>"', cmake_src)
+        self.assertIn("verify_wasi_ubsan_subset.py", ci_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            # Negative control A: PORTABLE + UBSan OFF link-time receipt must be rejected.
+            plain_bld = troot / "plain"
+            plain_bld.mkdir()
+            plain_wasm = plain_bld / "qjs"
+            plain_raw = b"\x00asm\x01\x00\x00\x00plain"
+            plain_wasm.write_bytes(plain_raw)
+            (plain_bld / "qjs-cli-build-receipt.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "qjs_sha256": hashlib.sha256(plain_raw).hexdigest(),
+                        "qjs_bytes": len(plain_raw),
+                        "backend": "PORTABLE",
+                        "sanitizer": "none",
+                        "hybrid_gc": False,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_plain = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wasi_subset_path),
+                    "--repo-root",
+                    str(repo_root),
+                    "--wasmtime",
+                    "wasmtime",
+                    "--qjs-wasm",
+                    str(plain_wasm),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_plain.returncode, 0)
+            self.assertIn("backend_mismatch", p_plain.stderr)
+
+            # Negative control B: WASM32_TURBO + UBSan OFF receipt (e.g. stale pre-relink) must fail.
+            noubsan_bld = troot / "noubsan"
+            noubsan_bld.mkdir()
+            noubsan_wasm = noubsan_bld / "qjs"
+            noubsan_raw = b"\x00asm\x01\x00\x00\x00noubsan"
+            noubsan_wasm.write_bytes(noubsan_raw)
+            (noubsan_bld / "qjs-cli-build-receipt.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "qjs_sha256": hashlib.sha256(noubsan_raw).hexdigest(),
+                        "qjs_bytes": len(noubsan_raw),
+                        "backend": "WASM32_TURBO",
+                        "sanitizer": "none",
+                        "hybrid_gc": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_noubsan = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wasi_subset_path),
+                    "--repo-root",
+                    str(repo_root),
+                    "--wasmtime",
+                    "wasmtime",
+                    "--qjs-wasm",
+                    str(noubsan_wasm),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_noubsan.returncode, 0)
+            self.assertIn("sanitizer_mismatch", p_noubsan.stderr)
+
+            # Negative control C: Binary swapped after link-time receipt -> qjs_sha256_mismatch.
+            swap_bld = troot / "swap"
+            swap_bld.mkdir()
+            swap_wasm = swap_bld / "qjs"
+            swap_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00swapped")
+            (swap_bld / "qjs-cli-build-receipt.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "qjs_sha256": "0" * 64,
+                        "qjs_bytes": 16,
+                        "backend": "WASM32_TURBO",
+                        "sanitizer": "ubsan-trap",
+                        "hybrid_gc": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_swap = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wasi_subset_path),
+                    "--repo-root",
+                    str(repo_root),
+                    "--wasmtime",
+                    "wasmtime",
+                    "--qjs-wasm",
+                    str(swap_wasm),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_swap.returncode, 0)
+            self.assertIn("qjs_sha256_mismatch", p_swap.stderr)
+
+            # Negative control D: Valid receipt + tampered shared helper tests/assert.js MUST fail.
+            good_bld = troot / "good"
+            good_bld.mkdir()
+            good_wasm = good_bld / "qjs"
+            good_raw = b"\x00asm\x01\x00\x00\x00stripped-release-ok"
+            good_wasm.write_bytes(good_raw)
+            (good_bld / "qjs-cli-build-receipt.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "qjs_sha256": hashlib.sha256(good_raw).hexdigest(),
+                        "qjs_bytes": len(good_raw),
+                        "backend": "WASM32_TURBO",
+                        "sanitizer": "ubsan-trap",
+                        "hybrid_gc": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tampered_repo = troot / "repo"
+            (tampered_repo / "tests").mkdir(parents=True)
+            (tampered_repo / "tests" / "assert.js").write_text(
+                "export function assert() {}\n", encoding="utf-8"
+            )
+            p_helper = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(wasi_subset_path),
+                    "--repo-root",
+                    str(tampered_repo),
+                    "--wasmtime",
+                    "wasmtime",
+                    "--qjs-wasm",
+                    str(good_wasm),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_helper.returncode, 0)
+            self.assertIn("helper_sha256_mismatch", p_helper.stderr)
+
+        # P2 macOS arm64 compile-option gate must reject -fsanitize=address by default and allow it
+        # only when QJS_SANITIZE_NATIVE_VM=1 (while still rejecting -fsanitize=thread).
+        macos_check = (
+            repo_root / "vm" / "cmake" / "arm64" / "macos" / "check-c-compile-options.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("QJS_SANITIZE_NATIVE_VM", macos_check)
+        self.assertIn(
+            "-fsanitize=address | -fsanitize=undefined | -fsanitize=address,undefined", macos_check
+        )
 
 
 if __name__ == "__main__":

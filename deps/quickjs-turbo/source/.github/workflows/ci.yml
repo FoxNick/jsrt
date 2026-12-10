@@ -57,6 +57,7 @@ jobs:
           set -euo pipefail
           python -B vm/tests/common/test_format_contract.py
           python -B vm/tests/common/test_arch_boundaries.py
+          python -B vm/tests/common/test_debugger_overlay_contract.py --source-root vm
           python -B vm/tests/common/validate_layout.py --require-native
           python -B vm/tests/common/test_property_ic_generator.py
           python -B vm/tests/common/test_c_source_match.py
@@ -66,7 +67,10 @@ jobs:
           python -B vm/tests/x86/linux/test_elf_machine_x86.py
           python -B vm/tests/arm64/test_elf_machine_arm64.py
           python -B vm/tests/x86/macos/test_macho_x86.py
+          python -B vm/tests/arm64/test_macho_arm64.py
           python -B vm/ci/release_version.py
+          python -B vm/ci/generate_readme_charts.py --check
+          python -B vm/ci/check_release_peers.py
           python -B vm/ci/test_ci_helpers.py
 
   linux-x86_64:
@@ -89,6 +93,7 @@ jobs:
           set -euo pipefail
           CC=gcc-13 CXX=g++-13 QJS_BUILD_JOBS=4 \
             bash vm/tools/x86/linux/build/product-linux.sh build/linux-native out/sdk-linux-native
+          python3 -B vm/ci/check_sdk_probes.py --build build/linux-native --sdk out/sdk-linux-native
           python3 -c 'import json; d = json.load(open("build/linux-native/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "LINUX_X86_64", d; print("Verified effective backend:", d["effective"])'
 
       - name: Verify C & C++11 SDK consumer
@@ -159,6 +164,7 @@ jobs:
           set -euo pipefail
           CC=gcc-13 CXX=g++-13 QJS_BUILD_JOBS=4 \
             bash vm/tools/arm64/build/product-linux-aarch64.sh build/arm64-native out/sdk-arm64-native
+          python3 -B vm/ci/check_sdk_probes.py --build build/arm64-native --sdk out/sdk-arm64-native
           python3 -c 'import json; d = json.load(open("build/arm64-native/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "LINUX_AARCH64", d; print("Verified effective backend:", d["effective"])'
 
       - name: Verify ARM64 C & C++11 SDK consumer
@@ -171,6 +177,16 @@ jobs:
           cmake --build build/consumer-arm64 --parallel 4
           ctest --test-dir build/consumer-arm64 --output-on-failure
 
+      - name: Check instrumented ARM64 bytecode reservations
+        run: |
+          CC=gcc-13 cmake -S vm -B build/arm64-instrumented -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DQJS_FRAME_BACKEND=LINUX_AARCH64 \
+            -DQJS_AARCH64_VM_INSTRUMENT=ON -DQJS_PROPERTY_IC=ON -DQJS_FRAME_BUILD_TESTS=ON
+          cmake --build build/arm64-instrumented --parallel 4 --target aarch64-property-hints interpreter-test-compiler_memory
+          for name in aarch64-property-hints-oom-reserve aarch64-property-hints-oom-original compiler-memory-contracts own-bytecode-tail; do
+            ctest --test-dir build/arm64-instrumented --no-tests=error --output-on-failure -R "^interpreter-${name}$"
+          done
+
       - name: Build, CTest & verify PORTABLE + ABI checks
         shell: bash
         run: |
@@ -178,6 +194,38 @@ jobs:
           CC=gcc-13 CXX=g++-13 QJS_BUILD_JOBS=4 \
             bash vm/tools/arm64/build/product-linux-aarch64-portable.sh \
               build/arm64-portable out/sdk-arm64-portable
+
+  android-arm64:
+    name: Android arm64-v8a (NDK Clang native backend)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain & Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu cmake ninja-build python3
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27d
+          add-to-path: false
+
+      - name: Build, verify backend & AArch64 ELF (host-only)
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          QJS_BUILD_JOBS=4 \
+            bash vm/tools/arm64/build/product-android.sh \
+              build/android-arm64-native out/sdk-android-arm64-native
+          python3 -c 'import json; d = json.load(open("build/android-arm64-native/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "LINUX_AARCH64", d; print("Verified effective backend:", d["effective"])'
 
   windows-x86_64:
     name: Windows x86-64 (${{ matrix.label }})
@@ -297,6 +345,70 @@ jobs:
             if ('${{ matrix.runtime }}' -eq 'MT') {
               python -B vm/ci/verify_pe_imports.py --allow KERNEL32.dll "$buildDir/qjs.exe" "$buildDir/qjsc.exe"
               if ($LASTEXITCODE -ne 0) { throw "Static CRT PE import verification failed" }
+              python -B vm/ci/check_sdk_probes.py --tool dumpbin --build $buildDir --sdk $sdkDir
+              if ($LASTEXITCODE -ne 0) { throw "Test probe symbols in the SDK" }
+
+              & $cmake -S . -B build/msvc-mt-root-debug -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
+                -DCMAKE_BUILD_TYPE=Debug -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug `
+                -DQJS_FRAME_BACKEND=WIN_X86_64 -DQJS_PROPERTY_IC=ON -DQJS_FRAME_BUILD_TESTS=ON
+              if ($LASTEXITCODE -ne 0) { throw "Root Debug runtime configure failed" }
+              & $cmake --build build/msvc-mt-root-debug --parallel 4 --target qjs_exe interpreter-test-p0_p2_host
+              if ($LASTEXITCODE -ne 0) { throw "Root Debug host build failed" }
+              & $ctest --test-dir build/msvc-mt-root-debug --no-tests=error --output-on-failure -R '^interpreter-p0-p2-host$'
+              if ($LASTEXITCODE -ne 0) { throw "Debug host regression" }
+
+              # Verify root-build Debug pregen export records debug_build=ON, consumes cleanly,
+              # accepts legacy Debug manifests (omitting debug_build), and rejects Release mismatch.
+              python -B vm/tools/common/export-pregen.py --source vm --build build/msvc-mt-root-debug/vm --output out/pregen-root-debug
+              if ($LASTEXITCODE -ne 0) { throw "Root Debug pregen export failed" }
+              $dbgManifest = Get-Content out/pregen-root-debug/win_x86_64/PREGEN-MANIFEST.json -Raw | ConvertFrom-Json
+              if ($dbgManifest.debug_build -ne 'ON') { throw "Expected debug_build=ON for root Debug pregen, got $($dbgManifest.debug_build)" }
+              & $cmake -S vm -B build/msvc-mt-pregen-debug -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
+                -DCMAKE_BUILD_TYPE=Debug -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug `
+                -DQJS_FRAME_BACKEND=WIN_X86_64 -DQJS_PROPERTY_IC=ON `
+                -DQJS_USE_PREGEN_ASM=ON "-DQJS_PREGEN_DIR=$PWD/out/pregen-root-debug"
+              if ($LASTEXITCODE -ne 0) { throw "Debug pregen consume configure failed" }
+              & $cmake --build build/msvc-mt-pregen-debug --parallel 4 --target qjs_exe
+              if ($LASTEXITCODE -ne 0) { throw "Debug pregen consume build failed" }
+              $dbgOut = (& build/msvc-mt-pregen-debug/qjs.exe -e "print(20+22)").Trim()
+              if ($LASTEXITCODE -ne 0 -or $dbgOut -ne '42') { throw "Debug pregen CLI failed: $dbgOut" }
+
+              Copy-Item -Recurse out/pregen-root-debug out/pregen-legacy-debug
+              python -c "import json, pathlib; p = pathlib.Path('out/pregen-legacy-debug/win_x86_64/PREGEN-MANIFEST.json'); d = json.loads(p.read_text(encoding='utf-8')); d.pop('debug_build', None); p.write_text(json.dumps(d, indent=2) + '\n', encoding='utf-8')"
+              if ($LASTEXITCODE -ne 0) { throw "Failed to strip debug_build for legacy Debug pregen test" }
+              & $cmake -S vm -B build/msvc-mt-pregen-legacy-debug -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
+                -DCMAKE_BUILD_TYPE=Debug -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug `
+                -DQJS_FRAME_BACKEND=WIN_X86_64 -DQJS_PROPERTY_IC=ON `
+                -DQJS_USE_PREGEN_ASM=ON "-DQJS_PREGEN_DIR=$PWD/out/pregen-legacy-debug"
+              if ($LASTEXITCODE -ne 0) { throw "Legacy Debug pregen consume configure failed" }
+              & $cmake --build build/msvc-mt-pregen-legacy-debug --parallel 4 --target qjs_exe
+              if ($LASTEXITCODE -ne 0) { throw "Legacy Debug pregen consume build failed" }
+              $legOut = (& build/msvc-mt-pregen-legacy-debug/qjs.exe -e "print(20+22)").Trim()
+              if ($LASTEXITCODE -ne 0 -or $legOut -ne '42') { throw "Legacy Debug pregen CLI failed: $legOut" }
+              & $cmake -S vm -B build/msvc-mt-pregen-legacy-rel-reject -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+                -DQJS_FRAME_BACKEND=WIN_X86_64 -DQJS_PROPERTY_IC=ON `
+                -DQJS_USE_PREGEN_ASM=ON "-DQJS_PREGEN_DIR=$PWD/out/pregen-legacy-debug"
+              if ($LASTEXITCODE -eq 0) { throw "Expected legacy Debug pregen to be rejected in Release build" }
+
+              # Verify legacy Release pregen manifest (omitting debug_build) infers OFF from verified 24 B layout.json
+              python -B vm/tools/common/export-pregen.py --source vm --build $buildDir --output out/pregen-release
+              if ($LASTEXITCODE -ne 0) { throw "Release pregen export failed" }
+              $relManifest = Get-Content out/pregen-release/win_x86_64/PREGEN-MANIFEST.json -Raw | ConvertFrom-Json
+              if ($relManifest.debug_build -ne 'OFF') { throw "Expected debug_build=OFF for Release pregen, got $($relManifest.debug_build)" }
+              Copy-Item -Recurse out/pregen-release out/pregen-legacy-release
+              python -c "import json, pathlib; p = pathlib.Path('out/pregen-legacy-release/win_x86_64/PREGEN-MANIFEST.json'); d = json.loads(p.read_text(encoding='utf-8')); d.pop('debug_build', None); p.write_text(json.dumps(d, indent=2) + '\n', encoding='utf-8')"
+              if ($LASTEXITCODE -ne 0) { throw "Failed to strip debug_build for legacy Release pregen test" }
+              & $cmake -S vm -B build/msvc-mt-pregen-legacy-release -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" `
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+                -DQJS_FRAME_BACKEND=WIN_X86_64 -DQJS_PROPERTY_IC=ON `
+                -DQJS_USE_PREGEN_ASM=ON "-DQJS_PREGEN_DIR=$PWD/out/pregen-legacy-release" `
+                -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON
+              if ($LASTEXITCODE -ne 0) { throw "Legacy Release pregen consume configure failed" }
+              & $cmake --build build/msvc-mt-pregen-legacy-release --parallel 4 --target qjs_exe
+              if ($LASTEXITCODE -ne 0) { throw "Legacy Release pregen consume build failed" }
+              $legRelOut = (& build/msvc-mt-pregen-legacy-release/qjs.exe -e "print(20+22)").Trim()
+              if ($LASTEXITCODE -ne 0 -or $legRelOut -ne '42') { throw "Legacy Release pregen CLI failed: $legRelOut" }
 
               $libSdk = "$PWD/out/sdk-msvc-mt-libonly"
               & $cmake -S vm -B build/msvc-mt-libonly -G Ninja `
@@ -324,6 +436,8 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release `
               "-DCMAKE_PREFIX_PATH=$sdkDir"
             if ($LASTEXITCODE -ne 0) { throw "MinGW consumer configure failed" }
+            python -B vm/ci/check_sdk_probes.py --build $buildDir --sdk $sdkDir
+            if ($LASTEXITCODE -ne 0) { throw "Test probe symbols in the SDK" }
             & $cmake --build build/consumer-mingw --parallel 4
             if ($LASTEXITCODE -ne 0) { throw "MinGW consumer build failed" }
             & $ctest --test-dir build/consumer-mingw --no-tests=error --output-on-failure
@@ -346,26 +460,19 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "MinGW shared build failed" }
             & $ctest --test-dir build/mingw-shared --no-tests=error --output-on-failure --parallel 4
             if ($LASTEXITCODE -ne 0) { throw "MinGW shared CTest failed" }
+            & $cmake --install build/mingw-shared --prefix "$PWD/out/sdk-mingw-shared"
+            if ($LASTEXITCODE -ne 0) { throw "MinGW shared SDK install failed" }
+            python -B vm/ci/check_sdk_probes.py --build build/mingw-shared --sdk out/sdk-mingw-shared --shared
+            if ($LASTEXITCODE -ne 0) { throw "Test probe symbols in shared SDK" }
           }
 
   portable-sanitizers:
-    name: ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Linux ASan+UBSan
-            os: ubuntu-24.04
-            mode: asan-ubsan
-          - label: macOS Portable (+ ARM64 cross)
-            os: macos-15-intel
-            mode: macos
+    name: Linux ASan+UBSan
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
       - name: Build & CTest Linux ASan+UBSan
-        if: matrix.mode == 'asan-ubsan'
         shell: bash
         env:
           ASAN_OPTIONS: halt_on_error=1:allocator_may_return_null=1:detect_leaks=0
@@ -381,6 +488,8 @@ jobs:
             -DQJS_FRAME_BUILD_TESTS=ON \
             -DQJS_ENABLE_ASAN=ON \
             -DQJS_ENABLE_UBSAN=ON \
+            -DQJS_HYBRID_GC=ON \
+            -DQJS_ASAN_POISON_ARENA=ON \
             -DQJS_BACKPORT_CONTEXT_OOM=ON \
             -DQJS_FRAME_EXPERIMENTAL_COMPARE=ON \
             -DQJS_BACKPORT_COMPUTED_ASSIGN=ON \
@@ -392,64 +501,6 @@ jobs:
           python3 -c 'import json; d = json.load(open("build/asan/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d; print("Verified effective backend:", d["effective"])'
           cmake --build build/asan --parallel 4
           ctest --test-dir build/asan --output-on-failure --parallel 4
-
-      - name: Build, CTest & Consumer macOS Portable (+ ARM64 cross-compile)
-        if: matrix.mode == 'macos'
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v ninja >/dev/null 2>&1 || brew install ninja
-          cmake -S vm -B build/macos-portable -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DQJS_FRAME_BACKEND=PORTABLE \
-            -DQJS_FRAME_BUILD_TESTS=ON \
-            -DQJS_BACKPORT_CONTEXT_OOM=ON \
-            -DQJS_FRAME_EXPERIMENTAL_COMPARE=ON \
-            -DQJS_BACKPORT_COMPUTED_ASSIGN=ON \
-            -DQJS_BACKPORT_VALUE64_INIT=ON \
-            -DQJS_BACKPORT_MIXED_NUMBERS=ON \
-            -DQJS_BACKPORT_MAP_POINTER_HASH=ON \
-            -DQJS_PROPERTY_IC=ON \
-            -DQJS_BACKPORT_PORTABLE_REGEXP=ON \
-            -DCMAKE_INSTALL_PREFIX="$PWD/out/sdk-macos"
-          python3 -c 'import json; d = json.load(open("build/macos-portable/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d; print("Verified effective backend:", d["effective"])'
-          cmake --build build/macos-portable --parallel 4
-          ctest --test-dir build/macos-portable --output-on-failure --parallel 4
-          cmake --install build/macos-portable
-          cmake -S vm/tests/common/consumer -B build/consumer-macos -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$PWD/out/sdk-macos"
-          cmake --build build/consumer-macos --parallel 4
-          ctest --test-dir build/consumer-macos --output-on-failure
-
-          # Cross-compile & verify Apple Silicon (arm64) Mach-O PORTABLE SDK + consumer link
-          cmake -S vm -B build/macos-arm64 -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DQJS_FRAME_BACKEND=PORTABLE \
-            -DQJS_FRAME_BUILD_TESTS=OFF \
-            -DQJS_BACKPORT_CONTEXT_OOM=ON \
-            -DQJS_FRAME_EXPERIMENTAL_COMPARE=ON \
-            -DQJS_BACKPORT_COMPUTED_ASSIGN=ON \
-            -DQJS_BACKPORT_VALUE64_INIT=ON \
-            -DQJS_BACKPORT_MIXED_NUMBERS=ON \
-            -DQJS_BACKPORT_MAP_POINTER_HASH=ON \
-            -DQJS_PROPERTY_IC=ON \
-            -DQJS_BACKPORT_PORTABLE_REGEXP=ON \
-            -DCMAKE_INSTALL_PREFIX="$PWD/out/sdk-macos-arm64"
-          cmake --build build/macos-arm64 --parallel 4
-          cmake --install build/macos-arm64
-          for artifact in out/sdk-macos-arm64/bin/qjs out/sdk-macos-arm64/bin/qjsc out/sdk-macos-arm64/lib/libqjs.a; do
-            archs="$(lipo -archs "${artifact}")"
-            test "${archs}" = "arm64" || { echo "Expected arm64 for ${artifact}, got ${archs}" >&2; exit 1; }
-          done
-          cmake -S vm/tests/common/consumer -B build/consumer-macos-arm64 -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DCMAKE_PREFIX_PATH="$PWD/out/sdk-macos-arm64"
-          cmake --build build/consumer-macos-arm64 --parallel 4
 
   macos-x86_64:
     name: macOS x86-64 (MACOS_X86_64 + SDK)
@@ -466,9 +517,579 @@ jobs:
             bash vm/tools/x86/macos/build/product-macos.sh \
               build/macos-x86_64-native \
               out/sdk-macos-x86_64
+          python3 -B vm/ci/check_sdk_probes.py --build build/macos-x86_64-native --sdk out/sdk-macos-x86_64
           python3 -c 'import json; d = json.load(open("build/macos-x86_64-native/BUILD.json", encoding="utf-8")); assert d["backend"] == "MACOS_X86_64" and d["wx_clean"] and d["PIE"] and d["nonexec_stack"], d; print("Verified MACOS_X86_64 BUILD.json")'
           cmake -S vm/tests/common/consumer -B build/consumer-macos-x86_64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/out/sdk-macos-x86_64"
           cmake --build build/consumer-macos-x86_64 --parallel 4
           ctest --test-dir build/consumer-macos-x86_64 --output-on-failure
+
+      - name: Verify cross-compiled MACOS_ARM64 slice via AUTO
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S vm -B build/macos-x64-cross-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=ON \
+            -DCMAKE_INSTALL_PREFIX="$PWD/out/sdk-macos-cross-arm64"
+          python3 -c 'import json; d = json.load(open("build/macos-x64-cross-arm64/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "MACOS_ARM64", d; print("Verified cross-arch AUTO backend:", d["effective"])'
+          cmake --build build/macos-x64-cross-arm64 --parallel 4
+          cmake --install build/macos-x64-cross-arm64
+          test "$(lipo -archs out/sdk-macos-cross-arm64/lib/libqjs.a)" = "arm64"
+
+      - name: Run macOS x86-64 merge gate (headers, conditional iface, 21*2==42)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B vm/tools/common/export-pregen.py \
+            --source vm \
+            --build build/macos-x86_64-native \
+            --output out/pregen-macos-x86_64
+          python3 -B vm/ci/check_macos_merge_gate.py \
+            --source vm \
+            --arch x86_64 \
+            --backend MACOS_X86_64 \
+            --pregen out/pregen-macos-x86_64 \
+            --run-consumer
+
+  macos-arm64:
+    name: macOS ARM64 & Apple Targets (MACOS_ARM64 + MACOS_X86_64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build, CTest & install MACOS_ARM64 native SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          QJS_BUILD_JOBS=4 \
+            bash vm/tools/arm64/build/product-macos-arm64.sh \
+              build/macos-arm64-native \
+              out/sdk-macos-arm64
+          python3 -B vm/ci/check_sdk_probes.py --build build/macos-arm64-native --sdk out/sdk-macos-arm64
+          python3 -c 'import json; d = json.load(open("build/macos-arm64-native/BUILD.json", encoding="utf-8")); assert d["backend"] == "MACOS_ARM64" and d["wx_clean"] and d["PIE"] and d["nonexec_stack"], d; print("Verified MACOS_ARM64 BUILD.json")'
+          cmake -S vm/tests/common/consumer -B build/consumer-macos-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/out/sdk-macos-arm64"
+          cmake --build build/consumer-macos-arm64 --parallel 4
+          ctest --test-dir build/consumer-macos-arm64 --output-on-failure
+
+      - name: Verify Python-free pregen bundle on MACOS_ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B vm/tools/common/export-pregen.py \
+            --source vm \
+            --build build/macos-arm64-native \
+            --output out/pregen-macos-arm64
+          cmake -S vm -B build/macos-arm64-pregen -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_FRAME_BACKEND=MACOS_ARM64 \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-arm64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_FRAME_BUILD_TESTS=ON
+          cmake --build build/macos-arm64-pregen --parallel 4
+          ctest --test-dir build/macos-arm64-pregen --no-tests=error --output-on-failure --parallel 4
+
+      - name: Verify cross-arch macOS x86_64 & iOS/iPadOS native AUTO targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_apple_target() {
+            local slug="$1" sys_name="$2" sysroot="$3" arch="$4" deploy="$5" expected="$6"
+            local bdir="build/apple-${slug}"
+            local extra=()
+            if [[ -n "$sys_name" ]]; then extra+=("-DCMAKE_SYSTEM_NAME=${sys_name}"); fi
+            if [[ -n "$sysroot" ]]; then extra+=("-DCMAKE_OSX_SYSROOT=${sysroot}"); fi
+            cmake -S vm -B "$bdir" -G Ninja \
+              ${extra[@]+"${extra[@]}"} \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="$arch" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET="$deploy" \
+              -DQJS_FRAME_BACKEND=AUTO \
+              -DQJS_PROPERTY_IC=ON \
+              -DQJS_BUILD_CLI=OFF \
+              -DQJS_ENABLE_INSTALL=OFF
+            python3 -c 'import json,sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["effective"] == sys.argv[2], d; print("Verified", sys.argv[3], "->", d["effective"])' \
+              "${bdir}/interpreter-backend.json" "$expected" "$slug"
+            cmake --build "$bdir" --parallel 4 --target qjs
+            test "$(lipo -archs "${bdir}/libqjs.a")" = "$arch"
+          }
+          check_apple_target macos-x86_64 "" "" x86_64 13.0 MACOS_X86_64
+          check_apple_target iphoneos-arm64 iOS iphoneos arm64 14.0 MACOS_ARM64
+          check_apple_target iphonesim-arm64 iOS iphonesimulator arm64 14.0 MACOS_ARM64
+          check_apple_target iphonesim-x86_64 iOS iphonesimulator x86_64 14.0 MACOS_X86_64
+          # Verify single-pass multi-arch AUTO cleanly falls back to PORTABLE
+          cmake -S vm -B build/macos-multiarch-portable -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/macos-multiarch-portable/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE" and "Multi-architecture Apple" in d["fallback_reason"], d; print("Verified multi-arch AUTO fallback:", d["effective"])'
+          # Verify Ninja Multi-Config pregen ABI gate for both MACOS_X86_64 and MACOS_ARM64
+          python3 -B vm/tools/common/export-pregen.py \
+            --source vm \
+            --build build/apple-macos-x86_64 \
+            --output out/pregen-macos-x86_64
+          # Multi-config default Debug+Release: AUTO falls back to PORTABLE, explicit MACOS_X86_64 rejects
+          cmake -S vm -B build/mc-x86-auto-debug -G "Ninja Multi-Config" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/mc-x86-auto-debug/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d'
+          cmake --build build/mc-x86-auto-debug --config Debug --parallel 4 --target qjs
+          if cmake -S vm -B build/mc-x86-bad -G "Ninja Multi-Config" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=MACOS_X86_64 \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF; then
+            echo "Expected explicit MACOS_X86_64 on Ninja Multi-Config with Debug to fail configure" >&2
+            exit 1
+          fi
+          cmake -S vm -B build/mc-x86-rel -G "Ninja Multi-Config" \
+            -DCMAKE_CONFIGURATION_TYPES=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/mc-x86-rel/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "MACOS_X86_64", d'
+          cmake --build build/mc-x86-rel --config Release --parallel 4 --target qjs
+          cmake -S vm -B build/mc-arm64-rel -G "Ninja Multi-Config" \
+            -DCMAKE_CONFIGURATION_TYPES=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-arm64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/mc-arm64-rel/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "MACOS_ARM64", d'
+          cmake --build build/mc-arm64-rel --config Release --parallel 4 --target qjs
+          cmake -S vm -B build/mc-arm64-auto-debug -G "Ninja Multi-Config" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-arm64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/mc-arm64-auto-debug/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d'
+          cmake --build build/mc-arm64-auto-debug --config Debug --parallel 4 --target qjs
+          # Single-config Ninja must ignore stray CMAKE_CONFIGURATION_TYPES=Release
+          cmake -S vm -B build/sc-arm64-debug-stray-mc -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CONFIGURATION_TYPES=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-arm64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/sc-arm64-debug-stray-mc/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d'
+          cmake -S vm -B build/sc-x86-debug-stray-mc-auto -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CONFIGURATION_TYPES=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/sc-x86-debug-stray-mc-auto/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d'
+          if cmake -S vm -B build/sc-x86-debug-stray-mc -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CONFIGURATION_TYPES=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=MACOS_X86_64 \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF; then
+            echo "Expected explicit MACOS_X86_64 single-config Ninja Debug with stray CMAKE_CONFIGURATION_TYPES=Release to fail configure" >&2
+            exit 1
+          fi
+          # Multi-config RelWithDebInfo must verify effective -DNDEBUG (AUTO falls back, explicit rejects)
+          cmake -S vm -B build/mc-x86-rwdi-no-ndebug-auto -G "Ninja Multi-Config" \
+            -DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/mc-x86-rwdi-no-ndebug-auto/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d'
+          if cmake -S vm -B build/mc-x86-rwdi-no-ndebug -G "Ninja Multi-Config" \
+            -DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=MACOS_X86_64 \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF; then
+            echo "Expected explicit MACOS_X86_64 RelWithDebInfo without -DNDEBUG to fail configure" >&2
+            exit 1
+          fi
+          cmake -S vm -B build/mc-x86-rwdi-with-ndebug -G "Ninja Multi-Config" \
+            -DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-macos-x86_64" \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/mc-x86-rwdi-with-ndebug/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "MACOS_X86_64", d'
+          cmake --build build/mc-x86-rwdi-with-ndebug --config RelWithDebInfo --parallel 4 --target qjs
+
+      - name: Run macOS ARM64 & cross-x86-64 merge gate (headers, cond iface, 21*2==42, XCFramework)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B vm/ci/check_macos_merge_gate.py \
+            --source vm \
+            --arch arm64 \
+            --backend MACOS_ARM64 \
+            --pregen out/pregen-macos-arm64 \
+            --run-consumer \
+            --check-xcframework
+          python3 -B vm/ci/check_macos_merge_gate.py \
+            --source vm \
+            --arch x86_64 \
+            --backend MACOS_X86_64 \
+            --pregen out/pregen-macos-x86_64
+
+  android-ndk:
+    name: Android NDK (ANDROID_ARM64 + Multi-ABI PORTABLE)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Ninja & QEMU user-mode emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build qemu-user
+
+      - name: Build & verify Android NDK API 29 (4 ABIs, Debugger ON, Pregen, JNI .so & QEMU)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          test -d "${NDK_DIR}" || { echo "Android NDK not found on runner" >&2; exit 1; }
+          echo "Using Android NDK: ${NDK_DIR}"
+          python3 -B vm/ci/build_android_ndk.py \
+            --ndk "${NDK_DIR}" \
+            --build build/android-api29-on \
+            --out out/sdk-android-api29-on \
+            --abis arm64-v8a,armeabi-v7a,x86_64,x86 \
+            --api 29 \
+            --debugger ON \
+            --build-cli \
+            --build-static-bench-cli \
+            --build-tests \
+            --export-pregen \
+            --verify-pregen \
+            --verify-consumer \
+            --verify-elf \
+            --verify-qemu \
+            --jobs 4
+
+      - name: Verify API 21 emutls (ANDROID_ARM64) & BUILD_SHARED_LIBS=ON fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          python3 -B vm/ci/build_android_ndk.py \
+            --ndk "${NDK_DIR}" \
+            --build build/android-api21-off \
+            --out out/sdk-android-api21-off \
+            --abis arm64-v8a \
+            --api 21 \
+            --debugger OFF \
+            --verify-consumer \
+            --verify-elf \
+            --jobs 4
+
+          cmake -S vm -B build/android-shared-fallback -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/android-shared-fallback/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d; print("Verified shared AUTO fallback:", d["effective"])'
+          cmake --build build/android-shared-fallback --parallel 4 --target qjs
+          READELF="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "${READELF}" -lW build/android-shared-fallback/libqjs.so | grep -E 'LOAD.*0x4000'
+
+          # Verify AUTO fallback on Debug layout and QJS_PROPERTY_IC=OFF (both source and Pregen+Debugger CLI), plus explicit ANDROID_ARM64 rejection
+          cmake -S vm -B build/android-debug-fallback -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_DEBUGGER=ON \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/sdk-android-api29-on/pregen" \
+            -DQJS_BUILD_CLI=ON \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/android-debug-fallback/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d; print("Verified Debug Pregen+Debugger AUTO fallback:", d["effective"])'
+          cmake --build build/android-debug-fallback --parallel 4 --target qjs_exe
+
+          cmake -S vm -B build/android-noic-fallback -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_FRAME_BACKEND=AUTO \
+            -DQJS_PROPERTY_IC=OFF \
+            -DQJS_DEBUGGER=ON \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/sdk-android-api29-on/pregen" \
+            -DQJS_BUILD_CLI=ON \
+            -DQJS_ENABLE_INSTALL=OFF
+          python3 -c 'import json; d = json.load(open("build/android-noic-fallback/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "PORTABLE", d; print("Verified no-IC Pregen+Debugger AUTO fallback:", d["effective"])'
+          cmake --build build/android-noic-fallback --parallel 4 --target qjs_exe
+
+          if cmake -S vm -B build/android-debug-explicit -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DCMAKE_BUILD_TYPE=Debug \
+            -DQJS_FRAME_BACKEND=ANDROID_ARM64 -DQJS_PROPERTY_IC=ON 2>&1; then
+            echo "Expected explicit ANDROID_ARM64 + Debug to fail at configure" >&2
+            exit 1
+          fi
+          if cmake -S vm -B build/android-noic-explicit -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_FRAME_BACKEND=ANDROID_ARM64 -DQJS_PROPERTY_IC=OFF 2>&1; then
+            echo "Expected explicit ANDROID_ARM64 + QJS_PROPERTY_IC=OFF to fail at configure" >&2
+            exit 1
+          fi
+
+          # Verify legacy Android Release pregen manifest (omitting debug_build) infers OFF from verified 24 B ABI header without Python
+          rm -rf out/pregen-android-legacy-release
+          cp -a out/sdk-android-api29-on/pregen out/pregen-android-legacy-release
+          python3 -c 'import json, pathlib; p = pathlib.Path("out/pregen-android-legacy-release/android_arm64/PREGEN-MANIFEST.json"); d = json.loads(p.read_text(encoding="utf-8")); d.pop("debug_build", None); p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")'
+          cmake -S vm -B build/android-pregen-legacy-release -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_FRAME_BACKEND=ANDROID_ARM64 \
+            -DQJS_PROPERTY_IC=ON \
+            -DQJS_DEBUGGER=ON \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-android-legacy-release" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON \
+            -DQJS_BUILD_CLI=ON \
+            -DQJS_ENABLE_INSTALL=OFF
+          cmake --build build/android-pregen-legacy-release --parallel 4 --target qjs_exe
+
+  wasm32-wasi:
+    name: WebAssembly 32-bit WASI (WASM32_TURBO + CTest + Pregen)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned WASI SDK 34, Wasmtime 48.0.11, Binaryen 134 & Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build xz-utils
+          TOOLS_DIR="$RUNNER_TEMP/wasm-tools"
+          mkdir -p "$TOOLS_DIR"
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C "$TOOLS_DIR"
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.11/wasmtime-v48.0.11-x86_64-linux.tar.xz \
+            | tar -xJ -C "$TOOLS_DIR"
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz \
+            | tar -xz -C "$TOOLS_DIR"
+          echo "WASI_SDK=$TOOLS_DIR/wasi-sdk-34.0-x86_64-linux" >> "$GITHUB_ENV"
+          echo "WASMTIME=$TOOLS_DIR/wasmtime-v48.0.11-x86_64-linux/wasmtime" >> "$GITHUB_ENV"
+          echo "WASM_DIS=$TOOLS_DIR/binaryen-version_134.a/bin/wasm-dis" >> "$GITHUB_ENV"
+
+      - name: Build WASM32_TURBO & run WASI CTest regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/wasi-tests -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DWASI_SDK_PREFIX="$WASI_SDK" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_BUILD_CLI=ON \
+            -DQJS_FRAME_BUILD_TESTS=ON \
+            -DCMAKE_CROSSCOMPILING_EMULATOR="$WASMTIME;--dir=/"
+          python3 -c 'import json; d = json.load(open("build/wasi-tests/vm/interpreter-backend.json", encoding="utf-8")); assert d["effective"] == "WASM32_TURBO", d; print("Verified effective backend:", d["effective"])'
+          cmake --build build/wasi-tests --parallel 4 --target \
+            qjs_exe lre-test function_source \
+            interpreter-test-wasm32_turbo interpreter-test-compiler_memory \
+            interpreter-test-fastpaths_oom \
+            stability-oom-sweep stability-soak-memory stability-fault-recovery \
+            stability-mt-runtime stability-bytecode-roundtrip \
+            stability-fuzz-bytecode-read stability-fuzz-regexp-json
+
+          FILTER='^(interpreter-wasm32-turbo|interpreter-p0-p2-opt|interpreter-keyed-async-fastpaths|interpreter-platform-fastpaths|interpreter-platform-fastpaths-script|interpreter-platform-fastpaths-c|interpreter-fastpaths-oom|interpreter-compiler-memory-contracts|interpreter-compiler-memory|upstream-lre|upstream-function-source|upstream-wasi-stack-limit|upstream-wasi-language|upstream-wasi-closure|upstream-wasi-loop|upstream-wasi-bigint|upstream-wasi-base64|upstream-wasi-domexception|upstream-wasi-queue-microtask|stability-oom-sweep|stability-soak-memory|stability-fault-recovery|stability-mt-runtime|stability-bytecode-roundtrip|stability-fuzz-bytecode-read|stability-fuzz-regexp-json)$'
+          ctest --test-dir build/wasi-tests/vm -N -R "$FILTER" | python3 -c '
+          import re, sys
+          names = set(re.findall(r"Test\s+#\d+:\s+(\S+)", sys.stdin.read()))
+          expected = {
+              "interpreter-wasm32-turbo",
+              "interpreter-p0-p2-opt",
+              "interpreter-keyed-async-fastpaths",
+              "interpreter-platform-fastpaths",
+              "interpreter-platform-fastpaths-script",
+              "interpreter-platform-fastpaths-c",
+              "interpreter-fastpaths-oom",
+              "interpreter-compiler-memory-contracts",
+              "interpreter-compiler-memory",
+              "upstream-lre",
+              "upstream-function-source",
+              "upstream-wasi-stack-limit",
+              "upstream-wasi-language",
+              "upstream-wasi-closure",
+              "upstream-wasi-loop",
+              "upstream-wasi-bigint",
+              "upstream-wasi-base64",
+              "upstream-wasi-domexception",
+              "upstream-wasi-queue-microtask",
+              "stability-oom-sweep",
+              "stability-soak-memory",
+              "stability-fault-recovery",
+              "stability-mt-runtime",
+              "stability-bytecode-roundtrip",
+              "stability-fuzz-bytecode-read",
+              "stability-fuzz-regexp-json",
+          }
+          assert expected.issubset(names), f"Missing CTest registrations: {sorted(expected - names)} (saw {sorted(names)})"
+          print(f"Verified all {len(expected)} WASI CTest targets registered:", sorted(expected))
+          '
+          ctest --test-dir build/wasi-tests/vm --no-tests=error --output-on-failure -R "$FILTER"
+
+          # Verify P0-P2 JS regression with Property IC disabled
+          "$WASMTIME" --env QJS_DISABLE_PROPERTY_IC=1 --dir="$PWD" \
+            build/wasi-tests/vm/qjs "$PWD/vm/tests/common/test_vm_interp_p0_p2.js"
+
+          # Verify 0 shadow-stack pointer refs in qjs_wasm_hot_loop
+          "$WASM_DIS" build/wasi-tests/vm/qjs -o "$RUNNER_TEMP/qjs.wat"
+          python3 - "$RUNNER_TEMP/qjs.wat" << 'PY'
+          import re, sys
+          wat = open(sys.argv[1], encoding="utf-8").read()
+          m = re.search(r"\(func \$qjs_wasm_hot_loop\b.*?(?=\n \(func |\n \(export |\Z)", wat, re.S)
+          assert m, "qjs_wasm_hot_loop not found in WAT"
+          sp_refs = m.group(0).count("$__stack_pointer")
+          assert sp_refs == 0, f"Expected 0 $__stack_pointer refs, got {sp_refs}"
+          print("Verified qjs_wasm_hot_loop: 0 $__stack_pointer refs")
+          PY
+
+      - name: Verify zero-Python Pregen, C-macro downgrade & atomics build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/wasi-rel -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DWASI_SDK_PREFIX="$WASI_SDK" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_BUILD_CLI=ON
+          cmake --build build/wasi-rel --parallel 4 --target qjs_exe
+
+          python3 -B vm/tools/common/export-pregen.py \
+            --source vm --build build/wasi-rel/vm --output out/pregen-wasi
+
+          cmake -S . -B build/wasi-pregen -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DWASI_SDK_PREFIX="$WASI_SDK" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_BUILD_CLI=ON \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-wasi" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON
+          cmake --build build/wasi-pregen --parallel 4 --target qjs_exe
+          cmp -s build/wasi-rel/vm/qjs build/wasi-pregen/vm/qjs
+          echo "Verified byte-identical source vs zero-Python Pregen CLI"
+
+          # Verify Debug consumer rejects Release Pregen bundle
+          if cmake -S . -B build/wasi-pregen-debug-reject -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DWASI_SDK_PREFIX="$WASI_SDK" \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQJS_BUILD_CLI=OFF \
+            -DQJS_USE_PREGEN_ASM=ON \
+            -DQJS_PREGEN_DIR="$PWD/out/pregen-wasi" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON 2>&1; then
+            echo "Expected Release Pregen bundle to be rejected in Debug build" >&2
+            exit 1
+          fi
+
+          # Verify C-macro downgrade on source build & truthful QJS_GetTurboInfo()
+          cmake -S . -B build/wasi-tailcall0 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DWASI_SDK_PREFIX="$WASI_SDK" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_BUILD_CLI=ON \
+            -DQJS_FRAME_BUILD_TESTS=ON \
+            -DCMAKE_C_FLAGS="-DQJS_WASM_TAILCALL=0" \
+            -DCMAKE_CROSSCOMPILING_EMULATOR="$WASMTIME;--dir=/"
+          cmake --build build/wasi-tailcall0 --parallel 4 --target qjs_exe interpreter-test-wasm32_turbo
+          ctest --test-dir build/wasi-tailcall0/vm --no-tests=error --output-on-failure -V -R '^interpreter-wasm32-turbo$'
+          "$WASM_DIS" build/wasi-tailcall0/vm/interpreter-test-wasm32_turbo -o "$RUNNER_TEMP/tailcall0.wat"
+          test "$(grep -c qjs_wasm_hot_loop "$RUNNER_TEMP/tailcall0.wat" || true)" -eq 0
+          if python3 -B vm/ci/verify_wasi_ubsan_subset.py \
+            --repo-root "$PWD" \
+            --wasmtime "$WASMTIME" \
+            --build-dir build/wasi-tailcall0/vm \
+            --qjs-wasm build/wasi-tailcall0/vm/qjs \
+            --require-sanitizer any; then
+            echo "Expected C-macro fallback CLI (-DQJS_WASM_TAILCALL=0) to be rejected when requesting WASM32_TURBO receipt" >&2
+            exit 1
+          fi
+
+          # Verify WASI atomics + atomic cold profiler compilation
+          cmake -S . -B build/wasi-atomics -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DWASI_SDK_PREFIX="$WASI_SDK" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQJS_BUILD_CLI=OFF \
+            -DCMAKE_C_FLAGS="-matomics -mbulk-memory -DQJS_WASM_PROFILE_COLD=1"
+          cmake --build build/wasi-atomics --parallel 4 --target qjs

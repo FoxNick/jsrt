@@ -84,6 +84,8 @@
   "linux-screen": "x86/linux/screen.py",
   "linux-test262": "x86/linux/check-test262.py",
   "linux-selected": "common/bench/linux-selected.py",
+  "linux-peers": "common/bench/linux-peers.py",
+  "linux-build-peers": "common/bench/linux-build-peers.py",
   "linux-check-shared": "x86/linux/check-shared.py",
   "linux-prepare-native": "x86/linux/prepare-native.py",
   "linux-record-native": "x86/linux/record-native.py",
@@ -179,5 +181,8 @@
   "slow-direct-c": "common/c_extract/slow_direct_c.py",
   "varargs-c": "common/c_extract/varargs_c.py",
   "coff-probe": "x86/common/coff_probe.py",
-  "x86-build-tools": "x86/common/build_tools.py"
+  "x86-build-tools": "x86/common/build_tools.py",
+  "bench-unified": "common/bench/run_bench.py",
+  "wasm32-bench": "wasm/bench_wasm32.py",
+  "wasm32-prepare": "wasm/prepare_wasm32.py"
 }

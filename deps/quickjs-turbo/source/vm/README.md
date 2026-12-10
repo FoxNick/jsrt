@@ -11,7 +11,7 @@ See the repository root [README](../README.md) for the project overview and embe
 
 ## Latest release measurement
 
-On Linux x86-64, turbo.7 scored **2,375.2** on V8-v7, **0.63% above Node v24.13.0 --jitless** and **1.64× Bellard QuickJS 2026-06-04**. Node led on JetStream-17 body time (115.78 vs 131.37 ms). [Four-platform release benchmarks](docs/benchmarks/turbo.7/BENCHMARK-turbo.7.md)
+On Linux x86-64 (`6508eeea`), `v0.17.0-turbo.11` scored **2,425.6** on V8-v7 (**+2.13% vs Node v24.13.0 --jitless**, **1.67× Bellard QuickJS 2026-06-04**, **2.03× Stock QuickJS-NG 0.17.0**), led Node `--jitless` on micro56 (**35.25** vs **38.45 ns/op**, **1.091×**), and cut JetStream-17 body time **1.92%** vs `turbo.10` (**124.74** vs **127.18 ms**). [Release SDKs (`v0.17.0-turbo.11`)](https://github.com/rowanellis-113/quickjs-turbo/releases/tag/v0.17.0-turbo.11) · [Release notes](docs/releases/v0.17.0-turbo.11.md) · [Eight-platform benchmarks](docs/benchmarks/turbo.11/BENCHMARK-turbo.11.md) · [Audit summary](docs/benchmarks/turbo.11/AUDIT-SUMMARY-turbo.11.md)
 
 ## Getting Started
 
@@ -21,16 +21,19 @@ ASM VM on supported platforms via `-DQJS_FRAME_BACKEND=AUTO`:
 
 - **Linux `x86-64`** (`LINUX_X86_64`, `glibc` & `musl`, GCC 13/14+, native ASM VM + CET-IBT `endbr64` CVM)
 - **macOS `x86-64`** (`MACOS_X86_64`, Apple Clang 15+, Mach-O ASM VM + CVM, full DWARF CFI + Clang `indirectbr` spill tuning)
+- **macOS `ARM64` & Apple Targets** (`MACOS_ARM64`, Apple Clang 14+, Mach-O `161`-opcode ASM VM + CVM + Tier-5 VA constructors, iOS/tvOS/visionOS XCFramework)
 - **Windows `x86-64`** (`WIN_X86_64`, MSVC / `clang-cl` + `ml64` with zero GNU binutils, or MinGW GCC 13+ with native PE TLS)
 - **Linux `ARM64`** (`LINUX_AARCH64`, `glibc` & `musl`, GCC 13/14+, `161` native opcodes + zero-spill AArch64 CVM + Tier-5 VA constructors)
-- **`PORTABLE` fallback**: auto-selected on macOS ARM64 *(cross-compiled and link-checked on Intel CI; Apple Silicon native runtime validation pending)*, shared builds, Sanitizers, and `FORCE_GC_AT_MALLOC`.
+- **Android `arm64-v8a`** (`ANDROID_ARM64`, Android NDK Clang + Bionic, PIC-safe TLS, zero `x18`, 16 KB ELF alignment, `161` native opcodes + CVM + Tier-5 VA constructors; `armeabi-v7a`/`x86_64`/`x86` auto-route to `PORTABLE` C + full Turbo overlays)
+- **WebAssembly `wasm32`** (`WASM32_TURBO`, `wasi-sdk` / Emscripten, zero-shadow-stack Hot-Core Split-Loop, 256 KiB BSS In-Loop Arena, zero-flag V8 TurboFan OSR, Python-free Pregen, and compile-time `PORTABLE` downgrade via `-DQJS_WASM_TAILCALL=OFF` or `-DQJS_WASM_TAILCALL=0`)
+- **`PORTABLE` fallback**: auto-selected on non-`arm64-v8a` Android ABIs, Debug builds without `-DNDEBUG`, single-pass universal/fat builds, shared builds, TSan/MSan (or ASan/UBSan without `-DQJS_SANITIZE_NATIVE_VM=ON`, except `WASM32_TURBO` UBSan-trap which stays native under `AUTO`), and `FORCE_GC_AT_MALLOC`. Native ASM VMs support ASan/UBSan + `QJS_ASAN_POISON_ARENA=ON` with `-DQJS_SANITIZE_NATIVE_VM=ON` (see [STABILITY-TESTING.md](docs/architecture/common/STABILITY-TESTING.md)).
 
 Embedders can link `quickjs-turbo::qjs` (with local host-LTO isolation and
 `add_subdirectory()` support), configure density/IC behavior via `quickjs-turbo.h`
 (`JS_PurgePropertyIC`), and export Python-free offline assembly bundles with
-`QJS_USE_PREGEN_ASM`. See [OPTIMIZATIONS.txt](docs/architecture/common/OPTIMIZATIONS.txt),
-[HYBRID-GC.txt](docs/architecture/common/HYBRID-GC.txt), and
-[ABI-AND-BASELINE-JIT.txt](docs/architecture/common/ABI-AND-BASELINE-JIT.txt).
+`QJS_USE_PREGEN_ASM`. See [OPTIMIZATIONS.md](docs/architecture/common/OPTIMIZATIONS.md),
+[HYBRID-GC.md](docs/architecture/common/HYBRID-GC.md), and
+[ABI-AND-BASELINE-JIT.md](docs/architecture/common/ABI-AND-BASELINE-JIT.md).
 
 ### Realm and RegExp compatibility
 
@@ -60,7 +63,7 @@ cmake -S vm -B build/win-msvc-mt -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSV
 cmake --build build/win-msvc-mt --parallel
 ```
 
-See [WIN-X86-64.txt](docs/architecture/x86/win64/WIN-X86-64.txt) for ABI, SEH unwind, `/MT` PE import checks, and benchmarks.
+See [WIN-X86-64.md](docs/architecture/x86/win64/WIN-X86-64.md) for ABI, SEH unwind, `/MT` PE import checks, and benchmarks.
 
 ### Linux x86-64 (`LINUX_X86_64`)
 
@@ -69,7 +72,7 @@ bash vm/tools/x86/linux/build/product-linux.sh build/linux-native out/sdk-linux-
 QJS_EXPERIMENT_ALLOCATOR=512 ./out/sdk-linux-native/bin/qjs -e 'print(1 + 2)'
 ```
 
-See [LINUX-PORT.txt](docs/architecture/x86/linux/LINUX-PORT.txt), [LINUX-RELEASE.txt](docs/architecture/x86/linux/LINUX-RELEASE.txt), and the [current Linux benchmark](docs/benchmarks/turbo.7/linux-x86_64.md).
+See [LINUX-PORT.md](docs/architecture/x86/linux/LINUX-PORT.md), [LINUX-RELEASE.md](docs/architecture/x86/linux/LINUX-RELEASE.md), and the [current Linux benchmark](docs/benchmarks/turbo.10/linux-x86_64.md).
 
 ### macOS x86-64 (`MACOS_X86_64`)
 
@@ -77,7 +80,19 @@ See [LINUX-PORT.txt](docs/architecture/x86/linux/LINUX-PORT.txt), [LINUX-RELEASE
 bash vm/tools/x86/macos/build/product-macos.sh build/macos-x86_64 out/sdk-macos-x86_64
 ```
 
-See [MACOS-X86-64.txt](docs/architecture/x86/macos/MACOS-X86-64.txt).
+See [MACOS-X86-64.md](docs/architecture/x86/macos/MACOS-X86-64.md) and [macos-x86_64.md](docs/benchmarks/turbo.10/macos-x86_64.md).
+
+### macOS ARM64 & Apple Targets (`MACOS_ARM64`)
+
+```sh
+# macOS Apple Silicon native ASM VM SDK:
+bash vm/tools/arm64/build/product-macos-arm64.sh build/macos-arm64 out/sdk-macos-arm64
+
+# Apple XCFramework (iOS + iOS Simulator + optional macOS ARM64):
+bash vm/tools/arm64/build/product-ios-arm64.sh build/apple-arm64 out/xcframework --with-macos
+```
+
+See [APPLE-CMAKE.md](docs/architecture/common/APPLE-CMAKE.md), [MACOS-ARM64-RELEASE.md](docs/architecture/arm64/MACOS-ARM64-RELEASE.md), and [macos-arm64.md](docs/benchmarks/turbo.10/macos-arm64.md).
 
 ### Linux ARM64 (`LINUX_AARCH64`)
 
@@ -87,12 +102,41 @@ bash vm/tools/arm64/build/product-linux-aarch64.sh build/arm64 out/sdk-arm64
 bash vm/tools/arm64/build/product-linux-aarch64-portable.sh build/arm64-c out/sdk-arm64-c
 ```
 
-See [LINUX-AARCH64-RELEASE.txt](docs/architecture/arm64/LINUX-AARCH64-RELEASE.txt) and [LINUX-AARCH64-HARDWARE.txt](docs/architecture/arm64/LINUX-AARCH64-HARDWARE.txt).
+See [LINUX-AARCH64-RELEASE.md](docs/architecture/arm64/LINUX-AARCH64-RELEASE.md) and [LINUX-AARCH64-HARDWARE.md](docs/architecture/arm64/LINUX-AARCH64-HARDWARE.md).
+
+### Android NDK (`ANDROID_ARM64` + Multi-ABI)
+
+```sh
+# Single-ABI arm64-v8a native ASM VM SDK:
+ANDROID_NDK_HOME=/path/to/android-ndk bash vm/tools/arm64/build/product-android-arm64.sh build/android-arm64 out/sdk-android-arm64
+
+# Multi-ABI SDK (arm64-v8a ANDROID_ARM64 + armeabi-v7a/x86_64 PORTABLE) + pregen & ELF/JNI verification:
+python3 -B vm/ci/build_android_ndk.py --ndk "$ANDROID_NDK_HOME" --build build/android-ndk --out out/sdk-android-ndk --abis arm64-v8a,armeabi-v7a,x86_64 --api 24 --export-pregen --verify-pregen --verify-consumer --verify-elf
+```
+
+See [ANDROID-NDK.md](docs/architecture/common/ANDROID-NDK.md) for Gradle/CMake integration, API 21–35+ TLS, 16 KB page alignment, and offline `QJS_USE_PREGEN_ASM=ON` builds.
+
+### WebAssembly `wasm32` (`WASM32_TURBO`, WASI & Emscripten)
+
+```sh
+# WASI Release CLI + libqjs.a (AUTO selects WASM32_TURBO):
+cmake -S . -B build/wasi -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" -DCMAKE_BUILD_TYPE=Release -DQJS_BUILD_CLI=ON
+cmake --build build/wasi --target qjs_exe --parallel
+
+# Compile-time downgrade to PORTABLE (CMake option or C macro for Pregen bundles):
+cmake -S . -B build/wasi-portable -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" -DCMAKE_BUILD_TYPE=Release -DQJS_WASM_TAILCALL=OFF
+# or with C preprocessor macro: -DCMAKE_C_FLAGS="-DQJS_WASM_TAILCALL=0"
+```
+
+See [WASM32-TURBO.md](docs/architecture/wasm/WASM32-TURBO.md) and [wasm32-wasi.md](docs/benchmarks/turbo.10/wasm32-wasi.md) for architecture, dual-runtime benchmarks (`80f3ca32`: `1.42×–1.47×` vs NG, `1.34×–1.43×` vs Bellard, `1.10×–1.16×` V8-v7 vs `PORTABLE`), binary size (`505.9 KiB` `-Oz`+gz, `+14.8 KiB` / `+3.0%` vs `PORTABLE`), and single-thread linear memory footprint (`+4` Wasm pages / `+0.25 MiB` fixed 256 KiB BSS arena vs `PORTABLE`; `0.6%–29.7%` below NG on 7/8 workloads).
 
 ## Documentation Index
 
-- [Product Baseline](docs/architecture/common/PRODUCT-BASELINE.txt) · [ABI & Baseline JIT](docs/architecture/common/ABI-AND-BASELINE-JIT.txt) · [Build & Embed Guide](docs/architecture/common/BUILDING.txt) · [Directory Layout](docs/architecture/common/DIRECTORY-LAYOUT.txt)
-- [Documentation Index](docs/architecture/common/README.txt) · [Formatting & Contracts](docs/architecture/common/FORMAT.txt) · [Upstream Manual](../docs/docs/intro.md)
+| Category | Guides |
+| --- | --- |
+| **Core Guides** | [Build & Embed](docs/architecture/common/BUILDING.md) · [CDP Inspector](docs/architecture/common/CDP-DEBUGGING.md) · [Apple CMake](docs/architecture/common/APPLE-CMAKE.md) · [Android NDK](docs/architecture/common/ANDROID-NDK.md) · [WASM32_TURBO](docs/architecture/wasm/WASM32-TURBO.md) · [Upstream Manual](../docs/docs/intro.md) |
+| **Architecture** | [Full Index](docs/architecture/common/README.md) · [Optimizations](docs/architecture/common/OPTIMIZATIONS.md) · [Hybrid GC](docs/architecture/common/HYBRID-GC.md) · [ABI & Baseline JIT](docs/architecture/common/ABI-AND-BASELINE-JIT.md) · [Directory Layout](docs/architecture/common/DIRECTORY-LAYOUT.md) |
+| **Quality & Baselines** | [Product Baseline](docs/architecture/common/PRODUCT-BASELINE.md) · [Optimization Fuzzing](docs/architecture/common/OPTIMIZATION-TESTS.md) · [Formatting & Contracts](docs/architecture/common/FORMAT.md) · [Engineering Policy](AGENTS.md) |
 
 ## Authors
 

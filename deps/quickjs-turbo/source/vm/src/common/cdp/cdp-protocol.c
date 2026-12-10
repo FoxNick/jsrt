@@ -55,9 +55,27 @@ double cdp_now_epoch_ms(void)
 #endif
 }
 
+void cdp_notify_signal_update(QJSCdpSession *s, QJSDebugSignal *new_sig)
+{
+    if (s && s->has_embedder_hooks && s->embedder_hooks.on_signal_update)
+        s->embedder_hooks.on_signal_update(new_sig, s->embedder_opaque);
+}
+
+void cdp_notify_sampling(QJSCdpSession *s, int active, uint32_t interval_us)
+{
+    if (s && s->has_embedder_hooks && s->embedder_hooks.on_sampling_change)
+        s->embedder_hooks.on_sampling_change(active, interval_us, s->embedder_opaque);
+}
+
+void cdp_notify_pause_state(QJSCdpSession *s, int is_paused)
+{
+    if (s && s->has_embedder_hooks && s->embedder_hooks.on_pause_state_change)
+        s->embedder_hooks.on_pause_state_change(s, is_paused, s->embedder_opaque);
+}
+
 void cdp_send_buf(QJSCdpSession *s, const CdpStrBuf *sb)
 {
-    if (!s || !s->send_fn || !sb || sb->err || !sb->data || sb->len == 0)
+    if (!s || s->output_aborted || !s->send_fn || !sb || sb->err || !sb->data || sb->len == 0)
         return;
     s->send_fn(sb->data, sb->len, s->opaque);
 }
@@ -195,6 +213,9 @@ static void cdp_emit_console_entry(QJSCdpSession *s, const CdpConsoleEntry *e)
     }
 
     if (!e->type)
+        return;
+
+    if (!(e->ctx ? e->ctx : s->ctx))
         return;
 
     if (s->runtime_enabled) {
@@ -822,12 +843,14 @@ static QJSDebugResumeAction cdp_on_pause(JSContext *ctx, const QJSDebugPauseInfo
 
     if (s->async_stack_depth > 0 && s->active_async_depth > 0) {
         uint64_t aid = s->active_async_stack[s->active_async_depth - 1];
-        uint32_t j;
-        for (j = 0; j < CDP_ASYNC_RING_CAP; j++) {
-            if (s->async_ring[j].async_id == aid) {
-                cdp_sb_key(&sb, "asyncStackTrace", &first_top);
-                cdp_write_async_stack_trace(&sb, s, aid, s->async_stack_depth);
-                break;
+        if (aid != 0) {
+            uint32_t j;
+            for (j = 0; j < CDP_ASYNC_RING_CAP; j++) {
+                if (s->async_ring[j].async_id == aid) {
+                    cdp_sb_key(&sb, "asyncStackTrace", &first_top);
+                    cdp_write_async_stack_trace(&sb, s, aid, s->async_stack_depth);
+                    break;
+                }
             }
         }
     }
@@ -836,20 +859,22 @@ static QJSDebugResumeAction cdp_on_pause(JSContext *ctx, const QJSDebugPauseInfo
     cdp_send_event(s, "Debugger.paused", sb.data, sb.len);
     cdp_sb_free(&sb);
 
-    /* Pump incoming CDP messages while paused until resume/step or disconnect. */
+    /* Pump incoming CDP messages while paused until resume/step/terminate or disconnect. */
     s->is_paused = 1;
     s->resume_requested = 0;
     s->resume_action = QJS_DEBUG_RESUME_CONTINUE;
+    cdp_notify_pause_state(s, 1);
     while (!s->resume_requested && s->client_connected && s->attached) {
         if (!s->pump_fn || s->pump_fn(s, 50, s->opaque) < 0)
             break;
     }
     s->is_paused = 0;
+    cdp_notify_pause_state(s, 0);
 
     /* Automatically release "backtrace" RemoteObject group on resume. */
     cdp_handle_release_group(s, "backtrace");
 
-    if (s->client_connected)
+    if (s->client_connected && !s->output_aborted)
         cdp_send_event(s, "Debugger.resumed", "{}", 2);
 
     return s->resume_action;
@@ -867,9 +892,12 @@ static void cdp_on_context_destroyed(JSContext *ctx, void *opaque)
     cdp_handle_release_context(s, ctx);
     cdp_console_ring_clear_context(s, ctx);
     cdp_compiled_scripts_release_context(s, ctx);
-    if (s->console_ref_box && ctx == s->ctx) {
-        s->console_ref_box->session = NULL;
-        s->console_ref_box = NULL;
+    if (ctx == s->ctx) {
+        if (s->console_ref_box) {
+            s->console_ref_box->session = NULL;
+            s->console_ref_box = NULL;
+        }
+        s->ctx = NULL;
     }
 
     for (i = 0; i < s->exec_ctx_len; i++) {
@@ -936,8 +964,7 @@ static void cdp_on_shutdown(JSRuntime *rt, void *opaque)
         s->console_ref_box->session = NULL;
         s->console_ref_box = NULL;
     }
-    if (s->server)
-        cdp_server_update_signal(s->server, NULL);
+    cdp_notify_signal_update(s, NULL);
     cdp_profiler_reset(s);
     s->attached = 0;
     s->client_connected = 0;
@@ -1084,7 +1111,7 @@ QJS_CDP_EXTERN void QJS_CdpEmitConsoleAPI(QJSCdpSession *session, const char *ty
     CdpStrBuf stack_sb;
     int i;
 
-    if (!session || !type || !type[0])
+    if (!session || !session->ctx || !type || !type[0])
         return;
 
     slot = cdp_console_ring_push_slot(session);
@@ -1135,7 +1162,18 @@ QJS_CDP_EXTERN QJSCdpSession *QJS_CdpCreate(JSContext *ctx, QJSCdpSendFn send_fn
     s->opaque = opaque;
     s->execution_context_id = 1;
     cdp_profiler_init(s);
+    if (QJS_DebugAddContextDestroyedCallback(s->rt, cdp_on_context_destroyed, s) < 0) {
+        cdp_profiler_free(s);
+        QJS_DebugReleaseScripts(s->script_registry);
+        free(s);
+        return NULL;
+    }
     return s;
+}
+
+QJS_CDP_EXTERN void *QJS_CdpGetOpaque(const QJSCdpSession *session)
+{
+    return session ? session->opaque : NULL;
 }
 
 QJS_CDP_EXTERN int QJS_CdpOnClientConnected(QJSCdpSession *session)
@@ -1151,7 +1189,7 @@ QJS_CDP_EXTERN int QJS_CdpOnClientConnected(QJSCdpSession *session)
         cbs.struct_size = (uint32_t)sizeof(cbs);
         cbs.on_pause = cdp_on_pause;
         cbs.on_script_parsed = cdp_on_script_parsed;
-        cbs.on_context_destroyed = cdp_on_context_destroyed;
+        cbs.on_context_destroyed = NULL;
         cbs.on_promise_rejection = cdp_on_promise_rejection;
         cbs.on_shutdown = cdp_on_shutdown;
         cbs.on_sample = cdp_on_sample;
@@ -1161,6 +1199,7 @@ QJS_CDP_EXTERN int QJS_CdpOnClientConnected(QJSCdpSession *session)
     }
 
     session->client_connected = 1;
+    session->output_aborted = 0;
     session->runtime_enabled = 0;
     session->debugger_enabled = 0;
     session->console_enabled = 0;
@@ -1175,9 +1214,9 @@ QJS_CDP_EXTERN int QJS_CdpOnClientConnected(QJSCdpSession *session)
     if (session->break_on_start)
         session->waiting_for_debugger = 1;
 
-    if (session->server) {
+    if (session->has_embedder_hooks && session->embedder_hooks.on_signal_update) {
         QJSDebugSignal *sig = QJS_DebugAcquireSignal(session->rt);
-        cdp_server_update_signal(session->server, sig);
+        cdp_notify_signal_update(session, sig);
         QJS_DebugReleaseSignal(sig);
     }
     return 0;
@@ -1196,8 +1235,7 @@ QJS_CDP_EXTERN void QJS_CdpOnClientDisconnected(QJSCdpSession *session)
     session->resume_action = QJS_DEBUG_RESUME_CONTINUE;
     session->async_stack_depth = 0;
 
-    if (session->server)
-        cdp_server_update_signal(session->server, NULL);
+    cdp_notify_signal_update(session, NULL);
     cdp_profiler_reset(session);
 
     /* Detach Layer 1 before releasing JSValue roots so dropping the last reference
@@ -1216,10 +1254,66 @@ QJS_CDP_EXTERN void QJS_CdpOnClientDisconnected(QJSCdpSession *session)
     session->user_skip_all_pauses = 0;
 }
 
+QJS_CDP_EXTERN void QJS_CdpSetEmbedderHooks(QJSCdpSession *session,
+                                            const QJSCdpEmbedderHooks *hooks, void *opaque)
+{
+    if (!session)
+        return;
+    if (!hooks) {
+        memset(&session->embedder_hooks, 0, sizeof(session->embedder_hooks));
+        session->embedder_opaque = NULL;
+        session->has_embedder_hooks = 0;
+        return;
+    }
+    if (hooks->struct_size != sizeof(*hooks))
+        return;
+    session->embedder_hooks = *hooks;
+    session->embedder_opaque = opaque;
+    session->has_embedder_hooks = 1;
+}
+
+QJS_CDP_EXTERN void QJS_CdpAbortOutput(QJSCdpSession *session)
+{
+    if (!session)
+        return;
+    session->output_aborted = 1;
+}
+
+QJS_CDP_EXTERN int QJS_CdpRequestFastPause(QJSCdpSession *session)
+{
+    QJSDebugSignal *sig;
+    int rc;
+    if (!session)
+        return -1;
+    if (!session->attached || !session->client_connected || !session->debugger_enabled ||
+        session->user_skip_all_pauses || session->is_paused)
+        return 0;
+    sig = QJS_DebugAcquireSignal(session->rt);
+    if (!sig)
+        return -1;
+    rc = QJS_DebugSignalPause(sig);
+    QJS_DebugReleaseSignal(sig);
+    return rc;
+}
+
+QJS_CDP_EXTERN void QJS_CdpTerminateFromPause(QJSCdpSession *session)
+{
+    if (!session)
+        return;
+    session->resume_action = QJS_DEBUG_RESUME_TERMINATE;
+    session->resume_requested = 1;
+    session->waiting_for_debugger = 0;
+    if (session->rt)
+        QJS_DebugRequestTerminate(session->rt);
+}
+
 QJS_CDP_EXTERN void QJS_CdpDestroy(QJSCdpSession *session)
 {
     if (!session)
         return;
+    if (session->rt)
+        (void)QJS_DebugRemoveContextDestroyedCallback(session->rt, cdp_on_context_destroyed,
+                                                      session);
     if (session->console_ref_box) {
         session->console_ref_box->session = NULL;
         session->console_ref_box = NULL;
@@ -1965,6 +2059,10 @@ static void cdp_cmd_debugger_eval_on_frame(QJSCdpSession *s, const CdpJsonVal *i
         return;
     }
 
+    if (!s->ctx) {
+        cdp_send_error(s, id_val, -32000, "Execution context is no longer available");
+        return;
+    }
     if (QJS_DebugEvalInFrame(s->ctx, frame_idx, expr, expr_len, &er) < 0) {
         cdp_send_error(s, id_val, -32000, "Frame evaluation failed");
         return;
@@ -2016,6 +2114,10 @@ static void cdp_cmd_debugger_set_variable_value(QJSCdpSession *s, const CdpJsonV
         cdp_parse_call_frame_id(cf_id, &sid, &frame_idx) < 0 ||
         sid != QJS_DebugGetSessionId(s->rt)) {
         cdp_send_error(s, id_val, -32602, "Invalid setVariableValue parameters");
+        return;
+    }
+    if (!s->ctx) {
+        cdp_send_error(s, id_val, -32000, "Execution context is no longer available");
         return;
     }
     if (cdp_parse_call_argument(s, s->ctx, new_val_obj, &val) < 0) {
@@ -2155,6 +2257,11 @@ QJS_CDP_EXTERN int QJS_CdpDispatch(QJSCdpSession *session, const char *json, siz
         int d = cdp_json_get_int(params, "maxDepth", 0, NULL);
         cdp_set_async_stack_depth(session, d);
         cdp_send_result(session, id_val, "{}", 2);
+    } else if (strcmp(method, "Runtime.getIsolateId") == 0) {
+        char iso_buf[64];
+        int n = snprintf(iso_buf, sizeof(iso_buf), "{\"id\":\"qjs-iso-%" PRIxPTR "\"}",
+                         (uintptr_t)session);
+        cdp_send_result(session, id_val, iso_buf, n > 0 ? (size_t)n : 0);
     } else if (strcmp(method, "Runtime.setCustomObjectFormatterEnabled") == 0 ||
                strcmp(method, "Runtime.setMaxCallStackSizeToCapture") == 0 ||
                strcmp(method, "Runtime.addBinding") == 0 ||
@@ -2163,6 +2270,8 @@ QJS_CDP_EXTERN int QJS_CdpDispatch(QJSCdpSession *session, const char *json, siz
     }
     /* --- Debugger domain --- */
     else if (strcmp(method, "Debugger.enable") == 0) {
+        char dbg_buf[64];
+        int n;
         uint32_t count, i;
         session->debugger_enabled = 1;
         cdp_sync_pause_gate(session);
@@ -2175,7 +2284,9 @@ QJS_CDP_EXTERN int QJS_CdpDispatch(QJSCdpSession *session, const char *json, siz
                     cdp_emit_script_parsed(session, &si);
             }
         }
-        cdp_send_result(session, id_val, "{\"debuggerId\":\"qjs-dbg-1\"}", 26);
+        n = snprintf(dbg_buf, sizeof(dbg_buf), "{\"debuggerId\":\"qjs-dbg-%" PRIxPTR "\"}",
+                     (uintptr_t)session);
+        cdp_send_result(session, id_val, dbg_buf, n > 0 ? (size_t)n : 0);
     } else if (strcmp(method, "Debugger.disable") == 0) {
         session->debugger_enabled = 0;
         cdp_sync_pause_gate(session);
@@ -2186,14 +2297,7 @@ QJS_CDP_EXTERN int QJS_CdpDispatch(QJSCdpSession *session, const char *json, siz
         }
         cdp_send_result(session, id_val, "{}", 2);
     } else if (strcmp(method, "Debugger.pause") == 0) {
-        if (!session->is_paused && session->attached && session->debugger_enabled &&
-            !session->user_skip_all_pauses) {
-            QJSDebugSignal *sig = QJS_DebugAcquireSignal(session->rt);
-            if (sig) {
-                (void)QJS_DebugSignalPause(sig);
-                QJS_DebugReleaseSignal(sig);
-            }
-        }
+        (void)QJS_CdpRequestFastPause(session);
         cdp_send_result(session, id_val, "{}", 2);
     } else if (strcmp(method, "Debugger.resume") == 0) {
         if (session->is_paused) {

@@ -6,6 +6,8 @@ __attribute__((visibility("hidden"))) int JS_FrameArgumentsConstructFastOk(void)
            js_linux_arguments_constructor_enabled();
 }
 #else
+#include "src/common/internal/rt-fast-cache.h"
+
 __attribute__((section(".data.qjs_linux_arguments"),
                aligned(8))) _Atomic uint64_t JS_LinuxVirtualArgumentsStats[2];
 
@@ -47,6 +49,24 @@ _Static_assert(sizeof(JSStackFrame) == QJS_ABI_SIZE_JSStackFrame && FRAME_FORWAR
                    FRAME_ROOT_OFFSET == 62 && FRAME_FLAGS_OFFSET == 63,
                "virtual arguments uses the qualified logical frame ABI");
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* The caller has proved that both frames fit in this empty segment.
+   Keep the live parent published until the ordinary push succeeds. */
+static FRAME_CODE bool js_macos_push_forward_successor(JSFrameRegisterState *state,
+                                                       JSFrameSegment *next, JSValueConst func,
+                                                       JSValueConst receiver, JSFunctionBytecode *b,
+                                                       unsigned argc, JSValueConst *argv)
+{
+    JSFrameRegisterState pending = *state;
+    pending.segment = next;
+    if (!js_frame_arguments_push(&pending, func, receiver, b, argc, argv, JS_CALL_FLAG_COPY_ARGV,
+                                 false))
+        return false;
+    *state = pending;
+    return true;
+}
+#endif
+
 static FRAME_CODE int js_linux_virtual_arguments_step(JSFrameRegisterState *state)
 {
     JSFrame *parent = state->frame;
@@ -82,7 +102,7 @@ static FRAME_CODE int js_linux_virtual_arguments_step(JSFrameRegisterState *stat
     JSObject *function = NULL, *apply = NULL;
     JSFunctionBytecode *b = NULL;
     JSAtom method_atom = get_u32(p + 7);
-    static _Thread_local struct {
+    typedef struct {
         JSFunctionBytecode *caller;
         JSContext *ctx;
         JSShape *recv_shape;
@@ -95,11 +115,13 @@ static FRAME_CODE int js_linux_virtual_arguments_step(JSFrameRegisterState *stat
         JSObject *function;
         JSObject *apply;
         JSFunctionBytecode *callee_b;
-    } va_cache[16];
+    } QjsVaCacheEntry;
+    QjsVaCacheEntry *va_cache = (QjsVaCacheEntry *)qjs_rt_fast_cache_get(
+        rt, QJS_RT_FAST_CACHE_VA, sizeof(QjsVaCacheEntry) * 16u);
     uint32_t va_slot =
         (((uint32_t)((uintptr_t)caller >> 4)) ^ ((uint32_t)((uintptr_t)recv_obj->shape >> 4))) &
         15u;
-    if (!recv_obj->is_exotic && va_cache[va_slot].caller == caller &&
+    if (likely(va_cache != NULL) && !recv_obj->is_exotic && va_cache[va_slot].caller == caller &&
         va_cache[va_slot].ctx == ctx && va_cache[va_slot].recv_shape == recv_obj->shape &&
         va_cache[va_slot].method_atom == method_atom && va_cache[va_slot].epoch != 0 &&
         va_cache[va_slot].epoch == rt->property_ic_epoch && va_cache[va_slot].proto_depth >= 1) {
@@ -161,7 +183,7 @@ static FRAME_CODE int js_linux_virtual_arguments_step(JSFrameRegisterState *stat
                 cur->is_prototype = true;
                 JSShapeProperty *pm = find_own_property(&proto_m, cur, method_atom);
                 if (pm) {
-                    if ((pm->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+                    if (likely(va_cache != NULL) && (pm->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
                         va_cache[va_slot].caller = caller;
                         va_cache[va_slot].ctx = ctx;
                         va_cache[va_slot].recv_shape = recv_obj->shape;
@@ -186,8 +208,17 @@ va_cached_hit: {
                      sizeof(JSValue) * (capacity + b->var_count + b->stack_size) +
                      FRAME_CAPTURE_BYTES(b);
     size_t need = regular + FRAME_FORWARD_BYTES;
+#if defined(__APPLE__) && defined(__aarch64__)
+    JSFrameSegment *next = NULL;
+    if (need > state->segment->capacity - state->segment->used) {
+        next = state->segment->next;
+        if (!next || next->used || next->capacity < need)
+            return 0;
+    }
+#else
     if (need > state->segment->capacity - state->segment->used)
         return 0;
+#endif
     js_frame_begin_c(state);
     if (js_check_stack_overflow(rt, need + 8192)) {
         js_frame_finish_c(state);
@@ -205,8 +236,16 @@ va_cached_hit: {
     parent->sf.cur_sp = sp + 4;
     parent->pending = 4;
     ctx->interrupt_counter--;
-    if (!js_frame_arguments_push(state, func, receiver, b, length, vc(parent->sf.arg_buf),
-                                 JS_CALL_FLAG_COPY_ARGV, false)) {
+    bool pushed;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (next)
+        pushed = js_macos_push_forward_successor(state, next, func, receiver, b, length,
+                                                 vc(parent->sf.arg_buf));
+    else
+#endif
+        pushed = js_frame_arguments_push(state, func, receiver, b, length, vc(parent->sf.arg_buf),
+                                         JS_CALL_FLAG_COPY_ARGV, false);
+    if (!pushed) {
         state->pc = p + 20;
         state->sp = sp + 4;
         state->exception_pending = true;

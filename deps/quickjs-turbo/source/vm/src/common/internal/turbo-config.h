@@ -14,6 +14,16 @@
 #define QJS_TURBO_BACKEND_NAME "C_FALLBACK"
 #endif
 
+#if (QJS_TURBO_BACKEND_ID == 7) &&                                                                 \
+    ((defined(QJS_WASM_FALLBACK_PORTABLE) && QJS_WASM_FALLBACK_PORTABLE) ||                        \
+     (defined(QJS_WASM_TAILCALL) && !QJS_WASM_TAILCALL))
+#define QJS_TURBO_EFFECTIVE_BACKEND_ID 0
+#define QJS_TURBO_EFFECTIVE_BACKEND_NAME "C_FALLBACK"
+#else
+#define QJS_TURBO_EFFECTIVE_BACKEND_ID QJS_TURBO_BACKEND_ID
+#define QJS_TURBO_EFFECTIVE_BACKEND_NAME QJS_TURBO_BACKEND_NAME
+#endif
+
 #ifndef QJS_TURBO_PREGEN_ASM
 #define QJS_TURBO_PREGEN_ASM 0
 #endif
@@ -36,6 +46,16 @@ uint32_t qjs_turbo_default_property_ic_warmup(void);
 int qjs_turbo_default_frame_backend_disabled(void);
 int qjs_turbo_default_hybrid_gc_disabled(void);
 int qjs_turbo_default_binding_cell_disabled(void);
+uint64_t qjs_turbo_next_runtime_mega_epoch(void);
+
+#ifdef QJS_TEST_CTOR_CACHE_PROBES
+void qjs_test_ctor_cache_record_hit(void);
+void qjs_test_ctor_cache_record_miss(void);
+void qjs_test_ctor_cache_record_decline(void);
+void qjs_test_ctor_cache_get_stats(uint64_t out[3]);
+void qjs_test_ctor_cache_reset_stats(void);
+uint32_t qjs_test_runtime_mega_serial_swap(uint32_t new_val);
+#endif
 
 #ifdef __cplusplus
 }

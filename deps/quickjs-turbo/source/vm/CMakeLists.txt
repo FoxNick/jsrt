@@ -42,10 +42,17 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR QJS_PARENT_IS_TOP_LEVEL
 else()
     set(qjs_default_top_level OFF)
 endif()
+if(qjs_default_top_level
+   AND NOT IOS
+   AND NOT CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|watchOS|visionOS)$")
+    set(qjs_default_build_cli ON)
+else()
+    set(qjs_default_build_cli OFF)
+endif()
 xoption(QJS_ENABLE_INSTALL "Enable quickjs installation" ${qjs_default_top_level})
 xoption(QJS_BUILD_WERROR "Build with -Werror" OFF)
 xoption(QJS_BUILD_EXAMPLES "Build examples" OFF)
-xoption(QJS_BUILD_CLI "Build CLI and standalone tool executables" ${qjs_default_top_level})
+xoption(QJS_BUILD_CLI "Build CLI and standalone tool executables" ${qjs_default_build_cli})
 xoption(QJS_BUILD_CLI_STATIC "Build a static qjs executable" OFF)
 xoption(QJS_BUILD_CLI_WITH_MIMALLOC "Build the qjs executable with mimalloc" OFF)
 xoption(QJS_BUILD_CLI_WITH_STATIC_MIMALLOC
@@ -56,6 +63,12 @@ xoption(QJS_ENABLE_MSAN "Enable MemorySanitizer (MSan)" OFF)
 xoption(QJS_ENABLE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
 xoption(QJS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 xoption(QJS_ENABLE_GC_STRESS "Force a full GC before every allocation (GC stress test)" OFF)
+xoption(
+    QJS_SANITIZE_NATIVE_VM
+    "Allow ASan/UBSan hybrid instrumentation on qualified native VM backends (LINUX_X86_64, LINUX_AARCH64, MACOS_ARM64, MACOS_X86_64, ANDROID_ARM64 UBSan-trap)"
+    OFF)
+xoption(QJS_ASAN_POISON_ARENA
+        "Enable JSArena small-block pooling with manual ASan poisoning under QJS_ENABLE_ASAN" OFF)
 if(QJS_ENABLE_GC_STRESS)
     add_compile_definitions(FORCE_GC_AT_MALLOC)
 endif()
@@ -67,30 +80,59 @@ if(qjs_parent_dir)
     get_directory_property(qjs_parent_compile_defs DIRECTORY "${qjs_parent_dir}"
                                                              COMPILE_DEFINITIONS)
 endif()
+set(_qjs_gc_stress_active FALSE)
 if(QJS_ENABLE_GC_STRESS
    OR "${qjs_dir_compile_defs};${qjs_parent_compile_defs}" MATCHES "(^|;)FORCE_GC_AT_MALLOC(=|;|$)"
-   OR "${CMAKE_C_FLAGS}" MATCHES "(^|[ \t])-DFORCE_GC_AT_MALLOC([= \t]|$)"
-   OR QJS_ENABLE_ASAN
+   OR "${CMAKE_C_FLAGS}" MATCHES "(^|[ \t])-DFORCE_GC_AT_MALLOC([= \t]|$)")
+    set(_qjs_gc_stress_active TRUE)
+endif()
+if(QJS_SANITIZE_NATIVE_VM
+   AND (_qjs_gc_stress_active
+        OR QJS_ENABLE_MSAN
+        OR QJS_ENABLE_TSAN))
+    message(
+        FATAL_ERROR
+            "QJS_SANITIZE_NATIVE_VM only supports ASan and/or UBSan (not MSan, TSan, or GC stress)")
+endif()
+if(QJS_ASAN_POISON_ARENA)
+    if(NOT QJS_ENABLE_ASAN)
+        message(FATAL_ERROR "QJS_ASAN_POISON_ARENA requires QJS_ENABLE_ASAN=ON")
+    endif()
+    if(_qjs_gc_stress_active)
+        message(
+            FATAL_ERROR
+                "QJS_ASAN_POISON_ARENA cannot be combined with QJS_ENABLE_GC_STRESS / FORCE_GC_AT_MALLOC"
+        )
+    endif()
+endif()
+set(_qjs_wasm_ubsan_trap_only FALSE)
+if(QJS_ENABLE_UBSAN
+   AND NOT QJS_ENABLE_ASAN
+   AND NOT QJS_ENABLE_MSAN
+   AND NOT QJS_ENABLE_TSAN
+   AND NOT _qjs_gc_stress_active
+   AND (EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI"))
+    set(_qjs_wasm_ubsan_trap_only TRUE)
+endif()
+if(_qjs_gc_stress_active
    OR QJS_ENABLE_MSAN
    OR QJS_ENABLE_TSAN
-   OR QJS_ENABLE_UBSAN)
+   OR ((QJS_ENABLE_ASAN OR QJS_ENABLE_UBSAN)
+       AND NOT QJS_SANITIZE_NATIVE_VM
+       AND NOT _qjs_wasm_ubsan_trap_only))
     if(DEFINED QJS_FRAME_BACKEND AND NOT QJS_FRAME_BACKEND STREQUAL "PORTABLE")
         message(STATUS "Sanitizer or GC stress active; forcing PORTABLE backend")
     endif()
     set(QJS_FRAME_BACKEND
         "PORTABLE"
         CACHE STRING "Selected Turbo VM execution backend" FORCE)
-    if(DEFINED QJS_HYBRID_GC AND QJS_HYBRID_GC)
-        message(STATUS "Sanitizer or GC stress active; disabling QJS_HYBRID_GC")
-    endif()
-    set(QJS_HYBRID_GC
-        OFF
-        CACHE BOOL "Build hybrid reference counting with generational partial cycle collection"
-              FORCE)
 endif()
 
 include(cmake/QuickJSUpstreamPin.cmake)
 include(cmake/common/Backports.cmake)
+if(QJS_ASAN_POISON_ARENA AND NOT QJS_HYBRID_GC)
+    message(FATAL_ERROR "QJS_ASAN_POISON_ARENA requires QJS_HYBRID_GC=ON")
+endif()
 
 # Used to properly define JS_LIBC_EXTERN.
 add_compile_definitions(QUICKJS_NG_BUILD)
@@ -128,7 +170,40 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Release")
 endif()
 
+if(QJS_USE_PREGEN_ASM
+   AND NOT QJS_FRAME_BACKEND STREQUAL "PORTABLE"
+   AND NOT QJS_FRAME_BACKEND STREQUAL "AUTO"
+   AND NOT
+       (QJS_FRAME_BACKEND STREQUAL "WASM32_TURBO"
+        AND DEFINED QJS_WASM_TAILCALL
+        AND NOT QJS_WASM_TAILCALL)
+   AND (QJS_ENABLE_ASAN
+        OR QJS_ENABLE_UBSAN
+        OR QJS_ENABLE_TSAN
+        OR QJS_ENABLE_MSAN
+        OR QJS_ASAN_POISON_ARENA
+       ))
+    message(
+        FATAL_ERROR
+            "QJS_USE_PREGEN_ASM=ON cannot be combined with sanitized native VM builds (disable QJS_USE_PREGEN_ASM so native VM sources are generated with sanitizer instrumentation)"
+    )
+endif()
+
 include(cmake/common/InterpreterOptions.cmake)
+
+if(QJS_USE_PREGEN_ASM
+   AND QJS_ENABLE_INTERP_FRAME
+   AND (QJS_ENABLE_ASAN
+        OR QJS_ENABLE_UBSAN
+        OR QJS_ENABLE_TSAN
+        OR QJS_ENABLE_MSAN
+        OR QJS_ASAN_POISON_ARENA
+       ))
+    message(
+        FATAL_ERROR
+            "QJS_USE_PREGEN_ASM=ON cannot be combined with sanitized native VM builds (disable QJS_USE_PREGEN_ASM so native VM sources are generated with sanitizer instrumentation)"
+    )
+endif()
 
 message(STATUS "Building in ${CMAKE_BUILD_TYPE} mode")
 message(
@@ -136,6 +211,7 @@ message(
 
 macro(xcheck_add_c_compiler_flag FLAG)
     string(REPLACE "-" "" FLAG_NO_HYPHEN ${FLAG})
+    string(MAKE_C_IDENTIFIER "${FLAG_NO_HYPHEN}" FLAG_NO_HYPHEN)
     check_c_compiler_flag(${FLAG} COMPILER_SUPPORTS_${FLAG_NO_HYPHEN})
     if(COMPILER_SUPPORTS_${FLAG_NO_HYPHEN})
         add_compile_options("$<$<COMPILE_LANGUAGE:C>:${FLAG}>")
@@ -254,30 +330,56 @@ endif()
 
 if(QJS_ENABLE_ASAN)
     message(STATUS "Building with ASan")
-    add_compile_options(-fsanitize=address -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address;-fno-sanitize-recover=all;-fno-omit-frame-pointer>"
+    )
     add_link_options(-fsanitize=address -fno-sanitize-recover=all -fno-omit-frame-pointer)
 endif()
 
 if(QJS_ENABLE_MSAN)
     message(STATUS "Building with MSan")
-    add_compile_options(-fsanitize=memory -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=memory;-fno-sanitize-recover=all;-fno-omit-frame-pointer>"
+    )
     add_link_options(-fsanitize=memory -fno-sanitize-recover=all -fno-omit-frame-pointer)
 endif()
 
 if(QJS_ENABLE_TSAN)
     message(STATUS "Building with TSan")
-    add_compile_options(-fsanitize=thread -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=thread;-fno-sanitize-recover=all;-fno-omit-frame-pointer>"
+    )
     add_link_options(-fsanitize=thread -fno-sanitize-recover=all -fno-omit-frame-pointer)
 endif()
 
 if(QJS_ENABLE_UBSAN)
-    message(STATUS "Building with UBSan")
-    add_compile_options(-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-        # Upstream quickjs.c casts void *(JSContext *, void *, size_t) to DynBufReallocFunc *.
-        add_compile_options(-fno-sanitize=function)
-        add_link_options(-fno-sanitize=function)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        # Upstream quickjs-libc.c / qjs.c include cutils.h without <stddef.h>, triggering
+        # cutils.h's fallback `#define offsetof(type, field) ((size_t) &((type *)0)->field)`
+        # which traps under Clang UBSan null-dereference checks. Force-include <stddef.h>
+        # so every TU receives ISO __builtin_offsetof without modifying pinned upstream files.
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-include;stddef.h>")
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "WASI"
+       OR EMSCRIPTEN
+       OR (ANDROID
+           AND QJS_SANITIZE_NATIVE_VM
+           AND NOT QJS_ENABLE_ASAN))
+        message(STATUS "Building with UBSan (trap mode for ${CMAKE_SYSTEM_NAME})")
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=undefined;-fsanitize-trap=undefined;-fno-sanitize=function>"
+        )
+    else()
+        message(STATUS "Building with UBSan")
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=undefined;-fno-sanitize-recover=all;-fno-omit-frame-pointer>"
+        )
+        add_link_options(-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+            # Upstream quickjs.c casts void *(JSContext *, void *, size_t) to DynBufReallocFunc *.
+            add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-sanitize=function>")
+            add_link_options(-fno-sanitize=function)
+        endif()
     endif()
 endif()
 
@@ -331,13 +433,17 @@ if(QJS_ENABLE_UBSAN)
     list(APPEND qjs_sources "${qjs_ubsan_libunicode_out}")
 endif()
 
+set(qjs_use_turbo_regexp OFF)
 if(QJS_BACKPORT_PORTABLE_REGEXP
    OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_X86_64"
    OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64"
    OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_AARCH64"
+   OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64"
+   OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "ANDROID_ARM64"
    OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WIN_X86_64")
     # Native workers share this common engine and its wire translation;
     # the portable backend selects the same ordinary C through its option.
+    set(qjs_use_turbo_regexp ON)
     list(REMOVE_ITEM qjs_sources "${QJS_UPSTREAM_DIR}/libregexp.c")
     list(APPEND qjs_sources src/common/regexp/libregexp.c
          src/common/regexp/unicode/regexp-unicode.c)
@@ -367,9 +473,14 @@ if(WATCHOS)
     list(APPEND qjs_defines _WATCHOS)
 endif()
 list(APPEND qjs_libs ${CMAKE_DL_LIBS})
-find_package(Threads)
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI" AND NOT ANDROID)
+    find_package(Threads)
     list(APPEND qjs_libs ${CMAKE_THREAD_LIBS_INIT})
+endif()
+
+if(ANDROID)
+    option(QJS_ANDROID_16KB_PAGE_SIZE
+           "Emit 16 KB ELF PT_LOAD alignment (-Wl,-z,max-page-size=16384) on 64-bit Android" ON)
 endif()
 
 # Always compile the runtime configuration API and environment helpers into qjs.
@@ -389,6 +500,15 @@ elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64")
 elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WIN_X86_64")
     set(qjs_turbo_backend_id 4)
     set(qjs_turbo_backend_name "WIN_X86_64")
+elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+    set(qjs_turbo_backend_id 5)
+    set(qjs_turbo_backend_name "MACOS_ARM64")
+elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "ANDROID_ARM64")
+    set(qjs_turbo_backend_id 6)
+    set(qjs_turbo_backend_name "ANDROID_ARM64")
+elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WASM32_TURBO")
+    set(qjs_turbo_backend_id 7)
+    set(qjs_turbo_backend_name "WASM32_TURBO")
 endif()
 if(QJS_USE_PREGEN_ASM AND QJS_ENABLE_INTERP_FRAME)
     set(qjs_turbo_pregen_asm 1)
@@ -435,6 +555,55 @@ if(QJS_ENABLE_INTERP_FRAME)
             asm/arm64/linux/forwarding-owned.S
             asm/arm64/linux/forwarding-prepared.S
             src/arm64/linux/interpreter-policy.c)
+    elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+        include(cmake/arm64/macos/Interpreter.cmake)
+        add_library(qjs-core OBJECT "${qjs_arm_vm_core}")
+        target_compile_definitions(
+            qjs-core PRIVATE QJS_INTERP_FRAME_LINUX QJS_INTERP_FRAME_INTERNAL_ENTRY
+                             QJS_INTERP_FRAME_REGISTER_ABI QJS_LINUX_REGISTER_FOUNDATION)
+        target_include_directories(
+            qjs-core BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/backports"
+                                    "${qjs_arm_vm_dir}")
+        list(
+            APPEND
+            qjs_sources
+            "${qjs_arm_vm_assembly}"
+            "${qjs_macos_arm64_cmp_asm}"
+            "${qjs_macos_arm64_array_own_asm}"
+            "${qjs_macos_arm64_fwd_probe_asm}"
+            "${qjs_macos_arm64_fwd_owned_asm}"
+            "${qjs_macos_arm64_fwd_prep_asm}"
+            "${qjs_macos_arm64_policy_c}"
+            "${qjs_macos_arm64_tls_ic_c}")
+    elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "ANDROID_ARM64")
+        include(cmake/arm64/android/Interpreter.cmake)
+        add_library(qjs-core OBJECT "${qjs_arm_vm_core}")
+        target_compile_definitions(
+            qjs-core PRIVATE QJS_INTERP_FRAME_LINUX QJS_INTERP_FRAME_INTERNAL_ENTRY
+                             QJS_INTERP_FRAME_REGISTER_ABI QJS_LINUX_REGISTER_FOUNDATION)
+        target_include_directories(
+            qjs-core BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/backports"
+                                    "${qjs_arm_vm_dir}")
+        list(
+            APPEND
+            qjs_sources
+            "${qjs_arm_vm_assembly}"
+            asm/arm64/linux/comparison-identity.S
+            asm/arm64/linux/array-own.S
+            asm/arm64/linux/forwarding-probe.S
+            asm/arm64/linux/forwarding-owned.S
+            asm/arm64/linux/forwarding-prepared.S
+            "${qjs_android_arm64_policy_c}"
+            "${qjs_android_arm64_tls_ic_c}")
+    elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WASM32_TURBO")
+        include(cmake/wasm/Interpreter.cmake)
+        add_library(qjs-core OBJECT "${qjs_wasm_core}")
+        add_dependencies(qjs-core qjs-wasm32-vm-inputs)
+        target_compile_definitions(qjs-core PRIVATE QJS_WASM32_TURBO)
+        target_compile_options(qjs-core PRIVATE ${qjs_wasm_compile_flags})
+        target_include_directories(
+            qjs-core BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/backports"
+                                    "${qjs_wasm_vm_dir}")
     elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64")
         include(cmake/x86/macos/Interpreter.cmake)
         add_library(qjs-core OBJECT "${qjs_macos_core}" "${qjs_macos_numeric}"
@@ -465,12 +634,21 @@ if(QJS_ENABLE_INTERP_FRAME)
     target_compile_definitions(qjs-core PRIVATE ${qjs_defines})
     target_include_directories(qjs-core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${QJS_UPSTREAM_DIR}"
                                                 "${CMAKE_CURRENT_BINARY_DIR}")
+    if(QJS_USE_PREGEN_ASM AND QJS_PREGEN_ABI_CHECK_CORE)
+        target_sources(qjs-core PRIVATE "${QJS_PREGEN_ABI_CHECK_CORE}")
+    endif()
+    if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+        target_sources(qjs-core
+                       PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/arm64/macos/abi-probe/abi.c")
+    endif()
     list(APPEND qjs_sources $<TARGET_OBJECTS:qjs-core>)
 endif()
 if(QJS_BACKPORT_CONTEXT_OOM)
     list(APPEND qjs_sources src/common/bytecode/compiler-plan.c)
 endif()
-if(QJS_BUILD_LIBC AND QJS_USE_PREGEN_ASM)
+if(QJS_BUILD_LIBC
+   AND QJS_USE_PREGEN_ASM
+   AND QJS_ENABLE_INTERP_FRAME)
     if(QJS_PREGEN_HAS_LIBC)
         list(REMOVE_ITEM qjs_sources "${QJS_UPSTREAM_DIR}/quickjs-libc.c")
         list(APPEND qjs_sources "${CMAKE_CURRENT_BINARY_DIR}/generated/libc/quickjs-libc.c")
@@ -482,6 +660,31 @@ if(QJS_BUILD_LIBC AND QJS_USE_PREGEN_ASM)
     endif()
 endif()
 add_library(qjs ${qjs_sources})
+if(QJS_ENABLE_INTERP_FRAME
+   AND QJS_USE_PREGEN_ASM
+   AND QJS_PREGEN_ABI_CHECK_LIB)
+    target_sources(qjs PRIVATE "${QJS_PREGEN_ABI_CHECK_LIB}")
+endif()
+if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+    set(_qjs_macos_arm64_lib_abi_check
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/aarch64-vm/macos-arm64-abi-check-lib.c")
+    file(WRITE "${_qjs_macos_arm64_lib_abi_check}"
+         "#include \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/arm64/macos/abi-probe/abi.c\"\n")
+    target_sources(qjs PRIVATE "${_qjs_macos_arm64_lib_abi_check}")
+    include(cmake/arm64/macos/CompileOptionsCheck.cmake)
+    qjs_macos_arm64_register_flag_checks()
+elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64" AND NOT QJS_USE_PREGEN_ASM)
+    set(_qjs_macos_x86_abi_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/macos-x86-abi")
+    file(MAKE_DIRECTORY "${_qjs_macos_x86_abi_dir}")
+    string(CONCAT _qjs_macos_x86_abi_src "#ifndef NDEBUG\n"
+                  "#error MACOS_X86_64 requires NDEBUG (24-byte JSString layout)\n" "#endif\n")
+    file(WRITE "${_qjs_macos_x86_abi_dir}/macos-x86-abi-check-core.c"
+         "${_qjs_macos_x86_abi_src}typedef int qjs_macos_x86_abi_check_core;\n")
+    file(WRITE "${_qjs_macos_x86_abi_dir}/macos-x86-abi-check-lib.c"
+         "${_qjs_macos_x86_abi_src}typedef int qjs_macos_x86_abi_check_lib;\n")
+    target_sources(qjs-core PRIVATE "${_qjs_macos_x86_abi_dir}/macos-x86-abi-check-core.c")
+    target_sources(qjs PRIVATE "${_qjs_macos_x86_abi_dir}/macos-x86-abi-check-lib.c")
+endif()
 add_library(qjs::qjs ALIAS qjs)
 add_library(quickjs-turbo::qjs ALIAS qjs)
 
@@ -506,6 +709,17 @@ if(QJS_ENABLE_INTERP_FRAME)
         endif()
     endforeach()
 endif()
+if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WIN_X86_64"
+   AND MINGW
+   AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    foreach(_qjs_mingw_target IN ITEMS qjs-core qjs)
+        if(TARGET ${_qjs_mingw_target})
+            target_compile_options(
+                ${_qjs_mingw_target}
+                PRIVATE "$<$<COMPILE_LANGUAGE:C>:-falign-functions=32;-falign-loops=32>")
+        endif()
+    endforeach()
+endif()
 if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
     foreach(_qjs_macos_target IN ITEMS qjs-core qjs)
         if(TARGET ${_qjs_macos_target})
@@ -517,34 +731,102 @@ if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64" AND CMAKE_C_COMPILER_ID M
         endif()
     endforeach()
 endif()
-if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_AARCH64")
-    add_dependencies(qjs qjs-aarch64-vm-inputs)
-    if(QJS_INTERP_FRAME_SCALAR_OPS)
-        target_sources(qjs PRIVATE src/arm64/linux/scalar-policy.c)
+if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WASM32_TURBO")
+    add_dependencies(qjs qjs-wasm32-vm-inputs)
+    target_compile_options(qjs PRIVATE ${qjs_wasm_compile_flags})
+endif()
+if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_AARCH64"
+   OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64"
+   OR QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "ANDROID_ARM64")
+    if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+        add_dependencies(qjs qjs-macos-arm64-vm-inputs)
+        if(QJS_INTERP_FRAME_SCALAR_OPS)
+            target_sources(qjs PRIVATE "${qjs_macos_arm64_scalar_policy_c}")
+        endif()
+    elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "ANDROID_ARM64")
+        add_dependencies(qjs qjs-android-arm64-vm-inputs)
+        target_compile_options(qjs PRIVATE "$<$<COMPILE_LANGUAGE:C>:-Wno-unknown-attributes>")
+        target_compile_options(qjs-core PRIVATE "$<$<COMPILE_LANGUAGE:C>:-Wno-unknown-attributes>")
+        if(QJS_INTERP_FRAME_SCALAR_OPS)
+            target_sources(qjs PRIVATE "${qjs_android_arm64_scalar_policy_c}")
+        endif()
+        if(qjs_arm_arguments_enabled)
+            set(qjs_arm_virtual "${qjs_arm_vm_dir}/quickjs-linux-virtual-arguments.c")
+            set_source_files_properties(
+                "${qjs_arm_virtual}"
+                PROPERTIES
+                    GENERATED TRUE
+                    COMPILE_DEFINITIONS
+                    "QJS_INTERP_FRAME_INTERNAL_ENTRY;QJS_INTERP_FRAME_REGISTER_ABI;QJS_INTERP_FRAME_LINUX;QJS_LINUX_REGISTER_FOUNDATION"
+            )
+            target_sources(qjs PRIVATE "${qjs_arm_virtual}")
+            target_include_directories(qjs
+                                       PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/backports")
+        endif()
+    else()
+        add_dependencies(qjs qjs-aarch64-vm-inputs)
+        if(QJS_INTERP_FRAME_SCALAR_OPS)
+            target_sources(qjs PRIVATE src/arm64/linux/scalar-policy.c)
+        endif()
+    endif()
+    if(NOT QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _qjs_arm64_bt_upper)
+        set(_qjs_arm64_c_flags "${CMAKE_C_FLAGS}")
+        set(_qjs_arm64_asm_flags "${CMAKE_ASM_FLAGS}")
+        if(_qjs_arm64_bt_upper)
+            if(DEFINED CMAKE_C_FLAGS_${_qjs_arm64_bt_upper})
+                set(_qjs_arm64_c_flags
+                    "${_qjs_arm64_c_flags} ${CMAKE_C_FLAGS_${_qjs_arm64_bt_upper}}")
+            endif()
+            if(DEFINED CMAKE_ASM_FLAGS_${_qjs_arm64_bt_upper})
+                set(_qjs_arm64_asm_flags
+                    "${_qjs_arm64_asm_flags} ${CMAKE_ASM_FLAGS_${_qjs_arm64_bt_upper}}")
+            endif()
+        endif()
+        if(NOT _qjs_arm64_asm_flags MATCHES "(^|[ \t])-mbranch-protection=")
+            string(REGEX MATCHALL "(^|[ \t])-mbranch-protection=[^ \t;]+" _qjs_arm64_bp_matches
+                         "${_qjs_arm64_c_flags}")
+            if(_qjs_arm64_bp_matches)
+                list(GET _qjs_arm64_bp_matches -1 _qjs_arm64_bp_flag)
+                string(STRIP "${_qjs_arm64_bp_flag}" _qjs_arm64_bp_flag)
+                target_compile_options(qjs
+                                       PRIVATE "$<$<COMPILE_LANGUAGE:ASM>:${_qjs_arm64_bp_flag}>")
+            endif()
+        endif()
     endif()
     if(QJS_INTERP_FRAME_CALL_LEAVES)
         set(qjs_arm_leaves "${qjs_arm_vm_dir}/quickjs-aarch64-call-leaves.c")
-        set_source_files_properties("${qjs_arm_leaves}" PROPERTIES GENERATED TRUE)
+        if(NOT QJS_USE_PREGEN_ASM)
+            set_source_files_properties("${qjs_arm_leaves}" PROPERTIES GENERATED TRUE)
+        endif()
         target_sources(qjs PRIVATE "${qjs_arm_leaves}")
     endif()
     if(QJS_INTERP_FRAME_NATIVE_NUMERIC)
         set(qjs_arm_atod "${qjs_arm_vm_dir}/quickjs-linux-atod.c")
-        set_source_files_properties("${qjs_arm_atod}" PROPERTIES GENERATED TRUE)
-        target_sources(qjs PRIVATE "${qjs_arm_atod}" asm/arm64/linux/bigint-release.S)
+        if(NOT QJS_USE_PREGEN_ASM)
+            set_source_files_properties("${qjs_arm_atod}" PROPERTIES GENERATED TRUE)
+        endif()
+        if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+            target_sources(qjs PRIVATE "${qjs_arm_atod}" "${qjs_macos_arm64_bigint_asm}")
+        else()
+            target_sources(qjs PRIVATE "${qjs_arm_atod}" asm/arm64/linux/bigint-release.S)
+        endif()
     endif()
     if(QJS_INTERP_FRAME_COMPILER_PROJECTION AND QJS_BACKPORT_CONTEXT_OOM)
         set(qjs_arm_projection "${qjs_arm_vm_dir}/quickjs-linux-compiler-projection.c")
+        if(NOT QJS_USE_PREGEN_ASM)
+            set_source_files_properties("${qjs_arm_projection}" PROPERTIES GENERATED TRUE)
+        endif()
         set_source_files_properties(
             "${qjs_arm_projection}"
             PROPERTIES
-                GENERATED TRUE
                 COMPILE_DEFINITIONS
                 "QJS_INTERP_FRAME_INTERNAL_ENTRY;QJS_INTERP_FRAME_REGISTER_ABI;QJS_INTERP_FRAME_LINUX;QJS_LINUX_REGISTER_FOUNDATION;QJS_INTERP_FRAME_LINUX_SHARED"
         )
         target_sources(qjs PRIVATE "${qjs_arm_projection}")
     endif()
     target_include_directories(qjs PRIVATE "${qjs_arm_vm_dir}")
-    if(QJS_AARCH64_VM_INSTRUMENT)
+    if(QJS_AARCH64_VM_INSTRUMENT AND QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_AARCH64")
         target_compile_definitions(qjs PRIVATE QJS_AARCH64_VM_INSTRUMENT)
         target_compile_definitions(qjs-core PRIVATE QJS_AARCH64_VM_INSTRUMENT)
         target_sources(qjs PRIVATE src/arm64/linux/interpreter-observe.c)
@@ -560,11 +842,25 @@ target_compile_definitions(qjs PRIVATE ${qjs_defines})
 if(QJS_DEBUGGER)
     target_compile_definitions(qjs PUBLIC QJS_DEBUGGER)
 endif()
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/quickjs-turbo.h"
+               "${CMAKE_CURRENT_BINARY_DIR}/public-include/quickjs-turbo.h" COPYONLY)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/quickjs-turbo-debug.h"
+               "${CMAKE_CURRENT_BINARY_DIR}/public-include/quickjs-turbo-debug.h" COPYONLY)
 target_include_directories(
     qjs
-    PUBLIC $<BUILD_INTERFACE:${QJS_UPSTREAM_DIR}> $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    PUBLIC $<BUILD_INTERFACE:${QJS_UPSTREAM_DIR}>
+           $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/public-include>
            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(qjs PUBLIC ${qjs_libs})
+if(ANDROID
+   AND QJS_ANDROID_16KB_PAGE_SIZE
+   AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_link_options(qjs INTERFACE "-Wl,-z,max-page-size=16384")
+    if(BUILD_SHARED_LIBS)
+        target_link_options(qjs PRIVATE "-Wl,-z,max-page-size=16384")
+    endif()
+endif()
 
 # Pass a compiler definition so that Windows gets its declspec's right.
 get_target_property(QJS_LIB_TYPE qjs TYPE)
@@ -576,10 +872,24 @@ if(QJS_LIB_TYPE STREQUAL "SHARED_LIBRARY")
 endif()
 
 if(QJS_DEBUGGER)
-    add_library(
-        qjs-cdp STATIC
-        src/common/cdp/cdp-json.c src/common/cdp/cdp-remote-object.c src/common/cdp/cdp-profiler.c
-        src/common/cdp/cdp-protocol.c src/common/cdp/cdp-server.c)
+    # Layer 2 serverless CDP protocol core: zero socket or background-thread symbols.
+    add_library(qjs-cdp-core STATIC src/common/cdp/cdp-json.c src/common/cdp/cdp-remote-object.c
+                                    src/common/cdp/cdp-profiler.c src/common/cdp/cdp-protocol.c)
+    add_library(quickjs-turbo::qjs-cdp-core ALIAS qjs-cdp-core)
+    target_compile_features(qjs-cdp-core PRIVATE c_std_11)
+    if(BUILD_SHARED_LIBS)
+        set_target_properties(qjs-cdp-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
+    target_include_directories(
+        qjs-cdp-core
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/common/cdp"
+        PUBLIC $<BUILD_INTERFACE:${QJS_UPSTREAM_DIR}>
+               $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/public-include>
+               $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_link_libraries(qjs-cdp-core PUBLIC qjs)
+
+    # Layer 3 built-in HTTP/WebSocket dev server (thin shell over qjs-cdp-core).
+    add_library(qjs-cdp STATIC src/common/cdp/cdp-server.c)
     add_library(quickjs-turbo::qjs-cdp ALIAS qjs-cdp)
     target_compile_features(qjs-cdp PRIVATE c_std_11)
     if(BUILD_SHARED_LIBS)
@@ -587,16 +897,32 @@ if(QJS_DEBUGGER)
     endif()
     target_include_directories(
         qjs-cdp
-        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/common/cdp"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/common/cdp"
         PUBLIC $<BUILD_INTERFACE:${QJS_UPSTREAM_DIR}>
-               $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+               $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/public-include>
                $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-    target_link_libraries(qjs-cdp PUBLIC qjs)
+    target_link_libraries(qjs-cdp PUBLIC qjs-cdp-core)
     if(NOT WIN32
        AND NOT EMSCRIPTEN
+       AND NOT ANDROID
        AND NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
         find_package(Threads REQUIRED)
         target_link_libraries(qjs-cdp PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+    endif()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "WASI" OR EMSCRIPTEN)
+        # Flat WebAssembly/WASI host bridge over qjs-cdp-core for quickjs-wasi / Reactor embedders.
+        add_library(qjs-wasi-cdp STATIC src/wasm/wasi-cdp-bridge.c)
+        add_library(quickjs-turbo::qjs-wasi-cdp ALIAS qjs-wasi-cdp)
+        target_compile_features(qjs-wasi-cdp PRIVATE c_std_11)
+        target_include_directories(
+            qjs-wasi-cdp
+            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+            PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/wasm>
+                   $<BUILD_INTERFACE:${QJS_UPSTREAM_DIR}>
+                   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/public-include>
+                   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+        target_link_libraries(qjs-wasi-cdp PUBLIC qjs-cdp-core)
     endif()
 endif()
 
@@ -615,7 +941,7 @@ endif()
 
 if(NOT QJS_BUILD_LIBC)
     set(qjs_libc_source "${QJS_UPSTREAM_DIR}/quickjs-libc.c")
-    if(QJS_USE_PREGEN_ASM)
+    if(QJS_USE_PREGEN_ASM AND QJS_ENABLE_INTERP_FRAME)
         if(QJS_PREGEN_HAS_LIBC)
             set(qjs_libc_source "${CMAKE_CURRENT_BINARY_DIR}/generated/libc/quickjs-libc.c")
         elseif(QJS_DEBUGGER)
@@ -625,17 +951,45 @@ if(NOT QJS_BUILD_LIBC)
             )
         endif()
     endif()
-    add_library(qjs-libc STATIC EXCLUDE_FROM_ALL "${qjs_libc_source}")
+    set(_qjs_install_libc OFF)
+    if(QJS_ENABLE_INSTALL
+       AND QJS_BUILD_CLI
+       AND NOT IOS
+       AND NOT TVOS
+       AND NOT WATCHOS)
+        set(_qjs_install_libc ON)
+    endif()
+    if(_qjs_install_libc)
+        add_library(qjs-libc STATIC "${qjs_libc_source}")
+    else()
+        add_library(qjs-libc STATIC EXCLUDE_FROM_ALL "${qjs_libc_source}")
+    endif()
+    add_library(quickjs-turbo::qjs-libc ALIAS qjs-libc)
     qjs_apply_declared_backports(qjs-libc)
-    target_include_directories(qjs-libc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${QJS_UPSTREAM_DIR}")
+    target_include_directories(
+        qjs-libc
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+        PUBLIC $<BUILD_INTERFACE:${QJS_UPSTREAM_DIR}>
+               $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
     target_compile_definitions(qjs-libc PRIVATE ${qjs_defines})
-    target_link_libraries(qjs-libc PRIVATE ${qjs_libs} qjs)
+    target_link_libraries(
+        qjs-libc
+        PUBLIC qjs
+        PRIVATE ${qjs_libs})
 endif()
 
 if(EMSCRIPTEN)
-    add_executable(qjs_wasm ${qjs_sources})
+    set(qjs_wasm_sources ${qjs_sources})
+    if(QJS_ENABLE_INTERP_FRAME)
+        list(APPEND qjs_wasm_sources $<TARGET_OBJECTS:qjs-core>)
+    endif()
+    add_executable(qjs_wasm ${qjs_wasm_sources})
     target_include_directories(qjs_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${QJS_UPSTREAM_DIR}")
     qjs_apply_declared_backports(qjs_wasm)
+    if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WASM32_TURBO")
+        add_dependencies(qjs_wasm qjs-wasm32-vm-inputs)
+        target_compile_options(qjs_wasm PRIVATE ${qjs_wasm_compile_flags})
+    endif()
     target_link_options(
         qjs_wasm
         PRIVATE
@@ -666,7 +1020,7 @@ if(QJS_BUILD_CLI)
     set(qjs_cli_source "${QJS_UPSTREAM_DIR}/qjs.c")
     if(QJS_DEBUGGER)
         set(qjs_cli_gen "${CMAKE_CURRENT_BINARY_DIR}/generated/cli/qjs.c")
-        if(QJS_USE_PREGEN_ASM)
+        if(QJS_USE_PREGEN_ASM AND QJS_ENABLE_INTERP_FRAME)
             if(NOT QJS_PREGEN_HAS_CLI)
                 message(
                     FATAL_ERROR
@@ -695,6 +1049,12 @@ if(QJS_BUILD_CLI)
     endif()
     add_executable(qjs_exe "${QJS_UPSTREAM_DIR}/gen/repl.c" "${QJS_UPSTREAM_DIR}/gen/standalone.c"
                            "${qjs_cli_source}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        # Match upstream CMakeLists.txt (2 MiB): stack_top must exceed
+        # JS_DEFAULT_STACK_SIZE (1 MiB) so update_stack_limit() keeps a non-zero
+        # linear-memory stack guard instead of disabling stack overflow checks.
+        target_link_options(qjs_exe PRIVATE -Wl,-z,stack-size=2097152)
+    endif()
     add_qjs_libc_if_needed(qjs_exe)
     add_static_if_needed(qjs_exe)
     set_target_properties(
@@ -704,6 +1064,80 @@ if(QJS_BUILD_CLI)
                    COMPILE_PDB_NAME "qjs_cli")
     target_compile_definitions(qjs_exe PRIVATE ${qjs_defines})
     target_link_libraries(qjs_exe PRIVATE qjs)
+    set(_qjs_cli_sanitizers "")
+    if(QJS_ENABLE_ASAN)
+        list(APPEND _qjs_cli_sanitizers "asan")
+    endif()
+    if(QJS_ENABLE_MSAN)
+        list(APPEND _qjs_cli_sanitizers "msan")
+    endif()
+    if(QJS_ENABLE_TSAN)
+        list(APPEND _qjs_cli_sanitizers "tsan")
+    endif()
+    if(QJS_ENABLE_UBSAN)
+        if(CMAKE_SYSTEM_NAME STREQUAL "WASI"
+           OR EMSCRIPTEN
+           OR (ANDROID
+               AND QJS_SANITIZE_NATIVE_VM
+               AND NOT QJS_ENABLE_ASAN))
+            list(APPEND _qjs_cli_sanitizers "ubsan-trap")
+        else()
+            list(APPEND _qjs_cli_sanitizers "ubsan")
+        endif()
+    endif()
+    if(_qjs_cli_sanitizers)
+        string(JOIN "+" _qjs_cli_sanitizer ${_qjs_cli_sanitizers})
+    else()
+        set(_qjs_cli_sanitizer "none")
+    endif()
+    # Compile a tiny private non-linked probe object with the exact active config flags
+    # so qjs-cli-build-receipt.json reflects the true preprocessed backend (handling
+    # per-config flags and multi-token -D macros without affecting qjs_exe bytes or SDK).
+    add_library(qjs_cli_backend_probe OBJECT src/common/internal/cli-backend-probe.c)
+    target_include_directories(qjs_cli_backend_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+                                                             "${QJS_UPSTREAM_DIR}")
+    target_compile_definitions(qjs_cli_backend_probe PRIVATE ${qjs_defines})
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        # Override explicit -flto / -flto=thin in CMAKE_C_FLAGS so the private non-linked
+        # probe object is always emitted as a plain object (never LLVM/GCC bitcode).
+        target_compile_options(qjs_cli_backend_probe PRIVATE -fno-lto)
+    elseif(MSVC)
+        target_compile_options(qjs_cli_backend_probe PRIVATE /GL-)
+    endif()
+    set_target_properties(
+        qjs_cli_backend_probe
+        PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
+                   INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+                   INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF
+                   INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL OFF
+                   INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF)
+    add_dependencies(qjs_exe qjs_cli_backend_probe)
+    set_property(
+        TARGET qjs_exe
+        APPEND
+        PROPERTY LINK_DEPENDS "$<TARGET_OBJECTS:qjs_cli_backend_probe>"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/WriteCliBuildReceipt.cmake")
+    add_custom_command(
+        TARGET qjs_exe
+        POST_BUILD
+        COMMAND
+            "${CMAKE_COMMAND}" "-DFILE=$<TARGET_FILE:qjs_exe>"
+            "-DPROBE_OBJ=$<TARGET_OBJECTS:qjs_cli_backend_probe>"
+            "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/qjs-cli-build-receipt.json"
+            "-DBACKEND=${QJS_FRAME_BACKEND_EFFECTIVE}" "-DSANITIZER=${_qjs_cli_sanitizer}"
+            "-DHYBRID_GC=$<BOOL:${QJS_HYBRID_GC}>" "-DSYSTEM_NAME=${CMAKE_SYSTEM_NAME}"
+            "-DBUILD_TYPE=$<CONFIG>" -P
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/WriteCliBuildReceipt.cmake"
+        VERBATIM)
+    if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+        set(qjs_macos_arm64_order_file
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/arm64/macos/hot-order.txt")
+        target_link_options(qjs_exe PRIVATE "LINKER:-order_file,${qjs_macos_arm64_order_file}")
+        set_property(
+            TARGET qjs_exe
+            APPEND
+            PROPERTY LINK_DEPENDS "${qjs_macos_arm64_order_file}")
+    endif()
     if(QJS_DEBUGGER)
         target_include_directories(qjs_exe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(qjs_exe PRIVATE quickjs-turbo::qjs-cdp)
@@ -728,6 +1162,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
         target_compile_definitions(qjs PRIVATE BUILDING_QJS_SHARED)
         target_compile_definitions(qjs_wasi PRIVATE ${qjs_defines} BUILDING_QJS_SHARED)
         target_link_libraries(qjs_wasi qjs)
+        if(QJS_DEBUGGER)
+            target_link_libraries(qjs_wasi qjs-wasi-cdp)
+            # Pull wasi-cdp-bridge.c.o out of libqjs-wasi-cdp.a so the shipped
+            # WASI Reactor exports all 9 QJS_WasmCdp* functions and imports the
+            # 2 env.qjs_cdp_host_* callbacks without modifying upstream qjs-wasi-reactor.c.
+            target_link_options(qjs_wasi PRIVATE -Wl,--undefined=QJS_WasmCdpAttach)
+        endif()
         target_link_options(
             qjs_wasi
             PRIVATE
@@ -767,15 +1208,28 @@ if(QJS_BUILD_CLI)
     # Interrupt test
     #
 
-    add_executable(api-test "${QJS_UPSTREAM_DIR}/api-test.c")
-    target_compile_definitions(api-test PRIVATE ${qjs_defines})
-    target_link_libraries(api-test PRIVATE qjs)
-    add_qjs_libc_if_needed(api-test)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI" AND NOT EMSCRIPTEN)
+        add_executable(api-test "${QJS_UPSTREAM_DIR}/api-test.c")
+        target_compile_definitions(api-test PRIVATE ${qjs_defines})
+        target_link_libraries(api-test PRIVATE qjs)
+        add_qjs_libc_if_needed(api-test)
+    endif()
 
-    add_executable(lre-test "${QJS_UPSTREAM_DIR}/lre-test.c" "${QJS_UPSTREAM_DIR}/libregexp.c"
-                            "${QJS_UPSTREAM_DIR}/libunicode.c")
-    target_include_directories(lre-test PRIVATE "${QJS_UPSTREAM_DIR}")
+    if(qjs_use_turbo_regexp)
+        add_executable(
+            lre-test "${QJS_UPSTREAM_DIR}/lre-test.c" src/common/regexp/libregexp.c
+                     src/common/regexp/unicode/regexp-unicode.c "${QJS_UPSTREAM_DIR}/libunicode.c")
+        target_include_directories(lre-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+                                                    "${QJS_UPSTREAM_DIR}")
+    else()
+        add_executable(lre-test "${QJS_UPSTREAM_DIR}/lre-test.c" "${QJS_UPSTREAM_DIR}/libregexp.c"
+                                "${QJS_UPSTREAM_DIR}/libunicode.c")
+        target_include_directories(lre-test PRIVATE "${QJS_UPSTREAM_DIR}")
+    endif()
     target_compile_definitions(lre-test PRIVATE ${qjs_defines})
+    if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        target_link_options(lre-test PRIVATE -Wl,-z,stack-size=1048576)
+    endif()
 
     # Unicode generator
     #
@@ -792,6 +1246,9 @@ if(QJS_BUILD_CLI)
                                                        "${QJS_UPSTREAM_DIR}")
     target_compile_definitions(function_source PRIVATE ${qjs_defines})
     target_link_libraries(function_source PRIVATE qjs)
+    if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        target_link_options(function_source PRIVATE -Wl,-z,stack-size=1048576)
+    endif()
 endif()
 
 # Examples
@@ -859,7 +1316,12 @@ if(QJS_ENABLE_INSTALL)
     install(FILES "${QJS_UPSTREAM_DIR}/quickjs.h" "${CMAKE_CURRENT_SOURCE_DIR}/quickjs-turbo.h"
                   "${CMAKE_CURRENT_SOURCE_DIR}/quickjs-turbo-debug.h"
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-    if(QJS_BUILD_LIBC)
+    if(QJS_BUILD_LIBC
+       OR (QJS_BUILD_CLI
+           AND NOT IOS
+           AND NOT TVOS
+           AND NOT WATCHOS
+          ))
         install(FILES "${QJS_UPSTREAM_DIR}/quickjs-libc.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     endif()
     if(QJS_BUILD_CLI
@@ -882,18 +1344,117 @@ if(QJS_ENABLE_INSTALL)
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-    if(QJS_DEBUGGER)
+    if(NOT QJS_BUILD_LIBC
+       AND QJS_BUILD_CLI
+       AND NOT IOS
+       AND NOT TVOS
+       AND NOT WATCHOS)
         install(
-            TARGETS qjs-cdp
+            TARGETS qjs-libc
             EXPORT quickjs-turboConfig
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
             ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
     endif()
+    if(QJS_DEBUGGER)
+        install(
+            TARGETS qjs-cdp-core qjs-cdp
+            EXPORT quickjs-turboConfig
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+        if(TARGET qjs-wasi-cdp)
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/wasm/wasi-cdp-bridge.h"
+                    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+            install(
+                TARGETS qjs-wasi-cdp
+                EXPORT quickjs-turboConfig
+                RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+                LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+                ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+        endif()
+    endif()
     install(
         EXPORT quickjs-turboConfig
         NAMESPACE quickjs-turbo::
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/quickjs-turbo)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" QJS_TURBO_PC_VERSION)
+    string(STRIP "${QJS_TURBO_PC_VERSION}" QJS_TURBO_PC_VERSION)
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(QJS_TURBO_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(QJS_TURBO_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _qjs_pc_prefix_rel
+             "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+             "${CMAKE_CURRENT_BINARY_DIR}")
+        string(REGEX REPLACE "/$" "" _qjs_pc_prefix_rel "${_qjs_pc_prefix_rel}")
+        set(QJS_TURBO_PC_PREFIX "\${pcfiledir}/${_qjs_pc_prefix_rel}")
+        set(QJS_TURBO_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(QJS_TURBO_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(QJS_TURBO_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    set(_qjs_pc_dep_libs "")
+    foreach(_qjs_lib IN LISTS qjs_libs)
+        if(_qjs_lib STREQUAL "")
+            continue()
+        elseif(CMAKE_SYSTEM_NAME STREQUAL "WASI" AND _qjs_lib STREQUAL "dl")
+            continue()
+        elseif(_qjs_lib MATCHES "^-")
+            list(APPEND _qjs_pc_dep_libs "${_qjs_lib}")
+        else()
+            list(APPEND _qjs_pc_dep_libs "-l${_qjs_lib}")
+        endif()
+    endforeach()
+    if(QJS_DEBUGGER
+       AND NOT WIN32
+       AND NOT EMSCRIPTEN
+       AND NOT ANDROID
+       AND NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        # Modern glibc >= 2.34 leaves CMAKE_THREAD_LIBS_INIT empty, but libqjs.a
+        # still references pthread_* symbols when QJS_DEBUGGER=ON. Emit -lpthread
+        # explicitly so the installed .pc file also links cleanly on glibc < 2.34,
+        # musl, and BSD consumers.
+        list(APPEND _qjs_pc_dep_libs "-lpthread")
+    endif()
+    if(_qjs_pc_dep_libs)
+        list(REMOVE_DUPLICATES _qjs_pc_dep_libs)
+    endif()
+    string(JOIN " " _qjs_pc_dep_libs_str ${_qjs_pc_dep_libs})
+    if(QJS_DEBUGGER)
+        set(QJS_TURBO_PC_CFLAGS " -DQJS_DEBUGGER")
+    else()
+        set(QJS_TURBO_PC_CFLAGS "")
+    endif()
+    if(BUILD_SHARED_LIBS)
+        set(QJS_TURBO_PC_LIBS "")
+        set(QJS_TURBO_PC_LIBS_PRIVATE "${_qjs_pc_dep_libs_str}")
+    else()
+        if(_qjs_pc_dep_libs_str STREQUAL "")
+            set(QJS_TURBO_PC_LIBS "")
+        else()
+            set(QJS_TURBO_PC_LIBS " ${_qjs_pc_dep_libs_str}")
+        endif()
+        set(QJS_TURBO_PC_LIBS_PRIVATE "")
+    endif()
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/quickjs-turbo.pc.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/quickjs-turbo.pc" @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/quickjs-turbo.pc"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+    if(QJS_DEBUGGER)
+        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/quickjs-turbo-cdp.pc.in"
+                       "${CMAKE_CURRENT_BINARY_DIR}/quickjs-turbo-cdp.pc" @ONLY)
+        install(FILES "${CMAKE_CURRENT_BINARY_DIR}/quickjs-turbo-cdp.pc"
+                DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+        if(TARGET qjs-wasi-cdp)
+            configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/quickjs-turbo-wasi-cdp.pc.in"
+                           "${CMAKE_CURRENT_BINARY_DIR}/quickjs-turbo-wasi-cdp.pc" @ONLY)
+            install(FILES "${CMAKE_CURRENT_BINARY_DIR}/quickjs-turbo-wasi-cdp.pc"
+                    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+        endif()
+    endif()
     install(FILES "${QJS_UPSTREAM_DIR}/LICENSE" DESTINATION ${CMAKE_INSTALL_DOCDIR})
     install(DIRECTORY "${QJS_UPSTREAM_DIR}/examples" DESTINATION ${CMAKE_INSTALL_DOCDIR})
 endif()
@@ -906,18 +1467,37 @@ elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64")
 endif()
 if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_AARCH64")
     include(cmake/arm64/Install.cmake)
+elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+    include(cmake/arm64/macos/Install.cmake)
+elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "ANDROID_ARM64")
+    include(cmake/arm64/android/Install.cmake)
 endif()
 if(QJS_FRAME_BUILD_TESTS)
     if(NOT QJS_BUILD_CLI)
         message(FATAL_ERROR "QJS_FRAME_BUILD_TESTS requires QJS_BUILD_CLI=ON")
     endif()
+    if(QJS_DEBUGGER)
+        target_compile_definitions(qjs PRIVATE QJS_DEBUGGER_TEST_PROBES=1)
+        if(TARGET qjs-core)
+            target_compile_definitions(qjs-core PRIVATE QJS_DEBUGGER_TEST_PROBES=1)
+        endif()
+    endif()
+    # Internal tests may include vm/src/* headers without exposing vm/ on qjs's PUBLIC interface.
+    include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
     include(cmake/common/InterpreterTests.cmake)
     if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_AARCH64")
         include(cmake/arm64/InterpreterTests.cmake)
+    elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_ARM64")
+        include(cmake/arm64/macos/InterpreterTests.cmake)
     elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_X86_64")
         include(cmake/x86/linux/InterpreterTests.cmake)
     elseif(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "MACOS_X86_64")
         include(cmake/x86/macos/InterpreterTests.cmake)
+    elseif(
+        QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "WASM32_TURBO"
+        OR CMAKE_SYSTEM_NAME STREQUAL "WASI"
+        OR EMSCRIPTEN)
+        include(cmake/wasm/InterpreterTests.cmake)
     endif()
     if(TARGET linux-argument-constructor OR TARGET aarch64-arguments-constructor)
         set(qjs_test_has_argument_counter ON)
@@ -928,7 +1508,7 @@ endif()
 if(QJS_ENABLE_INSTALL
    AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/architecture/arm64/LINUX-AARCH64-HARDWARE.txt"
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/architecture/arm64/LINUX-AARCH64-HARDWARE.md"
             DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 endif()
 

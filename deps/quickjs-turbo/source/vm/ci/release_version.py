@@ -123,7 +123,9 @@ def write_sdk_metadata(sdk_dir: Path, info: ReleaseInfo, *, platform: str, git_s
     return out_path
 
 
-def write_release_notes(md_path: Path, info: ReleaseInfo, *, git_sha: str) -> Path:
+def write_release_notes(
+    md_path: Path, info: ReleaseInfo, *, git_sha: str, vm_root: Path | None = None
+) -> Path:
     """Write structured Release Metadata Markdown header for GitHub Release notes."""
     commit_display = git_sha or "unknown"
     lines = [
@@ -143,17 +145,29 @@ def write_release_notes(md_path: Path, info: ReleaseInfo, *, git_sha: str) -> Pa
             f"- `quickjs-turbo-{info.tag}-linux-aarch64-sdk.tar.gz` "
             "(`LINUX_AARCH64` native register VM + pre-generated ASM bundle)"
         ),
+        (
+            f"- `quickjs-turbo-{info.tag}-android-ndk-sdk.tar.gz` "
+            "(`ANDROID_ARM64` native register VM on `arm64-v8a` + `PORTABLE` on "
+            "`armeabi-v7a`/`x86_64`/`x86` + `android_arm64` pre-generated ASM bundle)"
+        ),
         f"- `quickjs-turbo-{info.tag}-macos-x86_64-sdk.tar.gz` (`MACOS_X86_64` native Mach-O register VM + pre-generated ASM bundle)",
+        f"- `quickjs-turbo-{info.tag}-macos-arm64-sdk.tar.gz` (`MACOS_ARM64` native Mach-O register VM + pre-generated ASM bundle)",
         f"- `quickjs-turbo-{info.tag}-windows-x86_64-msvc-md-sdk.zip` (`WIN_X86_64` MSVC `/MD` + pre-generated ASM bundle)",
         (
             f"- `quickjs-turbo-{info.tag}-windows-x86_64-msvc-mt-sdk.zip` "
             "(`WIN_X86_64` MSVC `/MT` static CRT + pre-generated ASM bundle)"
         ),
         f"- `quickjs-turbo-{info.tag}-windows-x86_64-mingw-sdk.zip` (`WIN_X86_64` MinGW GCC 13.1 + pre-generated ASM bundle)",
-        f"- `quickjs-turbo-{info.tag}-macos-arm64-portable-sdk.tar.gz` (`PORTABLE` C fallback)",
         "- `SHA256SUMS.txt` (SHA-256 checksums for all archives)",
         "",
     ]
+    if vm_root is not None:
+        curated = vm_root.resolve() / "docs" / "releases" / f"{info.tag}.md"
+        if curated.is_file():
+            body = curated.read_text(encoding="utf-8").strip()
+            if body:
+                lines.append(body)
+                lines.append("")
     md_path.parent.mkdir(parents=True, exist_ok=True)
     with md_path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines))
@@ -201,7 +215,9 @@ def main(argv: list[str] | None = None) -> int:
             git_sha=args.git_sha,
         )
     if args.write_release_notes:
-        write_release_notes(args.write_release_notes, info, git_sha=args.git_sha)
+        write_release_notes(
+            args.write_release_notes, info, git_sha=args.git_sha, vm_root=args.vm_root
+        )
 
     prerelease_str = "true" if info.prerelease else "false"
     print(

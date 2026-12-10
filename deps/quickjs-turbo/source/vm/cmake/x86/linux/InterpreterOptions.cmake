@@ -15,12 +15,11 @@ elseif((NOT QJS_USE_PREGEN_ASM AND NOT CMAKE_GENERATOR STREQUAL "Ninja") OR CMAK
 elseif(
     BUILD_SHARED_LIBS
     OR QJS_BUILD_CLI_STATIC
-    OR QJS_ENABLE_ASAN
     OR QJS_ENABLE_MSAN
     OR QJS_ENABLE_TSAN
-    OR QJS_ENABLE_UBSAN)
+    OR ((QJS_ENABLE_ASAN OR QJS_ENABLE_UBSAN) AND NOT QJS_SANITIZE_NATIVE_VM))
     set(frame_unavailable
-        "Linux shared-library, fully static CLI and sanitizer native profiles are not qualified yet"
+        "Linux shared-library, fully static CLI and non-opted-in sanitizer native profiles are not qualified yet"
     )
 elseif(QJS_INTERP_FRAME_DIAGNOSTICS)
     set(frame_unavailable "Linux native diagnostic record profile is not implemented yet")
@@ -123,7 +122,7 @@ message(
     STATUS "QuickJS frame backend: ${QJS_FRAME_BACKEND_EFFECTIVE} (requested ${frame_requested})")
 file(
     WRITE "${CMAKE_CURRENT_BINARY_DIR}/interpreter-backend.json"
-    "{\"schema\":1,\"requested\":\"${frame_requested}\",\"effective\":\"${QJS_FRAME_BACKEND_EFFECTIVE}\",\"fallback_reason\":\"${frame_unavailable}\",\"qualification\":\"See docs/architecture/x86/linux/LINUX-PORT.txt for the current qualification scope\"}\n"
+    "{\"schema\":1,\"requested\":\"${frame_requested}\",\"effective\":\"${QJS_FRAME_BACKEND_EFFECTIVE}\",\"fallback_reason\":\"${frame_unavailable}\",\"qualification\":\"See docs/architecture/x86/linux/LINUX-PORT.md for the current qualification scope\"}\n"
 )
 
 if(QJS_FRAME_BACKEND_EFFECTIVE STREQUAL "LINUX_X86_64")

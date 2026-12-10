@@ -2183,6 +2183,25 @@ static void test_loopback_http_and_ws_server(void)
                           sizeof(ws_hdr)) == TEST_INVALID_SOCK &&
               strstr(ws_hdr, "403 Forbidden") != NULL,
           "T6 CSWSH https:// Origin rejected 403");
+    CHECK(test_ws_connect(port, ws_path, "Origin: null\r\n", ws_hdr, sizeof(ws_hdr)) ==
+                  TEST_INVALID_SOCK &&
+              strstr(ws_hdr, "403 Forbidden") != NULL,
+          "T6 CSWSH Origin: null rejected 403");
+    {
+        char long_origin[360];
+        memset(long_origin, 'a', 300);
+        long_origin[300] = '\0';
+        char hdr[400];
+        snprintf(hdr, sizeof(hdr), "Origin: http://%s.example\r\n", long_origin);
+        CHECK(test_ws_connect(port, ws_path, hdr, ws_hdr, sizeof(ws_hdr)) == TEST_INVALID_SOCK &&
+                  strstr(ws_hdr, "403 Forbidden") != NULL,
+              "T6 CSWSH >=256-byte Origin rejected 403");
+    }
+    CHECK(test_ws_connect(port, ws_path,
+                          "Origin: devtools://devtools\r\nOrigin: http://attacker.example\r\n",
+                          ws_hdr, sizeof(ws_hdr)) == TEST_INVALID_SOCK &&
+              strstr(ws_hdr, "403 Forbidden") != NULL,
+          "T6 CSWSH duplicate Origin rejected 403");
     CHECK(test_ws_connect(port, "/00000000-0000-4000-8000-000000000000", NULL, ws_hdr,
                           sizeof(ws_hdr)) == TEST_INVALID_SOCK &&
               strstr(ws_hdr, "404 Not Found") != NULL,
@@ -2735,7 +2754,7 @@ static void test_audit_m2_server_regressions(void)
     {
         JSRuntime *rt = JS_NewRuntime();
         JSContext *ctx = JS_NewContext(rt);
-        QJSTurboInfo ti0, ti_prof;
+        QJSTurboInfo ti0 = {0}, ti_prof = {0};
         QJSCdpServerOptions opts;
         QJSCdpSession *s;
         uint16_t port;
@@ -2842,7 +2861,7 @@ static void test_m4_cdp_profiler_and_heap_profiler(void)
 {
     JSRuntime *rt = JS_NewRuntime();
     JSContext *ctx = JS_NewContext(rt);
-    QJSTurboInfo ti0, ti_cur;
+    QJSTurboInfo ti0 = {0}, ti_cur = {0};
     MemHarness h;
     QJSCdpSession *s;
     const char *resp;
@@ -2988,11 +3007,23 @@ static void test_m4_cdp_profiler_and_heap_profiler(void)
     {
         size_t mi;
         int chunk_events = 0, prog_finished = 0, saw_marker = 0, saw_fffd = 0;
+        int saw_trace_fn_fields = 0, saw_trace_node_fields = 0;
+        int saw_sample_fields = 0, saw_location_fields = 0, saw_extra_native = 0;
         for (mi = 0; mi < h.count; mi++) {
             if (strstr(h.msgs[mi].json, "\"HeapProfiler.addHeapSnapshotChunk\"") != NULL) {
                 chunk_events++;
                 if (strstr(h.msgs[mi].json, "hp_marker_77") != NULL)
                     saw_marker = 1;
+                if (strstr(h.msgs[mi].json, "trace_function_info_fields") != NULL)
+                    saw_trace_fn_fields = 1;
+                if (strstr(h.msgs[mi].json, "trace_node_fields") != NULL)
+                    saw_trace_node_fields = 1;
+                if (strstr(h.msgs[mi].json, "sample_fields") != NULL)
+                    saw_sample_fields = 1;
+                if (strstr(h.msgs[mi].json, "location_fields") != NULL)
+                    saw_location_fields = 1;
+                if (strstr(h.msgs[mi].json, "extra_native_bytes") != NULL)
+                    saw_extra_native = 1;
                 if (strstr(h.msgs[mi].json, "\xEF\xBF\xBD") != NULL ||
                     strstr(h.msgs[mi].json, "\\ufffd") != NULL ||
                     strstr(h.msgs[mi].json, "\\uFFFD") != NULL)
@@ -3006,6 +3037,9 @@ static void test_m4_cdp_profiler_and_heap_profiler(void)
         CHECK(chunk_events >= 3, "T8-M4 emitted >= 3 addHeapSnapshotChunk events");
         CHECK(prog_finished == 1, "T8-M4 emitted finished progress event");
         CHECK(saw_marker == 1, "T8-M4 snapshot chunks contain hp_marker_77");
+        CHECK(saw_trace_fn_fields == 1 && saw_trace_node_fields == 1 && saw_sample_fields == 1 &&
+                  saw_location_fields == 1 && saw_extra_native == 1,
+              "T8-M4 snapshot emits required Chrome DevTools V8 meta fields");
         CHECK(saw_fffd == 0, "T8-M4 P1-03 zero U+FFFD corruption across UTF-8 chunk seams");
     }
 
@@ -3079,6 +3113,590 @@ static void test_m4_cdp_profiler_and_heap_profiler(void)
     JS_FreeRuntime(rt);
 }
 
+typedef struct EmbedderHookSpy {
+    int signal_nonnull_count;
+    int signal_null_count;
+    int sampling_on_count;
+    int sampling_off_count;
+    uint32_t last_interval_us;
+    int pause_enter_count;
+    int pause_exit_count;
+    int abort_snapshots;
+    int terminate_in_pump;
+} EmbedderHookSpy;
+
+static void spy_on_signal_update(QJSDebugSignal *sig, void *opaque)
+{
+    EmbedderHookSpy *spy = (EmbedderHookSpy *)opaque;
+    if (sig)
+        spy->signal_nonnull_count++;
+    else
+        spy->signal_null_count++;
+}
+
+static void spy_on_sampling(int active, uint32_t interval_us, void *opaque)
+{
+    EmbedderHookSpy *spy = (EmbedderHookSpy *)opaque;
+    if (active) {
+        spy->sampling_on_count++;
+        spy->last_interval_us = interval_us;
+    } else {
+        spy->sampling_off_count++;
+    }
+}
+
+static void spy_on_pause_state(QJSCdpSession *session, int is_paused, void *opaque)
+{
+    EmbedderHookSpy *spy = (EmbedderHookSpy *)opaque;
+    (void)session;
+    if (is_paused)
+        spy->pause_enter_count++;
+    else
+        spy->pause_exit_count++;
+}
+
+static int spy_should_abort_snapshot(void *opaque)
+{
+    EmbedderHookSpy *spy = (EmbedderHookSpy *)opaque;
+    return spy->abort_snapshots;
+}
+
+static int spy_terminate_pump(QJSCdpSession *session, int wait_ms, void *opaque)
+{
+    MemHarness *h = (MemHarness *)opaque;
+    (void)wait_ms;
+    (void)h;
+    QJS_CdpAbortOutput(session);
+    QJS_CdpTerminateFromPause(session);
+    return 0;
+}
+
+static void test_cdp_embedder_hooks_and_serverless_controls(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    MemHarness h;
+    EmbedderHookSpy spy;
+    QJSCdpEmbedderHooks hooks;
+    QJSCdpSession *s;
+    const char *resp;
+
+    harness_init(&h);
+    memset(&spy, 0, sizeof(spy));
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.struct_size = (uint32_t)sizeof(hooks);
+    hooks.on_signal_update = spy_on_signal_update;
+    hooks.on_sampling_change = spy_on_sampling;
+    hooks.on_pause_state_change = spy_on_pause_state;
+    hooks.should_abort_snapshot = spy_should_abort_snapshot;
+
+    s = QJS_CdpCreate(ctx, harness_send_cb, spy_terminate_pump, &h);
+    CHECK(s != NULL, "T9-EMB QJS_CdpCreate");
+    QJS_CdpSetEmbedderHooks(s, &hooks, &spy);
+
+    CHECK(QJS_CdpOnClientConnected(s) == 0, "T9-EMB connect");
+    CHECK(spy.signal_nonnull_count == 1, "T9-EMB on_signal_update(non-null) fired");
+
+    /* Fast pause must be gated (0) before Debugger.enable. */
+    CHECK(QJS_CdpRequestFastPause(s) == 0, "T9-EMB fast pause gated when Debugger disabled");
+
+    resp = dispatch_and_get(s, &h, 1, "{\"id\":1,\"method\":\"Profiler.enable\"}");
+    CHECK(resp != NULL && strstr(resp, "\"result\":{}") != NULL, "T9-EMB Profiler.enable");
+    resp = dispatch_and_get(s, &h, 2,
+                            "{\"id\":2,\"method\":\"Profiler.setSamplingInterval\","
+                            "\"params\":{\"interval\":250}}");
+    CHECK(resp != NULL && strstr(resp, "\"result\":{}") != NULL, "T9-EMB setSamplingInterval");
+    resp = dispatch_and_get(s, &h, 3, "{\"id\":3,\"method\":\"Profiler.start\"}");
+    CHECK(resp != NULL && strstr(resp, "\"result\":{}") != NULL, "T9-EMB Profiler.start");
+    CHECK(spy.sampling_on_count == 1 && spy.last_interval_us == 250u,
+          "T9-EMB on_sampling_change(1, 250)");
+    resp = dispatch_and_get(s, &h, 4, "{\"id\":4,\"method\":\"Profiler.stop\"}");
+    CHECK(resp != NULL && strstr(resp, "\"profile\"") != NULL, "T9-EMB Profiler.stop");
+    CHECK(spy.sampling_off_count >= 1, "T9-EMB on_sampling_change(0)");
+
+    /* Embedder abort hook cancels HeapProfiler.takeHeapSnapshot cleanly. */
+    spy.abort_snapshots = 1;
+    resp = dispatch_and_get(s, &h, 5, "{\"id\":5,\"method\":\"HeapProfiler.takeHeapSnapshot\"}");
+    CHECK(resp != NULL && strstr(resp, "\"error\"") != NULL,
+          "T9-EMB HeapProfiler.takeHeapSnapshot aborted by embedder hook");
+    spy.abort_snapshots = 0;
+
+    /* Enable Debugger, verify Runtime.getIsolateId and session-unique debuggerId. */
+    char dbg_id_1[64] = {0}, iso_id_1[64] = {0};
+    resp = dispatch_and_get(s, &h, 60, "{\"id\":60,\"method\":\"Runtime.getIsolateId\"}");
+    CHECK(resp != NULL && extract_json_field_str(resp, "id", iso_id_1, sizeof(iso_id_1)) &&
+              strncmp(iso_id_1, "qjs-iso-", 8) == 0,
+          "T9-EMB Runtime.getIsolateId returns session id");
+    resp = dispatch_and_get(s, &h, 6, "{\"id\":6,\"method\":\"Debugger.enable\"}");
+    CHECK(resp != NULL && extract_json_field_str(resp, "debuggerId", dbg_id_1, sizeof(dbg_id_1)) &&
+              strncmp(dbg_id_1, "qjs-dbg-", 8) == 0,
+          "T9-EMB Debugger.enable");
+    CHECK(QJS_CdpRequestFastPause(s) == 1, "T9-EMB QJS_CdpRequestFastPause signaled");
+
+    size_t count_before = h.count;
+    JSValue rv = JS_Eval(ctx, "debugger;", 9, "cdp_term.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsException(rv), "T9-EMB terminate-from-pause threw exception");
+    CHECK(spy.pause_enter_count == 1 && spy.pause_exit_count == 1,
+          "T9-EMB on_pause_state_change(1 -> 0)");
+    JSHardUnwindDiag diag;
+    CHECK(JS_ConsumeHardUnwindException(ctx, &diag) == 1,
+          "T9-EMB hard unwind consumed after QJS_CdpTerminateFromPause");
+    /* Verify QJS_CdpAbortOutput suppressed Debugger.resumed after pause exit. */
+    int saw_resumed = 0;
+    for (size_t i = count_before; i < h.count; i++) {
+        if (strstr(h.msgs[i].json, "\"Debugger.resumed\"") != NULL)
+            saw_resumed = 1;
+    }
+    CHECK(saw_resumed == 0, "T9-EMB QJS_CdpAbortOutput suppressed Debugger.resumed");
+
+    /* P1-4: Terminate from Promise rejection pause must abort execution immediately so
+     * subsequent statements never execute (both Promise.reject and new Promise executor). */
+    {
+        JSRuntime *rt2 = JS_NewRuntime();
+        JSContext *ctx2 = JS_NewContext(rt2);
+        MemHarness h2;
+        QJSCdpSession *s2;
+        const char *r2;
+
+        harness_init(&h2);
+        s2 = QJS_CdpCreate(ctx2, harness_send_cb, spy_terminate_pump, &h2);
+        CHECK(s2 != NULL, "T9-P1-4 QJS_CdpCreate");
+        CHECK(QJS_CdpOnClientConnected(s2) == 0, "T9-P1-4 connect");
+        char dbg_id_2[64] = {0}, iso_id_2[64] = {0};
+        r2 = dispatch_and_get(s2, &h2, 100, "{\"id\":100,\"method\":\"Runtime.getIsolateId\"}");
+        CHECK(r2 != NULL && extract_json_field_str(r2, "id", iso_id_2, sizeof(iso_id_2)) &&
+                  strncmp(iso_id_2, "qjs-iso-", 8) == 0 && strcmp(iso_id_1, iso_id_2) != 0,
+              "T9-P1-4 Runtime.getIsolateId unique across concurrent sessions");
+        r2 = dispatch_and_get(s2, &h2, 1, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+        CHECK(r2 != NULL && extract_json_field_str(r2, "debuggerId", dbg_id_2, sizeof(dbg_id_2)) &&
+                  strncmp(dbg_id_2, "qjs-dbg-", 8) == 0 && strcmp(dbg_id_1, dbg_id_2) != 0,
+              "T9-P1-4 Debugger.enable debuggerId unique across concurrent sessions");
+        r2 = dispatch_and_get(
+            s2, &h2, 2,
+            "{\"id\":2,\"method\":\"Debugger.setPauseOnExceptions\",\"params\":{\"state\":\"uncaught\"}}");
+        CHECK(r2 != NULL && strstr(r2, "\"result\":{}") != NULL,
+              "T9-P1-4 setPauseOnExceptions(uncaught)");
+
+        const char *js_rej =
+            "globalThis.__afterRej = 0; Promise.reject('boom'); globalThis.__afterRej = 1;";
+        JSValue rv1 = JS_Eval(ctx2, js_rej, strlen(js_rej), "cdp_rej1.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsException(rv1), "T9-P1-4 Promise.reject pause terminated cleanly");
+        JSHardUnwindDiag d1;
+        CHECK(JS_ConsumeHardUnwindException(ctx2, &d1) == 1,
+              "T9-P1-4 hard unwind consumed after Promise.reject");
+        JSValue chk1 = JS_Eval(ctx2, "__afterRej", 10, "chk1.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v1 = -1;
+        CHECK(!JS_IsException(chk1) && JS_ToInt32(ctx2, &v1, chk1) == 0 && v1 == 0,
+              "T9-P1-4 statement after Promise.reject did NOT execute");
+        JS_FreeValue(ctx2, chk1);
+
+        const char *js_ctor =
+            "globalThis.__afterCtor = 0; new Promise((_, rej) => { rej('boom2'); globalThis.__afterCtor = 2; }); globalThis.__afterCtor = 3;";
+        JSValue rv2 = JS_Eval(ctx2, js_ctor, strlen(js_ctor), "cdp_rej2.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsException(rv2), "T9-P1-4 new Promise(reject) pause terminated cleanly");
+        JSHardUnwindDiag d2;
+        CHECK(JS_ConsumeHardUnwindException(ctx2, &d2) == 1,
+              "T9-P1-4 hard unwind consumed after new Promise(reject)");
+        JSValue chk2 = JS_Eval(ctx2, "__afterCtor", 11, "chk2.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v2 = -1;
+        CHECK(!JS_IsException(chk2) && JS_ToInt32(ctx2, &v2, chk2) == 0 && v2 == 0,
+              "T9-P1-4 statements after executor reject() did NOT execute");
+        JS_FreeValue(ctx2, chk2);
+
+        /* Followup P1: Terminate from CDP pause inside Promise.resolve(obj) synchronous
+         * obj.then getter and inside Promise microtask obj.then(). */
+        const char *js_then_get = "globalThis.__afterThenGet = 0;\n"
+                                  "const o = { get then() { debugger; } };\n"
+                                  "Promise.resolve(o);\n"
+                                  "globalThis.__afterThenGet = 1;\n";
+        JSValue rv3 =
+            JS_Eval(ctx2, js_then_get, strlen(js_then_get), "cdp_then_get.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsException(rv3), "T9-P1-4b Promise.resolve(obj.then getter) terminated");
+        JSHardUnwindDiag d3;
+        CHECK(JS_ConsumeHardUnwindException(ctx2, &d3) == 1,
+              "T9-P1-4b hard unwind consumed after obj.then getter");
+        JSValue chk3 = JS_Eval(ctx2, "__afterThenGet", 14, "chk3.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v3 = -1;
+        CHECK(!JS_IsException(chk3) && JS_ToInt32(ctx2, &v3, chk3) == 0 && v3 == 0,
+              "T9-P1-4b statement after Promise.resolve(obj) did NOT execute");
+        JS_FreeValue(ctx2, chk3);
+
+        const char *js_then_micro =
+            "globalThis.__caughtCdpMicro = 0;\n"
+            "const t = { then(res, rej) { debugger; } };\n"
+            "Promise.resolve(t).catch(() => { globalThis.__caughtCdpMicro = 1; });\n";
+        JSValue rv4 = JS_Eval(ctx2, js_then_micro, strlen(js_then_micro), "cdp_then_micro.js",
+                              JS_EVAL_TYPE_GLOBAL);
+        CHECK(!JS_IsException(rv4), "T9-P1-4c microtask queued cleanly");
+        JS_FreeValue(ctx2, rv4);
+        CHECK(JS_IsJobPending(rt2), "T9-P1-4c pending job exists");
+        JSContext *jctx2 = NULL;
+        int jrc = JS_ExecutePendingJob(rt2, &jctx2);
+        CHECK(jrc == -1, "T9-P1-4c JS_ExecutePendingJob returned -1 on terminate");
+        JSHardUnwindDiag d4;
+        CHECK(JS_ConsumeHardUnwindException(ctx2, &d4) == 1,
+              "T9-P1-4c hard unwind consumed after microtask obj.then()");
+        JSValue chk4 = JS_Eval(ctx2, "__caughtCdpMicro", 16, "chk4.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v4 = -1;
+        CHECK(!JS_IsException(chk4) && JS_ToInt32(ctx2, &v4, chk4) == 0 && v4 == 0,
+              "T9-P1-4c .catch() did NOT execute after microtask termination");
+        JS_FreeValue(ctx2, chk4);
+
+        /* Final audit P1: for..of body throws 7, then CDP terminates inside iter.return() or
+         * get return() -> hard unwind wins over 7 and outer catch/statements never run. */
+        const char *js_iter_cdp =
+            "globalThis.__cdpIterCaught = -1; globalThis.__cdpIterAfter = 0;\n"
+            "const it5 = {\n"
+            "  [Symbol.iterator]() { return this; },\n"
+            "  next() { return { value: 1, done: false }; },\n"
+            "  return() { debugger; return { done: true }; }\n"
+            "};\n"
+            "try { for (const x of it5) { throw 7; } } catch (e) { globalThis.__cdpIterCaught = e; }\n"
+            "globalThis.__cdpIterAfter = 1;\n";
+        JSValue rv5 = JS_Eval(ctx2, js_iter_cdp, strlen(js_iter_cdp), "cdp_iter_close.js",
+                              JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsException(rv5), "T9-P1-5 for..of throw-7 then iter.return() terminated");
+        JSHardUnwindDiag d5;
+        CHECK(JS_ConsumeHardUnwindException(ctx2, &d5) == 1,
+              "T9-P1-5 hard unwind consumed after iter.return() terminate");
+        JSValue chk5a = JS_Eval(ctx2, "__cdpIterCaught", 15, "chk5a.js", JS_EVAL_TYPE_GLOBAL);
+        JSValue chk5b = JS_Eval(ctx2, "__cdpIterAfter", 14, "chk5b.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v5a = 0, v5b = -1;
+        CHECK(!JS_IsException(chk5a) && JS_ToInt32(ctx2, &v5a, chk5a) == 0 && v5a == -1,
+              "T9-P1-5 outer catch did NOT receive 7 after iter.return() terminate");
+        CHECK(!JS_IsException(chk5b) && JS_ToInt32(ctx2, &v5b, chk5b) == 0 && v5b == 0,
+              "T9-P1-5 statement after outer try/catch did NOT execute");
+        JS_FreeValue(ctx2, chk5a);
+        JS_FreeValue(ctx2, chk5b);
+
+        /* T9-P1-6: AsyncDisposableStack.disposeAsync() throws 7 in first callback, then CDP
+         * terminates inside second (microtask) callback -> remaining callbacks & .catch() do
+         * NOT execute and JS_ConsumeHardUnwindException returns 1. */
+        QJS_CdpOnClientDisconnected(s2);
+        CHECK(QJS_CdpOnClientConnected(s2) == 0, "T9-P1-6 reconnect");
+        r2 = dispatch_and_get(s2, &h2, 3, "{\"id\":3,\"method\":\"Debugger.enable\"}");
+        CHECK(r2 != NULL && strstr(r2, "\"debuggerId\"") != NULL, "T9-P1-6 Debugger.enable");
+        const char *js_ad_cdp =
+            "globalThis.__cdpAdRem = 0; globalThis.__cdpAdCatch = 0;\n"
+            "const ads6 = new AsyncDisposableStack();\n"
+            "ads6.defer(() => { globalThis.__cdpAdRem++; });\n"
+            "ads6.defer(() => { debugger; });\n"
+            "ads6.defer(() => { throw 7; });\n"
+            "ads6.disposeAsync().catch(() => { globalThis.__cdpAdCatch = 1; });\n";
+        JSValue rv6 = JS_Eval(ctx2, js_ad_cdp, strlen(js_ad_cdp), "cdp_async_dispose.js",
+                              JS_EVAL_TYPE_GLOBAL);
+        CHECK(!JS_IsException(rv6), "T9-P1-6 disposeAsync() setup succeeded");
+        JS_FreeValue(ctx2, rv6);
+        JSContext *jctx6 = NULL;
+        int jrc6 = 0;
+        while ((jrc6 = JS_ExecutePendingJob(rt2, &jctx6)) > 0) {}
+        CHECK(jrc6 == -1, "T9-P1-6 JS_ExecutePendingJob returned -1 on CDP terminate");
+        JSHardUnwindDiag d6;
+        CHECK(JS_ConsumeHardUnwindException(ctx2, &d6) == 1,
+              "T9-P1-6 hard unwind consumed after disposeAsync() microtask terminate");
+        while ((jrc6 = JS_ExecutePendingJob(rt2, &jctx6)) > 0) {}
+        CHECK(jrc6 == 0, "T9-P1-6 no further jobs fail after hard unwind consumed");
+        JSValue chk6a = JS_Eval(ctx2, "__cdpAdRem", 10, "chk6a.js", JS_EVAL_TYPE_GLOBAL);
+        JSValue chk6b = JS_Eval(ctx2, "__cdpAdCatch", 12, "chk6b.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v6a = -1, v6b = -1;
+        CHECK(!JS_IsException(chk6a) && JS_ToInt32(ctx2, &v6a, chk6a) == 0 && v6a == 0,
+              "T9-P1-6 remaining AsyncDisposableStack cleanup callback count == 0");
+        CHECK(!JS_IsException(chk6b) && JS_ToInt32(ctx2, &v6b, chk6b) == 0 && v6b == 0,
+              "T9-P1-6 disposeAsync().catch() did NOT execute");
+        JS_FreeValue(ctx2, chk6a);
+        JS_FreeValue(ctx2, chk6b);
+
+        QJS_CdpOnClientDisconnected(s2);
+        QJS_CdpDestroy(s2);
+        harness_free(&h2);
+        JS_FreeContext(ctx2);
+        JS_FreeRuntime(rt2);
+    }
+
+    QJS_CdpOnClientDisconnected(s);
+    CHECK(spy.signal_null_count >= 1, "T9-EMB on_signal_update(NULL) fired on disconnect");
+
+    QJS_CdpDestroy(s);
+    harness_free(&h);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void test_audit_cdp_regressions(void)
+{
+    /* C-01: Disconnected console_ring purge on context destroy + s->ctx cleared on primary ctx free */
+    {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *primary = JS_NewContext(rt);
+        JSContext *temp = JS_NewContext(rt);
+        MemHarness h;
+        QJSCdpSession *s;
+        const char *resp;
+
+        harness_init(&h);
+        s = QJS_CdpCreate(primary, harness_send_cb, NULL, &h);
+        CHECK(s != NULL, "T10-C01 QJS_CdpCreate");
+        /* Emit console entry referencing primary while disconnected, then destroy primary. */
+        {
+            JSValue null_obj = eval_ok(primary, "Object.create(null)", "c01_obj.js");
+            QJS_CdpEmitConsoleAPI(s, "log", 1, &null_obj);
+            JS_FreeValue(primary, null_obj);
+        }
+        JS_FreeContext(primary);
+        JS_RunGC(rt);
+
+        /* Reconnect after primary ctx was destroyed: Runtime.enable must not UAF console_ring,
+         * and HeapProfiler commands must fail gracefully instead of dereferencing freed s->ctx. */
+        CHECK(QJS_CdpOnClientConnected(s) == 0, "T10-C01 connect after primary ctx destroyed");
+        resp = dispatch_and_get(s, &h, 1, "{\"id\":1,\"method\":\"Runtime.enable\"}");
+        CHECK(resp != NULL && strstr(resp, "\"result\":{}") != NULL,
+              "T10-C01 Runtime.enable replays purged console_ring safely");
+        resp =
+            dispatch_and_get(s, &h, 2, "{\"id\":2,\"method\":\"HeapProfiler.takeHeapSnapshot\"}");
+        CHECK(resp != NULL && strstr(resp, "\"error\":") != NULL,
+              "T10-C01 HeapProfiler.takeHeapSnapshot errors cleanly on NULL s->ctx");
+        resp = dispatch_and_get(
+            s, &h, 3,
+            "{\"id\":3,\"method\":\"HeapProfiler.getObjectByHeapObjectId\",\"params\":{\"objectId\":\"1\"}}");
+        CHECK(resp != NULL && strstr(resp, "\"error\":") != NULL,
+              "T10-C01 HeapProfiler.getObjectByHeapObjectId errors cleanly on NULL s->ctx");
+
+        QJS_CdpOnClientDisconnected(s);
+        QJS_CdpDestroy(s);
+        harness_free(&h);
+        JS_FreeContext(temp);
+        JS_FreeRuntime(rt);
+    }
+
+    /* S-02 + F-06: CallArgument BigInt no-eval, >94-digit BigInt preview, returnByValue array */
+    {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        MemHarness h;
+        QJSCdpSession *s;
+        const char *resp;
+        char oid[64] = {0};
+
+        harness_init(&h);
+        s = QJS_CdpCreate(ctx, harness_send_cb, NULL, &h);
+        CHECK(QJS_CdpOnClientConnected(s) == 0, "T10-S02 connect");
+        resp = dispatch_and_get(s, &h, 1, "{\"id\":1,\"method\":\"Runtime.enable\"}");
+        CHECK(resp != NULL && strstr(resp, "\"result\":{}") != NULL, "T10-S02 Runtime.enable");
+
+        /* Create a target object to callFunctionOn. */
+        resp = dispatch_and_get(
+            s, &h, 2,
+            "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"({ok:1})\"}}");
+        CHECK(resp != NULL, "T10-S02 eval target obj");
+        {
+            const char *p = strstr(resp, "\"objectId\":\"");
+            CHECK(p != NULL, "T10-S02 objectId found");
+            if (p) {
+                p += 12;
+                size_t k = 0;
+                while (*p && *p != '"' && k + 1 < sizeof(oid))
+                    oid[k++] = *p++;
+                oid[k] = '\0';
+            }
+        }
+
+        /* Malicious unserializableValue ending in 'n' must be rejected with ZERO side effects. */
+        {
+            char req[512];
+            snprintf(
+                req, sizeof(req),
+                "{\"id\":3,\"method\":\"Runtime.callFunctionOn\",\"params\":{"
+                "\"objectId\":\"%s\",\"functionDeclaration\":\"function(x){return String(x);}\","
+                "\"arguments\":[{\"unserializableValue\":\"globalThis.__s02_pwn=1;0n\"}]}}",
+                oid);
+            resp = dispatch_and_get(s, &h, 3, req);
+            CHECK(resp != NULL && strstr(resp, "\"error\":") != NULL,
+                  "T10-S02 malicious unserializableValue rejected");
+            JSValue chk = eval_ok(ctx, "typeof globalThis.__s02_pwn === 'undefined'", "s02_chk.js");
+            CHECK(JS_ToBool(ctx, chk) == 1, "T10-S02 no eval side effect executed");
+            JS_FreeValue(ctx, chk);
+        }
+
+        /* Legitimate BigInt literal parses cleanly without eval. */
+        {
+            char req[512];
+            snprintf(
+                req, sizeof(req),
+                "{\"id\":4,\"method\":\"Runtime.callFunctionOn\",\"params\":{"
+                "\"objectId\":\"%s\",\"functionDeclaration\":\"function(x){return (x+1n).toString();}\","
+                "\"arguments\":[{\"unserializableValue\":\"123456789012345678901234567890n\"}]}}",
+                oid);
+            resp = dispatch_and_get(s, &h, 4, req);
+            CHECK(resp != NULL && strstr(resp, "123456789012345678901234567891") != NULL,
+                  "T10-S02 valid BigInt unserializableValue works");
+        }
+
+        /* F-06: >94-digit BigInt ObjectPreview retains trailing '...n'. */
+        resp =
+            dispatch_and_get(s, &h, 5,
+                             "{\"id\":5,\"method\":\"Runtime.evaluate\",\"params\":{"
+                             "\"expression\":\"({big: 10n ** 120n})\",\"generatePreview\":true}}");
+        CHECK(resp != NULL && strstr(resp, "...n\"") != NULL,
+              "T10-F06 >94-digit BigInt preview preserves '...n' suffix");
+
+        /* F-06: returnByValue on array containing function and symbol maps them to null. */
+        resp = dispatch_and_get(
+            s, &h, 6,
+            "{\"id\":6,\"method\":\"Runtime.evaluate\",\"params\":{"
+            "\"expression\":\"[1, function(){}, Symbol('x'), 2]\",\"returnByValue\":true}}");
+        CHECK(resp != NULL && strstr(resp, "\"value\":[1,null,null,2]") != NULL,
+              "T10-F06 returnByValue array maps function/symbol to null");
+
+        QJS_CdpOnClientDisconnected(s);
+        QJS_CdpDestroy(s);
+        harness_free(&h);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+
+    /* P1 CDP lifecycle: standby session alive & destroyed must not clobber active session's
+     * executionContextDestroyed callbacks, while standby still clears its ctx if primary frees. */
+    {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *main_ctx = JS_NewContext(rt);
+        MemHarness ha, hb, hc;
+        QJSCdpSession *active, *standby, *standby2;
+        const char *resp;
+        JSContext *extra;
+
+        harness_init(&ha);
+        harness_init(&hb);
+        harness_init(&hc);
+
+        active = QJS_CdpCreate(main_ctx, harness_send_cb, NULL, &ha);
+        CHECK(active != NULL, "T10-P1 active session created");
+        CHECK(QJS_CdpOnClientConnected(active) == 0, "T10-P1 active connected");
+        resp = dispatch_and_get(active, &ha, 1, "{\"id\":1,\"method\":\"Runtime.enable\"}");
+        CHECK(resp != NULL && strstr(resp, "\"error\":") == NULL, "T10-P1 Runtime.enable ok");
+
+        /* Phase 0: baseline active session observes extra context create + destroy. */
+        harness_clear_msgs(&ha);
+        extra = JS_NewContext(rt);
+        CHECK(extra != NULL, "T10-P1 baseline extra ctx");
+        JS_FreeContext(extra);
+        JS_RunGC(rt);
+        CHECK(harness_find_event(&ha, "Runtime.executionContextCreated") != NULL &&
+                  harness_find_event(&ha, "Runtime.executionContextDestroyed") != NULL,
+              "T10-P1 baseline active sees created + destroyed");
+
+        /* Phase 1: create unconnected standby B; while B is ALIVE, active A must still see both. */
+        standby = QJS_CdpCreate(main_ctx, harness_send_cb, NULL, &hb);
+        CHECK(standby != NULL, "T10-P1 standby B created");
+        harness_clear_msgs(&ha);
+        harness_clear_msgs(&hb);
+        extra = JS_NewContext(rt);
+        CHECK(extra != NULL, "T10-P1 standby-alive extra ctx");
+        JS_FreeContext(extra);
+        JS_RunGC(rt);
+        CHECK(harness_find_event(&ha, "Runtime.executionContextCreated") != NULL &&
+                  harness_find_event(&ha, "Runtime.executionContextDestroyed") != NULL,
+              "T10-P1 while standby B is alive, active A still sees created + destroyed");
+        CHECK(hb.count == 0, "T10-P1 unconnected standby B emits no events");
+
+        /* Phase 2: destroy standby B; active A must STILL see created + destroyed. */
+        QJS_CdpDestroy(standby);
+        harness_clear_msgs(&ha);
+        extra = JS_NewContext(rt);
+        CHECK(extra != NULL, "T10-P1 after-standby-destroy extra ctx");
+        JS_FreeContext(extra);
+        JS_RunGC(rt);
+        CHECK(harness_find_event(&ha, "Runtime.executionContextCreated") != NULL &&
+                  harness_find_event(&ha, "Runtime.executionContextDestroyed") != NULL,
+              "T10-P1 after standby B destroyed, active A still sees created + destroyed");
+
+        /* Phase 3: >8 concurrent standby sessions (12 total) still all receive destroy
+         * notifications with zero allocation, and standby C clears its primary ctx on free. */
+        {
+            QJSCdpSession *many[11];
+            MemHarness hm[11];
+            int k;
+            for (k = 0; k < 11; k++) {
+                harness_init(&hm[k]);
+                many[k] = QJS_CdpCreate(main_ctx, harness_send_cb, NULL, &hm[k]);
+                CHECK(many[k] != NULL, "T10-P1 many standby session created");
+            }
+            harness_clear_msgs(&ha);
+            extra = JS_NewContext(rt);
+            CHECK(extra != NULL, "T10-P1 12-listener extra ctx");
+            JS_FreeContext(extra);
+            JS_RunGC(rt);
+            CHECK(harness_find_event(&ha, "Runtime.executionContextCreated") != NULL &&
+                      harness_find_event(&ha, "Runtime.executionContextDestroyed") != NULL,
+                  "T10-P1 active A receives events with 12 registered listeners");
+
+            standby2 = many[10];
+            QJS_CdpOnClientDisconnected(active);
+            QJS_CdpDestroy(active);
+            JS_FreeContext(main_ctx);
+            JS_RunGC(rt);
+            CHECK(QJS_CdpOnClientConnected(standby2) == 0,
+                  "T10-P1 12th listener standby C connects cleanly after primary ctx freed");
+            resp = dispatch_and_get(standby2, &hm[10], 2,
+                                    "{\"id\":2,\"method\":\"HeapProfiler.takeHeapSnapshot\"}");
+            CHECK(resp != NULL && strstr(resp, "\"error\":") != NULL,
+                  "T10-P1 12th listener standby C cleared its primary ctx on free (no UAF)");
+            QJS_CdpOnClientDisconnected(standby2);
+            for (k = 0; k < 11; k++) {
+                QJS_CdpDestroy(many[k]);
+                harness_free(&hm[k]);
+            }
+        }
+        harness_free(&ha);
+        harness_free(&hb);
+        harness_free(&hc);
+        JS_FreeRuntime(rt);
+    }
+
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__) && !defined(_WIN32)
+    /* F-05: 127.0.0.2 loopback binding accepts Host: 127.0.0.2:<port> with 200 OK. */
+    {
+        CHECK(test_net_init() == 0, "T10-F05 net init");
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        QJSCdpServerOptions opts;
+        QJSCdpSession *s;
+        QJS_CdpServerOptionsInit(&opts);
+        opts.host = "127.0.0.2";
+        opts.port = 0;
+        opts.silent_banner = 1;
+        s = QJS_CdpStartServer(ctx, &opts);
+        if (s != NULL) {
+            uint16_t port = QJS_CdpGetBoundPort(s);
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(port);
+            inet_pton(AF_INET, "127.0.0.2", &sa.sin_addr);
+            if (fd >= 0 && connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+                char req[256], resp[1024];
+                int n;
+                snprintf(req, sizeof(req),
+                         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.2:%" PRIu16 "\r\n\r\n", port);
+                (void)send(fd, req, strlen(req), 0);
+                n = (int)recv(fd, resp, sizeof(resp) - 1, 0);
+                if (n > 0) {
+                    resp[n] = '\0';
+                    CHECK(strstr(resp, "200 OK") != NULL,
+                          "T10-F05 Host: 127.0.0.2 accepted 200 OK");
+                }
+            }
+            if (fd >= 0)
+                close(fd);
+            QJS_CdpStopServer(s);
+        }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        test_net_cleanup();
+    }
+#endif
+}
+
 int main(void)
 {
     CHECK(QJS_DebugIsSupported() == 1, "QJS_DebugIsSupported == 1");
@@ -3090,6 +3708,8 @@ int main(void)
     test_console_hooks_and_watch_isolation();
     test_audit_m2_protocol_regressions();
     test_m4_cdp_profiler_and_heap_profiler();
+    test_cdp_embedder_hooks_and_serverless_controls();
+    test_audit_cdp_regressions();
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
     test_loopback_http_and_ws_server();
     test_audit_m2_server_regressions();

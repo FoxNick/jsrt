@@ -6,12 +6,12 @@
 ## 引擎来源
 
 - 仓库：https://github.com/FoxNick/quickjs-turbo
-- 基线：QuickJS-NG 0.17.0（pinned upstream `7b5f588e`）
-- 源码：`deps/quickjs-turbo/source/`（完整仓库，排除 .git/test262）
+- 基线：QuickJS-NG 0.17.0 + **turbo.11**（上游 `f8a5c0e`，2026-12-10；从 turbo.7 合并更新）
+- 源码：`deps/quickjs-turbo/source/`（完整仓库，排除 .git/test262；保留本地 string-key 动态键快速路径定制）
 - 头文件：`deps/quickjs-turbo/include/`
-- 预编译静态库：
+- 预编译静态库（含 `QJS_BUILD_LIBC=ON` 完整符号，与旧库 100% 符号兼容）：
   - `deps/quickjs-turbo/lib/x86_64/libqjs.a` —— LINUX_X86_64 原生汇编 VM 后端
-  - `deps/quickjs-turbo/lib/arm64/libqjs.a` —— Android arm64 PORTABLE(C) 后端
+  - `deps/quickjs-turbo/lib/arm64/libqjs.a` —— Linux AArch64 原生汇编 VM 后端（AAPCS64，Android 通用）
 
 ## API 兼容层
 

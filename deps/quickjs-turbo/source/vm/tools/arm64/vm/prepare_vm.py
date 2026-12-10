@@ -109,14 +109,90 @@ for name in (
     HOT[name] = name
 
 
+def apply_elf_bti_landing_pads(out: Path, receipt: dict) -> None:
+    """Inject ARMv8.5-A BTI landing pads on all indirect-branch targets in ELF64 VM ASM.
+
+    All instructions are guarded by #if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT
+    so baseline non-BTI builds emit zero extra bytes, while -mbranch-protection=bti/standard builds
+    satisfy hardware PROT_BTI enforcement on every br x10 / br x12 / br x1 / br x3 / blr target.
+    """
+    target = out / "interpreter-aarch64-number-dataflow.S"
+    text = target.read_text(encoding="utf-8")
+
+    bti_j_targets = set()
+    for tbl_name in (
+        "interpreter-aarch64-dispatch.inc",
+        "interpreter-aarch64-publication-tables.inc",
+    ):
+        tbl_path = out / tbl_name
+        if tbl_path.is_file():
+            tbl_text = tbl_path.read_text(encoding="utf-8")
+            bti_j_targets.update(re.findall(r"^\s*\.word\s+(\.\w+)\s*-", tbl_text, re.M))
+    bti_j_targets.update(re.findall(r"^\s*\.quad\s+(\.\w+)\s*$", text, re.M))
+    bti_j_targets.update(re.findall(r"^\s*adrp\s+x12,\s*(\.\w+)\s*$", text, re.M))
+
+    bti_j_guard = (
+        "#if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT\n"
+        "    hint #36\n"
+        "#endif\n"
+    )
+    bti_c_guard = (
+        "#if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT\n"
+        "    hint #34\n"
+        "#endif\n"
+    )
+
+    # Patch GAS macros that emit `.L\name:` dispatch-table labels (e.g. ARM_GOTO, ARM_IF,
+    # ARM_INT_COMPARE, ARM_SLOT_STORE, ARM_REF_SLOT, ARM_CHECKED_LOCAL) and record the
+    # labels they generate so coverage verification remains strictly fail-closed.
+    macro_labels = set()
+    macro_names = []
+    for m in re.finditer(r"(?m)^\.macro\s+(\w+)\b[^\n]*\n(.*?)^\.endm\b", text, re.S):
+        if re.search(r"(?m)^\.L\\name:\s*$", m.group(2)):
+            macro_names.append(m.group(1))
+    if macro_names:
+        inv_re = re.compile(
+            r"(?m)^\s*(?:" + "|".join(re.escape(n) for n in macro_names) + r")\s+(\w+)\b"
+        )
+        for m in inv_re.finditer(text):
+            macro_labels.add(".L" + m.group(1))
+        text = re.sub(r"(?m)^(\.L\\name:\n)", r"\1" + bti_j_guard, text)
+
+    missing = []
+    for lbl in sorted(bti_j_targets):
+        pat = re.compile(rf"(?m)^({re.escape(lbl)}:\n)")
+        text, count = pat.subn(r"\1" + bti_j_guard, text)
+        if count == 0 and lbl not in macro_labels:
+            missing.append((lbl, count))
+    if missing:
+        raise ValueError(f"BTI landing-pad label mismatch: {missing[:10]}")
+
+    cvm_anchor = "JS_CVMRunFastSegment:\n    .cfi_startproc\n"
+    if cvm_anchor in text:
+        text = text.replace(cvm_anchor, cvm_anchor + bti_c_guard, 1)
+
+    text = "#define QJS_AARCH64_BTI_PATCHED 1\n" + text
+    target.write_text(text, encoding="utf-8", newline="\n")
+
+    new_sha = sha(target)
+    receipt["number_dataflow"]["generated_sha256"] = new_sha
+    nd_path = out / "NUMBER-DATAFLOW.json"
+    if nd_path.is_file():
+        nd_obj = json.loads(nd_path.read_text(encoding="utf-8"))
+        nd_obj["generated_sha256"] = new_sha
+        nd_path.write_text(json.dumps(nd_obj, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--number-dataflow", action="store_true")
     ap.add_argument("--linear-return", action="store_true")
     ap.add_argument("--fast-vm", action="store_true")
+    ap.add_argument("--target-os", choices=("linux", "macos"), default="linux")
     for name in ("source", "build", "output"):
         ap.add_argument("--" + name, type=Path, required=True)
     a = ap.parse_args()
+    is_macos = a.target_os == "macos"
     source, build, out = (p.resolve() for p in (a.source, a.build, a.output))
     out.mkdir(parents=True, exist_ok=True)
     core_path = out / "quickjs-aarch64.c"
@@ -262,9 +338,32 @@ def main():
     global_enabled = "-DQJS_AARCH64_GLOBAL_BINDING" in flags
     if global_enabled:
         HOT.update(get_var="get_var", get_var_undef="get_var")
-    triple = subprocess.check_output([actual.compiler, "-dumpmachine"], text=True).strip()
-    if not triple.startswith("aarch64"):
+    target_flags = []
+    if is_macos:
+        from common.macho.verify import compiler_target_triple
+
+        triple = compiler_target_triple(actual.compiler, flags)
+    else:
+        idx = 0
+        while idx < len(flags):
+            flag = flags[idx]
+            if flag.startswith("--target="):
+                target_flags.append(flag)
+                idx += 1
+            elif flag == "-target" and idx + 1 < len(flags):
+                target_flags.extend((flag, flags[idx + 1]))
+                idx += 2
+            else:
+                idx += 1
+        triple = subprocess.check_output(
+            [actual.compiler, *target_flags, "-dumpmachine"], text=True
+        ).strip()
+    if is_macos:
+        if not triple.startswith(("arm64-apple-", "aarch64-apple-")):
+            raise ValueError("An actual Apple ARM64 compiler target is required, got: " + triple)
+    elif not triple.startswith("aarch64"):
         raise ValueError("An actual AArch64 compiler target is required")
+    is_clang = "clang" in Path(actual.compiler).name.lower() or bool(target_flags)
     if any(f.startswith(("-flto", "-fsanitize")) for f in flags):
         raise ValueError("AArch64 VM is not qualified with LTO/sanitizers")
     unsafe = (
@@ -282,9 +381,29 @@ def main():
         raise ValueError("Native numeric semantics require reviewed IEEE compiler flags")
     commands = []
 
+    if is_macos:
+        from arm64.macos.macho_arm64 import (
+            MH_OBJECT,
+            MachOArm64,
+            MachOProbeView,
+            adapt_probe_source,
+        )
+
     def probe(name, text, section):
         src, obj = out / (name + ".c"), out / (name + ".o")
-        put(src, text)
+        probe_text = adapt_probe_source(text) if is_macos else text
+        if is_macos:
+            compat_src = (source / "src/arm64/linux/interpreter-compat.inc").read_text()
+            compat_macos = compat_src.replace(
+                '__attribute__((section(".text.qjs_slow_host"), noipa))',
+                '__attribute__((section("__TEXT,__qjs_slwh"), noinline))',
+            )
+            put(out / "macos-probe-compat.inc", compat_macos)
+            probe_text = probe_text.replace(
+                '#include "src/arm64/linux/interpreter-compat.inc"',
+                '#include "macos-probe-compat.inc"',
+            )
+        put(src, probe_text)
         argv = [
             actual.compiler,
             "-I" + str(actual.core.parent),
@@ -293,6 +412,7 @@ def main():
             "-Wno-unused-function",
             "-Wno-unused-const-variable",
             "-Wno-unused-variable",
+            *(["-Wno-unknown-attributes"] if is_clang else []),
             "-c",
             str(src),
             "-o",
@@ -310,19 +430,30 @@ def main():
             if err:
                 sys.stderr.write(err)
             raise subprocess.CalledProcessError(proc.returncode, argv)
+        if is_macos:
+            macho = MachOArm64.read(obj)
+            if macho.filetype != MH_OBJECT:
+                raise ValueError("Probe must be ARM64 Mach-O MH_OBJECT")
+            view = MachOProbeView(macho)
+            raw = view.section_data(view.section(section))
+            return view, list(struct.unpack("<" + "Q" * (len(raw) // 8), raw))
         elf = Elf64.read(obj, expected_machine=183)
         if elf.kind != 1:
             raise ValueError("Probe must be AArch64 ET_REL")
         raw = elf.section_data(elf.section(section))
         return elf, list(struct.unpack("<" + "Q" * (len(raw) // 8), raw))
 
-    checks = """
-#if !defined(__aarch64__) || !defined(__linux__) || !defined(__LP64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error Linux AArch64 LE LP64 required
-#endif
-#if defined(__ARM_FEATURE_BTI_DEFAULT) || defined(__ARM_FEATURE_PAC_DEFAULT)
-#error BTI/PAC register executor is not qualified yet
-#endif
+    os_guard = (
+        "#if !defined(__aarch64__) || !defined(__APPLE__) || !defined(__LP64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+        "#error macOS ARM64 LE LP64 required\n#endif\n"
+        "#if defined(__ARM_FEATURE_BTI_DEFAULT) || defined(__ARM_FEATURE_PAC_DEFAULT)\n"
+        "#error BTI/PAC register executor is not qualified yet on macOS\n#endif"
+        if is_macos
+        else "#if !defined(__aarch64__) || !defined(__linux__) || !defined(__LP64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+        "#error Linux AArch64 LE LP64 required\n#endif"
+    )
+    checks = f"""
+{os_guard}
 _Static_assert(sizeof(JSValue)==16 && offsetof(JSValue,tag)==8, "AArch64 value representation");
 _Static_assert(sizeof(JSVarRef *)==8, "Actual AArch64 capture pointer size");
 #include <float.h>
@@ -519,6 +650,7 @@ _Static_assert(sizeof(double)==8 && FLT_RADIX==2 && DBL_MANT_DIG==53 && DBL_MAX_
         ("OFF_JSFrameLengthData_mode", "offsetof(JSFrameLengthData,mode)"),
         ("NUMBER_PROPERTY_CONTROL_BYTES", "sizeof(JS_FrameNumberPropertyControl)"),
         ("CONST_JS_CLASS_NUMBER", "JS_CLASS_NUMBER"),
+        ("CONST_JS_ATOM_Private_brand", "JS_ATOM_Private_brand"),
     ]
     if actual.receipt["property_ic"]:
         names += [("OFF_JSPropertyICWay_shape", "offsetof(JSPropertyICWay,shape)")]
@@ -723,7 +855,10 @@ _Static_assert(sizeof(double)==8 && FLT_RADIX==2 && DBL_MANT_DIG==53 && DBL_MAX_
     from arm64.workers.reference_stores import generate as generate_reference_stores
 
     reference_record = generate_reference_stores(source, out, layout, primitive_record, measured)
-    from arm64.vm.c_return import generate as generate_c_return
+    if is_macos:
+        from arm64.macos.c_return_macos import generate as generate_c_return
+    else:
+        from arm64.vm.c_return import generate as generate_c_return
 
     c_return_record = generate_c_return(source, out, actual, probe, preamble, checks)
     put(
@@ -961,7 +1096,8 @@ static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
 {
     if ((flags & ~JS_CALL_FLAG_COPY_ARGV) || FRAME_STATE(ctx->rt)==2 ||
         JS_VALUE_GET_TAG(func_obj)!=JS_TAG_OBJECT ||
-        JS_VALUE_GET_OBJ(func_obj)->class_id!=JS_CLASS_BYTECODE_FUNCTION)
+        JS_VALUE_GET_OBJ(func_obj)->class_id!=JS_CLASS_BYTECODE_FUNCTION ||
+        JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode->func_kind!=JS_FUNC_NORMAL)
         return JS_LegacyCallInternal(ctx,func_obj,this_obj,new_target,argc,argv,flags);
     if (unlikely(!FRAME_INTERNAL_STATE(ctx->rt)))
         FRAME_INTERNAL_STATE(ctx->rt)=qjs_internal_interp_internal_disabled()?2:1;
@@ -1027,7 +1163,7 @@ size_t qjs_aarch64_vm_function_code(JSValueConst function,const uint8_t **code)
     from arm64.workers.prepared_callbacks_arm64 import generate as generate_callbacks
 
     text, callback_record = generate_callbacks(
-        source, out, text, worker_module(source, "object-adapter-c")
+        source, out, text, worker_module(source, "object-adapter-c"), is_macos=is_macos
     )
     from c_workers import generate_async_generator
 
@@ -1036,7 +1172,7 @@ size_t qjs_aarch64_vm_function_code(JSValueConst function,const uint8_t **code)
         out,
         text,
         contract_rel="src/arm64/linux/abi/async-generator.json",
-        public_abi="actual GCC AAPCS64 C",
+        public_abi="actual Apple Clang Darwin AAPCS64 C" if is_macos else "actual GCC AAPCS64 C",
         write_receipt=True,
     )
     if measured["REF_COUNT_OFFSET"] != -4:
@@ -1077,7 +1213,7 @@ size_t qjs_aarch64_vm_function_code(JSValueConst function,const uint8_t **code)
     from arm64.workers.array_workers import generate as generate_array_workers
 
     text, array_workers_record = generate_array_workers(
-        source, out, text, "-DQJS_AARCH64_ARRAY_WORKERS" in flags
+        source, out, text, "-DQJS_AARCH64_ARRAY_WORKERS" in flags, is_macos=is_macos
     )
     from arm64.workers.null_proto import generate as generate_null
 
@@ -1101,7 +1237,7 @@ size_t qjs_aarch64_vm_function_code(JSValueConst function,const uint8_t **code)
     from arm64.workers.arguments import generate as generate_arguments
 
     text, arguments_record = generate_arguments(
-        source, out, text, layout, original, arguments_enabled
+        source, out, text, layout, original, arguments_enabled, is_macos=is_macos
     )
     from arm64.workers.varargs import generate as generate_varargs
 
@@ -1115,7 +1251,15 @@ size_t qjs_aarch64_vm_function_code(JSValueConst function,const uint8_t **code)
     from arm64.workers.numeric_workers import generate as generate_numeric_workers
 
     text, numeric_workers_record = generate_numeric_workers(
-        source, out, text, layout, actual, numeric_workers_enabled, projection_enabled, measured
+        source,
+        out,
+        text,
+        layout,
+        actual,
+        numeric_workers_enabled,
+        projection_enabled,
+        measured,
+        is_macos=is_macos,
     )
     from arm64.workers.strings import generate as generate_strings
 
@@ -1239,7 +1383,7 @@ FRAME_CODE int JS_FrameAArch64FinishCall(JSFrameRegisterState *state)
         varargs_record = finish_varargs(out)
     receipt = dict(
         schema=1,
-        platform="linux-aarch64-aapcs64",
+        platform="macos-arm64-darwin" if is_macos else "linux-aarch64-aapcs64",
         qualification="experimental functional tier",
         target=triple,
         probe_executed=False,
@@ -1268,7 +1412,11 @@ FRAME_CODE int JS_FrameAArch64FinishCall(JSFrameRegisterState *state)
             class_control="QJS_DISABLE_AARCH64_CLASS_HOST",
         ),
         shared_entry=dict(
-            tls="Compiler-managed ELF TLS; actual common anchor type",
+            tls=(
+                "Darwin TLV; shared anchor in the unified fast-VM TLS"
+                if is_macos
+                else "Compiler-managed ELF TLS; actual common anchor type"
+            ),
             host_bridges=["JS_FrameInterpHostDirectShared", "JS_FrameInterpHostShared"],
             vm_owner="JS_FrameAArch64Run with kind3 blocked activation",
             child="Original synchronous arena/ownership/quota/capture owner",
@@ -1424,6 +1572,8 @@ FRAME_CODE int JS_FrameAArch64FinishCall(JSFrameRegisterState *state)
         from arm64.vm.specialize import specialize as specialize_fast_vm
 
         receipt["fast_vm"] = specialize_fast_vm(source, out, True, receipt)
+    if a.target_os == "linux" and a.number_dataflow:
+        apply_elf_bti_landing_pads(out, receipt)
     put(out / "VM.json", json.dumps(receipt, indent=2) + "\n")
     print(
         "AARCH64_REGISTER_TIER_GENERATED",

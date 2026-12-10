@@ -12,7 +12,9 @@ from common.paths import source_file
 # QJS_ABI_* macros. Each must match the measurement or a silent offset drift
 # reaches the binary (a wrong JSFrame.bytecode pointer or a wrong shape hash
 # chain walk crashes or misreads instead of failing the build).
-ASM_LITERAL_FRAME_BYTECODE = 80  # [rbp+80] = offsetof(JSFrame, bytecode) = sizeof(JSStackFrame) + tail padding(0)
+ASM_LITERAL_FRAME_BYTECODE = (
+    80  # [rbp+80] = offsetof(JSFrame, bytecode) = sizeof(JSStackFrame) + tail padding(0)
+)
 ASM_LITERAL_SHAPE_FLAGS_SHIFT = 26  # JSShapeProperty.hash_next:26 / flags:6
 ASM_LITERAL_TMASK_GLOBAL = 3221225472  # JS_PROP_TMASK << 26 (child-leaf / proto-load probes)
 
@@ -39,7 +41,9 @@ def validate_codegen_assumptions(layout):
             "JSShapeProperty.flags starts at bit %r but emitters hardcode shift %d / mask 67108863"
             % (flags_start, ASM_LITERAL_SHAPE_FLAGS_SHIFT)
         )
-    if (consts.get("JS_PROP_TMASK", -1) << ASM_LITERAL_SHAPE_FLAGS_SHIFT) != ASM_LITERAL_TMASK_GLOBAL:
+    if (
+        consts.get("JS_PROP_TMASK", -1) << ASM_LITERAL_SHAPE_FLAGS_SHIFT
+    ) != ASM_LITERAL_TMASK_GLOBAL:
         problems.append(
             "JS_PROP_TMASK<<%d != %d (literal TMASK probe in child-leaf/proto-load)"
             % (ASM_LITERAL_SHAPE_FLAGS_SHIFT, ASM_LITERAL_TMASK_GLOBAL)
@@ -59,8 +63,7 @@ def validate_measured_override(source, layout):
     linux_suffixes = ("-linux-gnu", "-linux-musl", "-linux")
     linux_target = target.startswith("x86_64-") and target.endswith(linux_suffixes)
     valid_target = (
-        platform == "linux-x86_64-sysv"
-        and (linux_target or target.startswith("x86_64-apple-darwin"))
+        platform == "linux-x86_64-sysv" and (linux_target or target.startswith("x86_64-apple-"))
     ) or (platform == "win64-x86_64" and target in ("x86_64-pc-windows-msvc", "x86_64-w64-mingw32"))
     if not valid_target:
         raise ValueError("Unsupported measured native platform override")

@@ -6,7 +6,8 @@ __attribute__((visibility("hidden"), noipa)) int JS_FastTypedArrayLenProve(JSCon
     JSProperty *pr = NULL;
     JSShapeProperty *ps;
     if (!obj || !is_typed_array(obj->class_id) || rt->property_ic_mode != 1 ||
-        !rt->property_ic_epoch)
+        !rt->property_ic_epoch || !obj->shape || !obj->shape->is_hashed ||
+        obj->shape->prop_count != 0)
         return 0;
     if (find_own_property(&pr, obj, JS_ATOM_length))
         return 0;
@@ -39,13 +40,16 @@ enum {
     FG_KIND_TA_BYTELEN = 6,
     FG_KIND_DV_BYTELEN = 7,
     FG_KIND_AB_BYTELEN = 8,
+    FG_KIND_DIRECT_FALLBACK = 9,
 };
 
 typedef struct FastGetFieldCache {
     JSShape *shape;
+    JSObject *proto;
     uint64_t epoch;
     JSContext *ctx;
     JSAtom atom;
+    uint32_t prop_count;
     uint8_t kind;
     int ab_class_id;
     JSAtom field1;
@@ -84,10 +88,35 @@ JS_FastGetField(JSFrameRegisterState *state)
     JSAtom atom = get_u32(pc + 1);
     if (atom & UINT32_C(0x80000000))
         return fg_fallback(state);
+    if (!obj->shape || !obj->shape->is_hashed)
+        return fg_fallback(state);
     uint32_t slot = (((uint32_t)((uintptr_t)obj->shape >> 6)) ^ (uint32_t)atom) & 31u;
     FastGetFieldCache *e = &fg_cache[slot];
-    if (!(e->kind && e->shape == obj->shape && e->epoch == epoch && e->ctx == ctx &&
-          e->atom == atom)) {
+    if (e->kind && e->shape == obj->shape && e->proto == obj->shape->proto &&
+        e->prop_count == obj->shape->prop_count && e->epoch == epoch && e->ctx == ctx &&
+        e->atom == atom) {
+        if (e->kind == FG_KIND_DIRECT_FALLBACK)
+            return fg_fallback(state);
+    } else {
+#ifdef QJS_PROPERTY_IC
+        {
+            JSFunctionBytecode *fb = frame->bytecode;
+            JSPropertyIC *pic = fb->property_ic;
+            if (js_property_ic_is_ptr(pic)) {
+                uint32_t pos = (uint32_t)(pc - fb->byte_code_buf) >> 2;
+                if (pos < pic->map_count) {
+                    JSPropertyICSite *site = pic->map[pos];
+                    if (site && !((uintptr_t)site & 1u)) {
+                        if (site->megamorphic ||
+                            (site->count > 0 && site->primary.kind != JS_IC_GETTER &&
+                             site->primary.kind != JS_IC_GETTER_FIELD &&
+                             site->primary.kind != JS_IC_GETTER_BOOL))
+                            return fg_fallback(state);
+                    }
+                }
+            }
+        }
+#endif
         bool is_ta = is_typed_array(obj->class_id);
         bool is_dv = (obj->class_id == JS_CLASS_DATAVIEW);
         bool is_ab = (obj->class_id == JS_CLASS_ARRAY_BUFFER ||
@@ -198,9 +227,21 @@ JS_FastGetField(JSFrameRegisterState *state)
             }
             cur = cur->shape ? cur->shape->proto : NULL;
         }
-        if (!new_kind)
+        if (!new_kind) {
+            if (!obj->is_exotic) {
+                e->shape = obj->shape;
+                e->proto = obj->shape->proto;
+                e->prop_count = obj->shape->prop_count;
+                e->epoch = epoch;
+                e->ctx = ctx;
+                e->atom = atom;
+                e->kind = FG_KIND_DIRECT_FALLBACK;
+            }
             return fg_fallback(state);
+        }
         e->shape = obj->shape;
+        e->proto = obj->shape->proto;
+        e->prop_count = obj->shape->prop_count;
         e->epoch = epoch;
         e->ctx = ctx;
         e->atom = atom;

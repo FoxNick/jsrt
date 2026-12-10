@@ -7,7 +7,7 @@ on:
     paths:
       - "README.md"
       - "perf-site/**"
-      - "vm/docs/architecture/common/PRODUCT-BASELINE.txt"
+      - "vm/docs/architecture/common/PRODUCT-BASELINE.md"
       - "vm/VERSION"
       - "vm/docs/benchmarks/**"
       - "vm/docs/architecture/x86/linux/BENCHMARK-*.md"
@@ -31,12 +31,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Check release peer measurements
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Check release peer measurements & rendered perf-site DOM
         run: python3 vm/ci/check_release_peers.py
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
         with:
           enablement: true
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: perf-site
 
@@ -49,4 +52,4 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

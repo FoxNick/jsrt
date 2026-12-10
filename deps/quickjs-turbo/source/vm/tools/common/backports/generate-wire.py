@@ -137,16 +137,219 @@ def generate(source):
         ],
     )
     edit(
+        "bc_get_leb128_int",
+        [
+            (
+                "    return bc_get_leb128(s, (uint32_t *)pval);",
+                "    uint32_t v = 0;\n"
+                "    if (bc_get_leb128(s, &v))\n"
+                "        return -1;\n"
+                "    if (unlikely(v > (uint32_t)INT32_MAX)) {\n"
+                '        JS_ThrowSyntaxError(s->ctx, "leb128 integer overflow");\n'
+                "        return s->error_state = -1;\n"
+                "    }\n"
+                "    *pval = (int)v;\n"
+                "    return 0;",
+            )
+        ],
+    )
+    edit(
+        "JS_ReadFunctionBytecode",
+        [
+            (
+                "    pos = 0;\n"
+                "    while (pos < bc_len) {\n"
+                "        op = bc_buf[pos];\n"
+                "        len = short_opcode_info(op).size;",
+                "    pos = 0;\n"
+                "    while ((uint32_t)pos < bc_len) {\n"
+                "        op = bc_buf[pos];\n"
+                "        if (unlikely(op == 0 || op >= OP_COUNT)) {\n"
+                "            b->byte_code_len = pos;\n"
+                '            JS_ThrowSyntaxError(s->ctx, "invalid bytecode opcode (%d)", op);\n'
+                "            return -1;\n"
+                "        }\n"
+                "        len = short_opcode_info(op).size;\n"
+                "        if (unlikely(len <= 0 || (uint32_t)len > bc_len - (uint32_t)pos)) {\n"
+                "            b->byte_code_len = pos;\n"
+                '            JS_ThrowSyntaxError(s->ctx, "truncated bytecode instruction (op=%d)", op);\n'
+                "            return -1;\n"
+                "        }",
+            )
+        ],
+    )
+    edit(
         "JS_ReadFunctionTag",
         [
             (
+                "    function_size = sizeof(*b);\n"
+                "    cpool_offset = (function_size + 7) & ~7;\n"
+                "    function_size = cpool_offset + bc.cpool_count * sizeof(*bc.cpool);\n"
+                "    vardefs_offset = function_size;\n"
+                "    function_size += local_count * sizeof(*bc.vardefs);\n"
+                "    closure_var_offset = function_size;\n"
+                "    function_size += bc.closure_var_count * sizeof(*bc.closure_var);\n"
+                "    byte_code_offset = function_size;\n"
+                "    function_size += bc.byte_code_len;\n\n"
                 "    b = js_mallocz(ctx, function_size);",
+                "    {\n"
+                "        size_t expected_locals = (size_t)bc.arg_count + (size_t)bc.var_count;\n"
+                "        size_t function_size_sz, cpool_offset_sz, vardefs_offset_sz;\n"
+                "        size_t closure_var_offset_sz, byte_code_offset_sz;\n"
+                "        if (local_count != 0 && (size_t)local_count != expected_locals) {\n"
+                '            JS_ThrowSyntaxError(ctx, "invalid vardef local_count");\n'
+                "            goto fail;\n"
+                "        }\n"
+                "        function_size_sz = sizeof(*b);\n"
+                "        cpool_offset_sz = (function_size_sz + 7u) & ~(size_t)7u;\n"
+                "        if ((size_t)bc.cpool_count > ((size_t)INT32_MAX - cpool_offset_sz) / sizeof(*bc.cpool)) {\n"
+                '            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");\n'
+                "            goto fail;\n"
+                "        }\n"
+                "        function_size_sz = cpool_offset_sz + (size_t)bc.cpool_count * sizeof(*bc.cpool);\n"
+                "        vardefs_offset_sz = function_size_sz;\n"
+                "        if ((size_t)local_count > ((size_t)INT32_MAX - function_size_sz) / sizeof(*bc.vardefs)) {\n"
+                '            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");\n'
+                "            goto fail;\n"
+                "        }\n"
+                "        function_size_sz += (size_t)local_count * sizeof(*bc.vardefs);\n"
+                "        closure_var_offset_sz = function_size_sz;\n"
+                "        if ((size_t)bc.closure_var_count > ((size_t)INT32_MAX - function_size_sz) / sizeof(*bc.closure_var)) {\n"
+                '            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");\n'
+                "            goto fail;\n"
+                "        }\n"
+                "        function_size_sz += (size_t)bc.closure_var_count * sizeof(*bc.closure_var);\n"
+                "        byte_code_offset_sz = function_size_sz;\n"
+                "        if ((size_t)bc.byte_code_len > (size_t)INT32_MAX - function_size_sz) {\n"
+                '            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");\n'
+                "            goto fail;\n"
+                "        }\n"
+                "        function_size_sz += (size_t)bc.byte_code_len;\n"
+                "        function_size = (int)function_size_sz;\n"
+                "        cpool_offset = (int)cpool_offset_sz;\n"
+                "        vardefs_offset = (int)vardefs_offset_sz;\n"
+                "        closure_var_offset = (int)closure_var_offset_sz;\n"
+                "        byte_code_offset = (int)byte_code_offset_sz;\n"
+                "    }\n\n"
                 "    b = JS_FrameOwnBytecodeAllocateContext(ctx, function_size);",
+            ),
+            (
+                "            if (bc_get_leb128_int(s, &vd->scope_next))\n"
+                "                goto fail;\n"
+                "            vd->scope_next--;",
+                "            {\n"
+                "                uint32_t scope_next_u32;\n"
+                "                if (bc_get_leb128(s, &scope_next_u32))\n"
+                "                    goto fail;\n"
+                "                if (scope_next_u32 == UINT32_MAX)\n"
+                "                    vd->scope_next = ARG_SCOPE_END;\n"
+                "                else if (unlikely(scope_next_u32 > (uint32_t)INT32_MAX)) {\n"
+                '                    JS_ThrowSyntaxError(ctx, "invalid vardef scope_next");\n'
+                "                    goto fail;\n"
+                "                } else {\n"
+                "                    vd->scope_next = (int)scope_next_u32 - 1;\n"
+                "                }\n"
+                "            }",
+            ),
+            (
+                "        b->source = js_mallocz(ctx, b->source_len + 1);",
+                "        b->source = js_mallocz(ctx, (size_t)b->source_len + 1u);",
             ),
             (
                 "        if (JS_ReadFunctionBytecode(s, b, byte_code_offset, b->byte_code_len))\n            goto fail;",
                 "        if (JS_ReadFunctionBytecode(s, b, byte_code_offset, b->byte_code_len))\n            goto fail;\n"
                 "        if (JS_PrepareFunctionRegExp(ctx, b))\n            goto fail;",
+            ),
+        ],
+    )
+    edit(
+        "JS_ReadModule",
+        [
+            (
+                "    JSContext *ctx = s->ctx;\n    JSValue obj;\n    JSModuleDef *m = NULL;",
+                "    JSContext *ctx = s->ctx;\n    int count;\n    JSModuleDef *m = NULL;",
+            ),
+            (
+                "    obj = js_dup(JS_MKPTR(JS_TAG_MODULE, m));\n"
+                "    if (bc_get_leb128_int(s, &m->req_module_entries_count))\n"
+                "        goto fail;\n"
+                "    obj = JS_NewModuleValue(ctx, m);\n"
+                "    if (m->req_module_entries_count != 0) {\n"
+                "        m->req_module_entries_size = m->req_module_entries_count;\n"
+                "        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);\n"
+                "        if (!m->req_module_entries)\n"
+                "            goto fail;",
+                "    if (bc_get_leb128_int(s, &count))\n"
+                "        goto fail;\n"
+                "    if (count != 0) {\n"
+                "        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->req_module_entries[0]))\n"
+                "            goto fail;\n"
+                "        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * (size_t)count);\n"
+                "        if (!m->req_module_entries)\n"
+                "            goto fail;\n"
+                "        m->req_module_entries_size = count;\n"
+                "        m->req_module_entries_count = count;",
+            ),
+            (
+                "    if (bc_get_leb128_int(s, &m->export_entries_count))\n"
+                "        goto fail;\n"
+                "    if (m->export_entries_count != 0) {\n"
+                "        m->export_entries_size = m->export_entries_count;\n"
+                "        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * m->export_entries_size);\n"
+                "        if (!m->export_entries)\n"
+                "            goto fail;",
+                "    if (bc_get_leb128_int(s, &count))\n"
+                "        goto fail;\n"
+                "    if (count != 0) {\n"
+                "        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->export_entries[0]))\n"
+                "            goto fail;\n"
+                "        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * (size_t)count);\n"
+                "        if (!m->export_entries)\n"
+                "            goto fail;\n"
+                "        m->export_entries_size = count;\n"
+                "        m->export_entries_count = count;",
+            ),
+            (
+                "    if (bc_get_leb128_int(s, &m->star_export_entries_count))\n"
+                "        goto fail;\n"
+                "    if (m->star_export_entries_count != 0) {\n"
+                "        m->star_export_entries_size = m->star_export_entries_count;\n"
+                "        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * m->star_export_entries_size);\n"
+                "        if (!m->star_export_entries)\n"
+                "            goto fail;",
+                "    if (bc_get_leb128_int(s, &count))\n"
+                "        goto fail;\n"
+                "    if (count != 0) {\n"
+                "        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->star_export_entries[0]))\n"
+                "            goto fail;\n"
+                "        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * (size_t)count);\n"
+                "        if (!m->star_export_entries)\n"
+                "            goto fail;\n"
+                "        m->star_export_entries_size = count;\n"
+                "        m->star_export_entries_count = count;",
+            ),
+            (
+                "    if (bc_get_leb128_int(s, &m->import_entries_count))\n"
+                "        goto fail;\n"
+                "    if (m->import_entries_count != 0) {\n"
+                "        m->import_entries_size = m->import_entries_count;\n"
+                "        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * m->import_entries_size);\n"
+                "        if (!m->import_entries)\n"
+                "            goto fail;",
+                "    if (bc_get_leb128_int(s, &count))\n"
+                "        goto fail;\n"
+                "    if (count != 0) {\n"
+                "        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->import_entries[0]))\n"
+                "            goto fail;\n"
+                "        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * (size_t)count);\n"
+                "        if (!m->import_entries)\n"
+                "            goto fail;\n"
+                "        m->import_entries_size = count;\n"
+                "        m->import_entries_count = count;",
+            ),
+            (
+                "    return obj;\n fail:",
+                "    return JS_NewModuleValue(ctx, m);\n fail:",
             ),
         ],
     )
@@ -167,6 +370,51 @@ def generate(source):
                 "    return js_regexp_constructor_internal(",
                 "#endif\n    return js_regexp_constructor_internal(",
             ),
+        ],
+    )
+    edit(
+        "JS_ReadObjectRec",
+        [
+            (
+                "    case BC_TAG_SYMBOL:\n"
+                "        {\n"
+                "            JSAtom atom;\n"
+                "            if (bc_get_atom(s, &atom))\n"
+                "                return JS_EXCEPTION;\n"
+                "            if (__JS_AtomIsConst(atom)) {\n"
+                "                obj = JS_AtomToValue(s->ctx, atom);\n"
+                "            } else {\n"
+                "                JSAtomStruct *p = s->ctx->rt->atom_array[atom];\n"
+                "                obj = JS_NewSymbolFromAtom(s->ctx, atom, p->atom_type);\n"
+                "            }\n"
+                "        }\n"
+                "        break;",
+                "    case BC_TAG_SYMBOL:\n"
+                "        {\n"
+                "            JSAtom atom;\n"
+                "            if (bc_get_atom(s, &atom))\n"
+                "                return JS_EXCEPTION;\n"
+                "            if (unlikely(__JS_AtomIsTaggedInt(atom))) {\n"
+                '                return JS_ThrowSyntaxError(ctx, "invalid symbol atom");\n'
+                "            }\n"
+                "            if (__JS_AtomIsConst(atom)) {\n"
+                "                if (unlikely(atom < JS_ATOM_Symbol_toPrimitive || atom >= JS_ATOM_END)) {\n"
+                '                    return JS_ThrowSyntaxError(ctx, "invalid const symbol atom");\n'
+                "                }\n"
+                "                obj = JS_AtomToValue(s->ctx, atom);\n"
+                "            } else {\n"
+                "                JSAtomStruct *p = s->ctx->rt->atom_array[atom];\n"
+                "                if (unlikely(!p || (p->atom_type != JS_ATOM_TYPE_SYMBOL &&\n"
+                "                                    p->atom_type != JS_ATOM_TYPE_GLOBAL_SYMBOL))) {\n"
+                "                    JS_FreeAtom(s->ctx, atom);\n"
+                '                    return JS_ThrowSyntaxError(ctx, "invalid symbol atom");\n'
+                "                }\n"
+                "                obj = JS_NewSymbolFromAtom(s->ctx, atom, p->atom_type);\n"
+                "                JS_FreeAtom(s->ctx, atom);\n"
+                "            }\n"
+                "        }\n"
+                "        break;",
+            )
         ],
     )
     edit(

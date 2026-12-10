@@ -25,14 +25,13 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
 elseif(
     BUILD_SHARED_LIBS
     OR QJS_BUILD_CLI_STATIC
-    OR QJS_ENABLE_ASAN
     OR QJS_ENABLE_MSAN
     OR QJS_ENABLE_TSAN
-    OR QJS_ENABLE_UBSAN
+    OR ((QJS_ENABLE_ASAN OR QJS_ENABLE_UBSAN) AND NOT QJS_SANITIZE_NATIVE_VM)
     OR QJS_INTERP_FRAME_DIAGNOSTICS
     OR NOT QJS_BACKPORT_CONTEXT_OOM)
     set(frame_unavailable
-        "LINUX_AARCH64 currently requires static qjs, source overlays, no sanitizers or old VM diagnostics"
+        "LINUX_AARCH64 currently requires static qjs, source overlays, no unqualified sanitizers or old VM diagnostics"
     )
 elseif(_qjs_arm64_all_flags MATCHES "-mabi=|-fpack-struct|-fshort-enums|-fsanitize")
     set(frame_unavailable "LINUX_AARCH64 does not admit ABI-altering or sanitizer/fuzz flags")
@@ -63,11 +62,19 @@ if(NOT frame_unavailable)
     include(CheckCSourceCompiles)
     unset(QJS_AARCH64_VM_TARGET CACHE)
     check_c_source_compiles(
-        "#if !defined(__aarch64__) || !defined(__linux__) || !defined(__LP64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n#error Linux AArch64 LE LP64 required\n#endif\n#if defined(__ARM_FEATURE_BTI_DEFAULT) || defined(__ARM_FEATURE_PAC_DEFAULT)\n#error BTI/PAC not qualified\n#endif\nint main(void){return 0;}"
+        "#if !defined(__aarch64__) || !defined(__linux__) || !defined(__LP64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n#error Linux AArch64 LE LP64 required\n#endif\nint main(void){return 0;}"
         QJS_AARCH64_VM_TARGET)
     if(NOT QJS_AARCH64_VM_TARGET)
-        set(frame_unavailable
-            "LINUX_AARCH64 requires an actual AArch64 LE LP64 compiler without BTI/PAC")
+        set(frame_unavailable "LINUX_AARCH64 requires an actual AArch64 LE LP64 compiler")
+    elseif(DEFINED QJS_AARCH64_NUMBER_DATAFLOW AND NOT QJS_AARCH64_NUMBER_DATAFLOW)
+        unset(QJS_AARCH64_NO_BTI CACHE)
+        check_c_source_compiles(
+            "#if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT\n#error BTI requires QJS_AARCH64_NUMBER_DATAFLOW=ON\n#endif\nint main(void){return 0;}"
+            QJS_AARCH64_NO_BTI)
+        if(NOT QJS_AARCH64_NO_BTI)
+            set(frame_unavailable
+                "LINUX_AARCH64 with BTI enabled requires QJS_AARCH64_NUMBER_DATAFLOW=ON")
+        endif()
     endif()
     if(NOT QJS_USE_PREGEN_ASM)
         find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
@@ -101,50 +108,14 @@ set(QJS_INTERP_FRAME_INTERNAL_ENTRY ${QJS_ENABLE_INTERP_FRAME})
 foreach(feature TAIL_ENTRY INLINE_WINDOW ITERATOR_LITERAL LEAF_ENTRY)
     set(QJS_INTERP_FRAME_${feature} OFF)
 endforeach()
-option(QJS_INTERP_FRAME_GLOBAL_BINDING
-       "Native global cells,activation hints and resolved Symbol continuations" ON)
+include("${CMAKE_CURRENT_LIST_DIR}/FeatureOptions.cmake")
 if(NOT QJS_ENABLE_INTERP_FRAME)
     set(QJS_INTERP_FRAME_GLOBAL_BINDING OFF)
 endif()
-option(QJS_INTERP_FRAME_COMPARISONS "Complete native loose/strict and C identity comparison family"
-       ON)
-option(QJS_INTERP_FRAME_CONSTRUCT_CONTINUATION
-       "Ordinary same-activation construction and complete cleanup" ON)
-option(QJS_INTERP_FRAME_ITERATORS "Complete synchronous iterator/checkpoint and dense-array family"
-       ON)
-option(QJS_INTERP_FRAME_CALL_FORWARD "Logical Function.call forwarding family (experimental)" ON)
-option(QJS_INTERP_FRAME_ARRAY_OWN "Native ordinary numeric-array own-data leaf" ON)
-option(QJS_AARCH64_VM_INSTRUMENT
-       "Instrument completed ARM64 VM activations for functional path proof" OFF)
 message(
     STATUS "QuickJS frame backend: ${QJS_FRAME_BACKEND_EFFECTIVE} (requested ${frame_requested})")
 file(
     WRITE "${CMAKE_CURRENT_BINARY_DIR}/interpreter-backend.json"
-    "{\"schema\":1,\"requested\":\"${frame_requested}\",\"effective\":\"${QJS_FRAME_BACKEND_EFFECTIVE}\",\"fallback_reason\":\"${frame_unavailable}\",\"qualification\":\"build receipt only; source-bound acceptance in docs/architecture/arm64/LINUX-AARCH64-RELEASE.txt\"}\n"
+    "{\"schema\":1,\"requested\":\"${frame_requested}\",\"effective\":\"${QJS_FRAME_BACKEND_EFFECTIVE}\",\"fallback_reason\":\"${frame_unavailable}\",\"qualification\":\"build receipt only; source-bound acceptance in docs/architecture/arm64/LINUX-AARCH64-RELEASE.md\"}\n"
 )
 set(QJS_BACKPORT_PORTABLE_REGEXP_REQUIRED ON)
-
-option(QJS_INTERP_FRAME_ARRAY_SORT
-       "Complete array copy and default/cached/prepared sort C owners (experimental)" ON)
-
-option(QJS_INTERP_FRAME_NATIVE_NULL_PROTO
-       "Complete native null-prototype admission and warm allocation" ON)
-
-option(QJS_INTERP_FRAME_ARGUMENTS "Shared argument root,child and object owners (experimental)" ON)
-option(QJS_INTERP_FRAME_SCALAR_OPS
-       "Source-owned base scalar,stack,atom and predicate opcodes (experimental)" ON)
-option(QJS_INTERP_FRAME_CALL_LEAVES
-       "Source-owned frame-free root and child call leaves (experimental)" ON)
-option(QJS_INTERP_FRAME_STACK_INSERT "Enable original GNU native insert3 on AArch64" ON)
-option(QJS_INTERP_FRAME_STRING_WORKERS "Enable original GNU string worker owners on ARM64" ON)
-option(QJS_INTERP_FRAME_NATIVE_NUMERIC "Native BigInt/local/decimal owners (experimental)" ON)
-option(QJS_INTERP_FRAME_COMPILER_PROJECTION "Independent target FD projection (experimental)" ON)
-option(QJS_INTERP_FRAME_LITERALS
-       "Activation literal ownership and native scalar opcodes (experimental)" ON)
-option(QJS_INTERP_FRAME_INDEXED "Native indexed/append/instanceof mechanisms (experimental)" ON)
-option(QJS_INTERP_FRAME_VARARGS "Owned spread,fusion and intrinsic apply (experimental)" ON)
-
-option(
-    QJS_AARCH64_FAST_VM
-    "Enable R89v10e fast VM paths (property IC, call leaves, constructors, numeric/branch, indexed/stack)"
-    ON)

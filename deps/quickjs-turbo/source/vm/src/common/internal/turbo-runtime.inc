@@ -2,6 +2,8 @@
  * Included in the overlaid core TU so it has direct access to JSRuntime fields. */
 #include "src/common/internal/turbo-config.h"
 #include "src/common/internal/interpreter-env.h"
+#include "src/common/internal/framework-fastpaths.inc"
+#include "src/common/internal/hard-unwind.inc"
 
 #ifndef QJS_TURBO_FRAME_STATE_PTR
 #define QJS_TURBO_FRAME_STATE_PTR(rt_)                                                             \
@@ -26,18 +28,26 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         !qjs_turbo_valid_tristate_rt(opts->binding_cell))
         return -1;
 
-    if (opts->own_bytecode_tail != QJS_TURBO_DEFAULT) {
-        QJSTurboOptions tail_only;
-        QJS_TurboOptionsInit(&tail_only);
-        tail_only.own_bytecode_tail = opts->own_bytecode_tail;
-        QJS_SetTurboDefaults(&tail_only);
-    }
+    if (opts->own_bytecode_tail != QJS_TURBO_DEFAULT)
+        return -1; /* Process-wide allocator option; configure via QJS_SetTurboDefaults(). */
 
 #ifdef QJS_PROPERTY_IC
     if (opts->property_ic == QJS_TURBO_OFF) {
         rt->property_ic_mode = 2;
+        js_property_ic_free_mega(rt);
     } else if (opts->property_ic == QJS_TURBO_ON) {
         rt->property_ic_mode = 1;
+    }
+    if (opts->binding_cell == QJS_TURBO_OFF) {
+        if (!(rt->property_ic_gc_mode & JS_IC_DISABLE_BINDING_CELL)) {
+            rt->property_ic_gc_mode |= JS_IC_DISABLE_BINDING_CELL;
+            js_property_ic_binding_invalidate_all(rt);
+        }
+    } else if (opts->binding_cell == QJS_TURBO_ON) {
+        if (rt->property_ic_gc_mode & JS_IC_DISABLE_BINDING_CELL) {
+            rt->property_ic_gc_mode &= ~JS_IC_DISABLE_BINDING_CELL;
+            js_property_ic_binding_invalidate_all(rt);
+        }
     }
     if (opts->property_ic_warmup >= 0) {
         uint32_t w = (uint32_t)opts->property_ic_warmup;
@@ -57,7 +67,7 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         *QJS_TURBO_FRAME_STATE_PTR(rt) = 2;
 #endif
     } else if (opts->frame_backend == QJS_TURBO_ON) {
-        unsigned char desired_state = (QJS_TURBO_BACKEND_ID != 0) ? 1 : 0;
+        unsigned char desired_state = (QJS_TURBO_EFFECTIVE_BACKEND_ID != 0) ? 1 : 0;
 #ifdef QJS_DEBUGGER
         if (qjs_debug_session_active(rt))
             qjs_debug_set_saved_frame_state(rt, desired_state);
@@ -94,44 +104,186 @@ JS_EXTERN size_t JS_PurgePropertyIC(JSRuntime *rt)
 
 JS_EXTERN int QJS_GetTurboInfo(JSRuntime *rt, QJSTurboInfo *info)
 {
+    QJSTurboInfo local;
+    uint32_t caller_size;
+    size_t copy_size;
     int native_compiled;
     if (!info)
         return -1;
-    memset(info, 0, sizeof(*info));
-    native_compiled = (QJS_TURBO_BACKEND_ID != 0) ? 1 : 0;
-    info->struct_size = (uint32_t)sizeof(*info);
-    info->api_version = QJS_TURBO_API_VERSION;
-    info->backend = (QJSTurboBackend)QJS_TURBO_BACKEND_ID;
-    info->backend_name = QJS_TURBO_BACKEND_NAME;
-    info->native_vm_compiled = (uint8_t)native_compiled;
+    caller_size = info->struct_size;
+    if (caller_size == 0)
+        caller_size = (uint32_t)sizeof(local);
+    else if (caller_size < sizeof(uint32_t))
+        return -1;
+    memset(&local, 0, sizeof(local));
+    copy_size = caller_size < sizeof(local) ? (size_t)caller_size : sizeof(local);
+    native_compiled = (QJS_TURBO_EFFECTIVE_BACKEND_ID != 0) ? 1 : 0;
+    local.struct_size = (uint32_t)copy_size;
+    local.api_version = QJS_TURBO_API_VERSION;
+    local.backend = (QJSTurboBackend)QJS_TURBO_EFFECTIVE_BACKEND_ID;
+    local.backend_name = QJS_TURBO_EFFECTIVE_BACKEND_NAME;
+    local.native_vm_compiled = (uint8_t)native_compiled;
     if (native_compiled) {
         if (rt) {
             unsigned char rt_state = *QJS_TURBO_FRAME_STATE_PTR(rt);
             if (rt_state == 2)
-                info->native_vm_active = 0;
+                local.native_vm_active = 0;
             else if (rt_state == 1)
-                info->native_vm_active = 1;
+                local.native_vm_active = 1;
             else
-                info->native_vm_active = qjs_internal_interp_frame_disabled() ? 0u : 1u;
+                local.native_vm_active = qjs_internal_interp_frame_disabled() ? 0u : 1u;
         } else {
-            info->native_vm_active = qjs_internal_interp_frame_disabled() ? 0u : 1u;
+            local.native_vm_active = qjs_internal_interp_frame_disabled() ? 0u : 1u;
         }
     }
-    info->own_bytecode_tail_on = (uint8_t)(qjs_turbo_own_bytecode_tail_active() ? 1u : 0u);
+    local.own_bytecode_tail_on = (uint8_t)(qjs_turbo_own_bytecode_tail_active() ? 1u : 0u);
 #ifdef QJS_PROPERTY_IC
-    info->property_ic_compiled = 1u;
+    local.property_ic_compiled = 1u;
     if (rt) {
-        info->property_ic_enabled = (rt->property_ic_mode == 1) ? 1u : 0u;
-        info->property_ic_warmup = rt->property_ic_warmup;
-        js_property_ic_stats(rt, &info->property_ic_slab_count, &info->property_ic_bytes);
+        local.property_ic_enabled = (rt->property_ic_mode == 1) ? 1u : 0u;
+        local.property_ic_warmup = rt->property_ic_warmup;
+        js_property_ic_stats(rt, &local.property_ic_slab_count, &local.property_ic_bytes);
     } else {
-        info->property_ic_enabled = (qjs_turbo_default_property_ic_mode() == 1) ? 1u : 0u;
-        info->property_ic_warmup = qjs_turbo_default_property_ic_warmup();
+        local.property_ic_enabled = (qjs_turbo_default_property_ic_mode() == 1) ? 1u : 0u;
+        local.property_ic_warmup = qjs_turbo_default_property_ic_warmup();
     }
 #endif
 #ifdef QJS_HYBRID_GC_OVERLAY
-    info->hybrid_gc_compiled = 1u;
+    local.hybrid_gc_compiled = 1u;
 #endif
-    info->pregenerated_asm = (QJS_TURBO_PREGEN_ASM != 0) ? 1u : 0u;
+    local.pregenerated_asm = (QJS_TURBO_PREGEN_ASM != 0) ? 1u : 0u;
+    memcpy(info, &local, copy_size);
     return 0;
+}
+
+JS_EXTERN int QJS_GetDateValue(JSContext *ctx, JSValueConst v, double *epoch_ms)
+{
+    double d;
+    if (!ctx || !epoch_ms)
+        return -1;
+    if (JS_ThisTimeValue(ctx, &d, v) < 0)
+        return -1;
+    *epoch_ms = d;
+    return 0;
+}
+
+typedef struct QJSArrayBufferAliasOwner {
+    size_t ref_count;
+    JSReallocArrayBufferDataFunc *realloc_func;
+    void *opaque;
+    uint8_t mem_seen;
+} QJSArrayBufferAliasOwner;
+
+static void *qjs_array_buffer_alias_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size)
+{
+    QJSArrayBufferAliasOwner *owner = (QJSArrayBufferAliasOwner *)opaque;
+    /* Aliased backing stores cannot be resized in place. */
+    if (size != 0)
+        return NULL;
+    assert(owner && owner->ref_count > 0);
+    if (--owner->ref_count == 0) {
+#ifdef QJS_DEBUGGER
+        if (ptr)
+            qjs_debug_on_heap_entity_free(rt, ptr);
+#endif
+        if (owner->realloc_func)
+            owner->realloc_func(rt, owner->opaque, ptr, 0);
+        js_free_rt(rt, owner);
+    }
+    return NULL;
+}
+
+static bool qjs_array_buffer_is_alias(const JSArrayBuffer *abuf)
+{
+    return abuf != NULL && abuf->realloc_func == qjs_array_buffer_alias_realloc;
+}
+
+static void qjs_array_buffer_compute_memory_usage(const JSArrayBuffer *abuf, JSMemoryUsage *s,
+                                                  bool *any_alias)
+{
+    s->memory_used_count += 1;
+    s->memory_used_size += sizeof(*abuf);
+    if (qjs_array_buffer_is_alias(abuf)) {
+        QJSArrayBufferAliasOwner *owner = (QJSArrayBufferAliasOwner *)abuf->opaque;
+        if (owner && !owner->mem_seen) {
+            owner->mem_seen = 1;
+            *any_alias = true;
+            s->memory_used_count += 1;
+            s->memory_used_size += sizeof(*owner);
+            if (abuf->data) {
+                s->memory_used_count += 1;
+                s->memory_used_size += abuf->byte_length;
+            }
+        }
+    } else if (abuf->data) {
+        s->memory_used_count += 1;
+        s->memory_used_size += abuf->byte_length;
+    }
+}
+
+static void qjs_array_buffer_clear_memory_usage_marks(JSRuntime *rt)
+{
+    struct list_head *el;
+    list_for_each(el, &rt->gc_obj_list)
+    {
+#ifdef QJS_HYBRID_GC_OVERLAY
+        if (el == &rt->hybrid_gc_boundary.node.link)
+            continue;
+#endif
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+            JSObject *p = (JSObject *)gp;
+            if (p->class_id == JS_CLASS_ARRAY_BUFFER && p->u.array_buffer &&
+                qjs_array_buffer_is_alias(p->u.array_buffer)) {
+                QJSArrayBufferAliasOwner *owner =
+                    (QJSArrayBufferAliasOwner *)p->u.array_buffer->opaque;
+                if (owner)
+                    owner->mem_seen = 0;
+            }
+        }
+    }
+}
+
+JS_EXTERN JSValue QJS_NewArrayBufferAlias(JSContext *ctx, JSValueConst obj)
+{
+    JSArrayBuffer *abuf;
+    QJSArrayBufferAliasOwner *owner;
+    JSValue ret;
+    bool existing;
+    if (!ctx)
+        return JS_EXCEPTION;
+    abuf = JS_GetOpaque2(ctx, obj, JS_CLASS_ARRAY_BUFFER);
+    if (!abuf)
+        return JS_EXCEPTION;
+    if (abuf->detached)
+        return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    if (abuf->shared || abuf->immutable || array_buffer_is_resizable(abuf))
+        return JS_ThrowTypeError(ctx, "alias requires a mutable fixed-length ArrayBuffer");
+    if (!abuf->data)
+        return JS_NewArrayBufferCopy(ctx, NULL, 0);
+    existing = (abuf->realloc_func == qjs_array_buffer_alias_realloc);
+    if (existing) {
+        owner = (QJSArrayBufferAliasOwner *)abuf->opaque;
+        if (owner->ref_count == SIZE_MAX)
+            return JS_ThrowOutOfMemory(ctx);
+    } else {
+        owner = js_malloc(ctx, sizeof(*owner));
+        if (!owner)
+            return JS_EXCEPTION;
+        owner->ref_count = 1;
+        owner->realloc_func = abuf->realloc_func;
+        owner->opaque = abuf->opaque;
+        owner->mem_seen = 0;
+    }
+    ret = JS_NewArrayBuffer(ctx, abuf->data, abuf->byte_length, 0, qjs_array_buffer_alias_realloc,
+                            owner, false);
+    if (JS_IsException(ret)) {
+        if (!existing)
+            js_free(ctx, owner);
+        return ret;
+    }
+    ++owner->ref_count;
+    abuf->realloc_func = qjs_array_buffer_alias_realloc;
+    abuf->opaque = owner;
+    return ret;
 }

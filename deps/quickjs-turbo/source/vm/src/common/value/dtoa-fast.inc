@@ -1762,7 +1762,6 @@ static inline JSValue qjs_int_to_string_fast(JSContext *ctx, int32_t v)
 
 static void qjs_runtime_drain_fast_pools(JSRuntime *rt)
 {
-#ifndef FORCE_GC_AT_MALLOC
     QJSFastValuePools *fp = rt->fast_pools;
     if (fp) {
         uint32_t i, l;
@@ -1773,9 +1772,15 @@ static void qjs_runtime_drain_fast_pools(JSRuntime *rt)
             js_free_rt(rt, fp->job2_pool[i]);
         for (i = 0; i < fp->promise_data_count; i++)
             js_free_rt(rt, fp->promise_data_pool[i]);
+        for (i = 0; i < fp->reaction_count; i++)
+            js_free_rt(rt, fp->reaction_pool[i]);
         for (i = 0; i < 90u; i++) {
             if (fp->small_int_strings[i])
                 JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, fp->small_int_strings[i]));
+        }
+        for (i = 0; i < 128u; i++) {
+            if (fp->ascii_chars[i])
+                JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, fp->ascii_chars[i]));
         }
         for (l = 1u; l <= 18u; l++) {
             uint8_t cnt = fp->bigint_count[l];
@@ -1785,7 +1790,4 @@ static void qjs_runtime_drain_fast_pools(JSRuntime *rt)
         }
         js_free_rt(rt, fp);
     }
-#else
-    (void)rt;
-#endif
 }

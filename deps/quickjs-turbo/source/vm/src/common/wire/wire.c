@@ -1154,7 +1154,15 @@ static int bc_get_sleb128(BCReaderState *s, int32_t *pval)
 /* XXX: used to read an `int` with a positive value */
 static int bc_get_leb128_int(BCReaderState *s, int *pval)
 {
-    return bc_get_leb128(s, (uint32_t *)pval);
+    uint32_t v = 0;
+    if (bc_get_leb128(s, &v))
+        return -1;
+    if (unlikely(v > (uint32_t)INT32_MAX)) {
+        JS_ThrowSyntaxError(s->ctx, "leb128 integer overflow");
+        return s->error_state = -1;
+    }
+    *pval = (int)v;
+    return 0;
 }
 
 static int bc_get_leb128_u16(BCReaderState *s, uint16_t *pval)
@@ -1277,9 +1285,19 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     b->byte_code_buf = bc_buf;
 
     pos = 0;
-    while (pos < bc_len) {
+    while ((uint32_t)pos < bc_len) {
         op = bc_buf[pos];
+        if (unlikely(op == 0 || op >= OP_COUNT)) {
+            b->byte_code_len = pos;
+            JS_ThrowSyntaxError(s->ctx, "invalid bytecode opcode (%d)", op);
+            return -1;
+        }
         len = short_opcode_info(op).size;
+        if (unlikely(len <= 0 || (uint32_t)len > bc_len - (uint32_t)pos)) {
+            b->byte_code_len = pos;
+            JS_ThrowSyntaxError(s->ctx, "truncated bytecode instruction (op=%d)", op);
+            return -1;
+        }
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:
         case OP_FMT_atom_u8:
@@ -1431,15 +1449,45 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     if (bc_get_leb128_int(s, &local_count))
         goto fail;
 
-    function_size = sizeof(*b);
-    cpool_offset = (function_size + 7) & ~7;
-    function_size = cpool_offset + bc.cpool_count * sizeof(*bc.cpool);
-    vardefs_offset = function_size;
-    function_size += local_count * sizeof(*bc.vardefs);
-    closure_var_offset = function_size;
-    function_size += bc.closure_var_count * sizeof(*bc.closure_var);
-    byte_code_offset = function_size;
-    function_size += bc.byte_code_len;
+    {
+        size_t expected_locals = (size_t)bc.arg_count + (size_t)bc.var_count;
+        size_t function_size_sz, cpool_offset_sz, vardefs_offset_sz;
+        size_t closure_var_offset_sz, byte_code_offset_sz;
+        if (local_count != 0 && (size_t)local_count != expected_locals) {
+            JS_ThrowSyntaxError(ctx, "invalid vardef local_count");
+            goto fail;
+        }
+        function_size_sz = sizeof(*b);
+        cpool_offset_sz = (function_size_sz + 7u) & ~(size_t)7u;
+        if ((size_t)bc.cpool_count > ((size_t)INT32_MAX - cpool_offset_sz) / sizeof(*bc.cpool)) {
+            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");
+            goto fail;
+        }
+        function_size_sz = cpool_offset_sz + (size_t)bc.cpool_count * sizeof(*bc.cpool);
+        vardefs_offset_sz = function_size_sz;
+        if ((size_t)local_count > ((size_t)INT32_MAX - function_size_sz) / sizeof(*bc.vardefs)) {
+            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");
+            goto fail;
+        }
+        function_size_sz += (size_t)local_count * sizeof(*bc.vardefs);
+        closure_var_offset_sz = function_size_sz;
+        if ((size_t)bc.closure_var_count > ((size_t)INT32_MAX - function_size_sz) / sizeof(*bc.closure_var)) {
+            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");
+            goto fail;
+        }
+        function_size_sz += (size_t)bc.closure_var_count * sizeof(*bc.closure_var);
+        byte_code_offset_sz = function_size_sz;
+        if ((size_t)bc.byte_code_len > (size_t)INT32_MAX - function_size_sz) {
+            JS_ThrowSyntaxError(ctx, "function bytecode size overflow");
+            goto fail;
+        }
+        function_size_sz += (size_t)bc.byte_code_len;
+        function_size = (int)function_size_sz;
+        cpool_offset = (int)cpool_offset_sz;
+        vardefs_offset = (int)vardefs_offset_sz;
+        closure_var_offset = (int)closure_var_offset_sz;
+        byte_code_offset = (int)byte_code_offset_sz;
+    }
 
     b = JS_FrameOwnBytecodeAllocateContext(ctx, function_size);
     if (!b)
@@ -1486,9 +1534,19 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
                 goto fail;
             if (bc_get_leb128_int(s, &vd->scope_level))
                 goto fail;
-            if (bc_get_leb128_int(s, &vd->scope_next))
-                goto fail;
-            vd->scope_next--;
+            {
+                uint32_t scope_next_u32;
+                if (bc_get_leb128(s, &scope_next_u32))
+                    goto fail;
+                if (scope_next_u32 == UINT32_MAX)
+                    vd->scope_next = ARG_SCOPE_END;
+                else if (unlikely(scope_next_u32 > (uint32_t)INT32_MAX)) {
+                    JS_ThrowSyntaxError(ctx, "invalid vardef scope_next");
+                    goto fail;
+                } else {
+                    vd->scope_next = (int)scope_next_u32 - 1;
+                }
+            }
             if (bc_get_u8(s, &v8))
                 goto fail;
             idx = 0;
@@ -1601,7 +1659,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         if (s->ptr_last)
             s->ptr_last += b->source_len;  // omit source code hex dump
         /* b->source is a UTF-8 encoded null terminated C string */
-        b->source = js_mallocz(ctx, b->source_len + 1);
+        b->source = js_mallocz(ctx, (size_t)b->source_len + 1u);
         if (!b->source)
             goto fail;
         if (bc_get_buf(s, b->source, b->source_len))
@@ -1622,7 +1680,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 static JSValue JS_ReadModule(BCReaderState *s)
 {
     JSContext *ctx = s->ctx;
-    JSValue obj;
+    int count;
     JSModuleDef *m = NULL;
     JSAtom module_name;
     int i;
@@ -1640,15 +1698,16 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m = js_new_module_def(ctx, module_name);
     if (!m)
         goto fail;
-    obj = js_dup(JS_MKPTR(JS_TAG_MODULE, m));
-    if (bc_get_leb128_int(s, &m->req_module_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    obj = JS_NewModuleValue(ctx, m);
-    if (m->req_module_entries_count != 0) {
-        m->req_module_entries_size = m->req_module_entries_count;
-        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * m->req_module_entries_size);
+    if (count != 0) {
+        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->req_module_entries[0]))
+            goto fail;
+        m->req_module_entries = js_mallocz(ctx, sizeof(m->req_module_entries[0]) * (size_t)count);
         if (!m->req_module_entries)
             goto fail;
+        m->req_module_entries_size = count;
+        m->req_module_entries_count = count;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
             JSModuleDef **pm = &rme->module;
@@ -1671,13 +1730,16 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->export_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->export_entries_count != 0) {
-        m->export_entries_size = m->export_entries_count;
-        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * m->export_entries_size);
+    if (count != 0) {
+        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->export_entries[0]))
+            goto fail;
+        m->export_entries = js_mallocz(ctx, sizeof(m->export_entries[0]) * (size_t)count);
         if (!m->export_entries)
             goto fail;
+        m->export_entries_size = count;
+        m->export_entries_count = count;
         for(i = 0; i < m->export_entries_count; i++) {
             JSExportEntry *me = &m->export_entries[i];
             if (bc_get_u8(s, &v8))
@@ -1697,13 +1759,16 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->star_export_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->star_export_entries_count != 0) {
-        m->star_export_entries_size = m->star_export_entries_count;
-        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * m->star_export_entries_size);
+    if (count != 0) {
+        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->star_export_entries[0]))
+            goto fail;
+        m->star_export_entries = js_mallocz(ctx, sizeof(m->star_export_entries[0]) * (size_t)count);
         if (!m->star_export_entries)
             goto fail;
+        m->star_export_entries_size = count;
+        m->star_export_entries_count = count;
         for(i = 0; i < m->star_export_entries_count; i++) {
             JSStarExportEntry *se = &m->star_export_entries[i];
             if (bc_get_leb128_int(s, &se->req_module_idx))
@@ -1711,13 +1776,16 @@ static JSValue JS_ReadModule(BCReaderState *s)
         }
     }
 
-    if (bc_get_leb128_int(s, &m->import_entries_count))
+    if (bc_get_leb128_int(s, &count))
         goto fail;
-    if (m->import_entries_count != 0) {
-        m->import_entries_size = m->import_entries_count;
-        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * m->import_entries_size);
+    if (count != 0) {
+        if (count < 0 || (size_t)count > (size_t)INT32_MAX / sizeof(m->import_entries[0]))
+            goto fail;
+        m->import_entries = js_mallocz(ctx, sizeof(m->import_entries[0]) * (size_t)count);
         if (!m->import_entries)
             goto fail;
+        m->import_entries_size = count;
+        m->import_entries_count = count;
         for(i = 0; i < m->import_entries_count; i++) {
             JSImportEntry *mi = &m->import_entries[i];
             if (bc_get_leb128_int(s, &mi->var_idx))
@@ -1736,7 +1804,7 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m->func_obj = JS_ReadObjectRec(s);
     if (JS_IsException(m->func_obj))
         goto fail;
-    return obj;
+    return JS_NewModuleValue(ctx, m);
  fail:
     if (m) {
         js_free_module_def(ctx, m);
@@ -2170,11 +2238,23 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
             JSAtom atom;
             if (bc_get_atom(s, &atom))
                 return JS_EXCEPTION;
+            if (unlikely(__JS_AtomIsTaggedInt(atom))) {
+                return JS_ThrowSyntaxError(ctx, "invalid symbol atom");
+            }
             if (__JS_AtomIsConst(atom)) {
+                if (unlikely(atom < JS_ATOM_Symbol_toPrimitive || atom >= JS_ATOM_END)) {
+                    return JS_ThrowSyntaxError(ctx, "invalid const symbol atom");
+                }
                 obj = JS_AtomToValue(s->ctx, atom);
             } else {
                 JSAtomStruct *p = s->ctx->rt->atom_array[atom];
+                if (unlikely(!p || (p->atom_type != JS_ATOM_TYPE_SYMBOL &&
+                                    p->atom_type != JS_ATOM_TYPE_GLOBAL_SYMBOL))) {
+                    JS_FreeAtom(s->ctx, atom);
+                    return JS_ThrowSyntaxError(ctx, "invalid symbol atom");
+                }
                 obj = JS_NewSymbolFromAtom(s->ctx, atom, p->atom_type);
+                JS_FreeAtom(s->ctx, atom);
             }
         }
         break;

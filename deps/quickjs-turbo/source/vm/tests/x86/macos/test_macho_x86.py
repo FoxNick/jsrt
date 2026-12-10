@@ -8,8 +8,14 @@ import tempfile
 
 TOOLS_DIR = Path(__file__).resolve().parents[3] / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
-from x86.macos.adapt_macho import adapt_asm_files
-from x86.macos.macho64 import CPU_TYPE_X86_64, MH_MAGIC_64, MH_OBJECT, MachO64
+from x86.macos.adapt_macho import adapt_asm_files, adapt_c_text, map_c_section
+from x86.macos.macho64 import (
+    CPU_TYPE_X86_64,
+    MH_MAGIC_64,
+    MH_OBJECT,
+    S_ATTR_PURE_INSTRUCTIONS,
+    MachO64,
+)
 
 _rn_spec = importlib.util.spec_from_file_location(
     "record_native", TOOLS_DIR / "x86/macos/record-native.py"
@@ -18,10 +24,15 @@ _rn_mod = importlib.util.module_from_spec(_rn_spec)
 _rn_spec.loader.exec_module(_rn_mod)
 CVM_EPILOGUE_BYTES = _rn_mod.CVM_EPILOGUE_BYTES
 CVM_PROLOGUE_BYTES = _rn_mod.CVM_PROLOGUE_BYTES
+HYBRID_GC_OPT_ASM_SYMS = _rn_mod.HYBRID_GC_OPT_ASM_SYMS
+REQUIRED_OPT_ASM_SYMS = _rn_mod.REQUIRED_OPT_ASM_SYMS
+expected_opt_asm_syms = _rn_mod.expected_opt_asm_syms
 parse_eh_frame_fdes = _rn_mod.parse_eh_frame_fdes
 sha = _rn_mod.sha
 verify_adapt_receipt = _rn_mod.verify_adapt_receipt
+verify_alias_identity = _rn_mod.verify_alias_identity
 verify_cvm_unwind = _rn_mod.verify_cvm_unwind
+verify_hot_opt_section = _rn_mod.verify_hot_opt_section
 
 _ep_spec = importlib.util.spec_from_file_location(
     "export_pregen", TOOLS_DIR / "common/export-pregen.py"
@@ -35,10 +46,12 @@ def fixture(cputype=CPU_TYPE_X86_64, magic=MH_MAGIC_64):
     return struct.pack("<IIIIIIII", magic, cputype, 3, MH_OBJECT, 0, 0, 0, 0)
 
 
-def rejects(action):
+def rejects(action, *, match=None):
     try:
         action()
-    except ValueError:
+    except ValueError as exc:
+        if match is not None and match not in str(exc):
+            raise AssertionError(f"Expected ValueError matching {match!r}, got {exc!r}") from exc
         return
     raise AssertionError("Unreviewed/wrong Mach-O machine accepted")
 
@@ -69,6 +82,51 @@ with tempfile.TemporaryDirectory() as tmp:
         ".cfi_adjust_cfa_offset -72\n"
         "ret\n"
         ".cfi_endproc\n"
+        '.section .text.qjs_linux_ic_ext,"ax",@progbits\n'
+        ".hidden ic_ext_blk\n"
+        "ic_ext_blk:\n"
+        ".cfi_startproc simple\n"
+        ".cfi_def_cfa rsp, 144\n"
+        ".cfi_offset rip, -8\n"
+        "jmp ic_ext_inner\n"
+        "ic_ext_inner:\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        '.section .qjs_linux_opt,"ax",@progbits\n'
+        ".hidden opt_blk\n"
+        "opt_blk:\n"
+        ".cfi_startproc simple\n"
+        ".cfi_def_cfa rsp, 144\n"
+        ".cfi_offset rip, -8\n"
+        "jmp opt_inner\n"
+        "opt_inner:\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".hidden JS_LinuxGetPrivateField\n"
+        "JS_LinuxGetPrivateField:\n"
+        ".cfi_startproc simple\n"
+        ".cfi_def_cfa rsp, 144\n"
+        ".cfi_offset rip, -8\n"
+        "linux_get_priv_probe:\n"
+        "jz linux_get_priv_c\n"
+        "je linux_get_priv_found\n"
+        "jmp linux_get_priv_probe\n"
+        "linux_get_priv_found:\n"
+        "ret\n"
+        "linux_get_priv_c:\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".hidden JS_LinuxCloseLoc\n"
+        "JS_LinuxCloseLoc:\n"
+        ".cfi_startproc simple\n"
+        ".cfi_def_cfa rsp, 144\n"
+        ".cfi_offset rip, -8\n"
+        "jz linux_close_loc_ok\n"
+        "linux_close_loc_scan:\n"
+        "jnz linux_close_loc_scan\n"
+        "linux_close_loc_ok:\n"
+        "ret\n"
+        ".cfi_endproc\n"
         '.section .data.rel.ro.local.qjs_linux_dispatch,"aw",@progbits\n'
         "dispatch_tbl:\n"
         ".quad done_label\n",
@@ -83,6 +141,184 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "jmp L_done_label\n" in rendered, rendered
     assert ".quad L_done_label\n" in rendered, rendered
     assert "dispatch_tbl:\n" in rendered, rendered
+    assert ".section __TEXT,__qjs_icext,regular,pure_instructions\n" in rendered, rendered
+    assert ".section __TEXT,__qjs_opt,regular,pure_instructions\n" in rendered, rendered
+    assert "_ic_ext_blk:\n" in rendered and "L_ic_ext_inner:\n" in rendered, rendered
+    assert "_opt_blk:\n" in rendered and "L_opt_inner:\n" in rendered, rendered
+    assert "_JS_LinuxGetPrivateField:\n" in rendered, rendered
+    assert "L_linux_get_priv_probe:\n" in rendered and "L_linux_get_priv_found:\n" in rendered
+    assert "L_linux_get_priv_c:\n" in rendered
+    assert "_JS_LinuxCloseLoc:\n" in rendered and "L_linux_close_loc_scan:\n" in rendered
+    assert "L_linux_close_loc_ok:\n" in rendered
+    for sym in (
+        "JS_LinuxPutArrayElRcFree",
+        "JS_LinuxIn",
+        "JS_LinuxForInStart",
+        "JS_LinuxCopyDataProperties",
+        "JS_LinuxCloseLoc",
+        "JS_LinuxGetPrivateField",
+        "JS_LinuxPutPrivateField",
+        "JS_LinuxCheckBrand",
+    ):
+        assert sym in REQUIRED_OPT_ASM_SYMS, sym
+    opt_on = expected_opt_asm_syms({"offsets": {"JSRuntime.drc_ok": 123}})
+    opt_off = expected_opt_asm_syms({"offsets": {}})
+    assert len(REQUIRED_OPT_ASM_SYMS) == 25, len(REQUIRED_OPT_ASM_SYMS)
+    assert HYBRID_GC_OPT_ASM_SYMS == ("JS_LinuxGetArrayElStrKey",), HYBRID_GC_OPT_ASM_SYMS
+    assert "JS_LinuxGetArrayElStrKey" in opt_on and len(opt_on) == 26
+    assert "JS_LinuxGetArrayElStrKey" not in opt_off and len(opt_off) == 25
+
+    # Verify C foundation section attributes emitted by Linux build-foundation.py adapt cleanly.
+    import re
+
+    assert map_c_section(".qjs_linux_opt") == "__TEXT,__qjs_opt,regular,pure_instructions"
+    assert map_c_section(".text.qjs_linux_opt") == "__TEXT,__qjs_opt,regular,pure_instructions"
+    assert map_c_section("qjs_virtual_text") == "__TEXT,__qjs_varg,regular,pure_instructions"
+    assert map_c_section(".text.qjs_linux_cold") == "__TEXT,__qjs_text,regular,pure_instructions"
+    rejects(lambda: map_c_section(".qjs_unmapped_section"))
+    c_foundation = (
+        "#if defined(__ELF__)\n"
+        '#define QJS_FAST_SLOW_OP_ATTR __attribute__((visibility("hidden"), noipa, '
+        'section(".qjs_linux_opt")))\n'
+        "#endif\n"
+        "static JSValue js_function_apply(void) { return 0; }\n"
+        "static JSValue js_function_call(void) { return 0; }\n"
+    )
+    adapted_c = adapt_c_text(c_foundation, is_foundation=True)
+    assert (
+        "#if defined(__ELF__) || defined(__APPLE__)\n#define QJS_FAST_SLOW_OP_ATTR " in adapted_c
+    ), adapted_c
+    assert 'section("__TEXT,__qjs_opt,regular,pure_instructions")' in adapted_c, adapted_c
+    assert 'section(".qjs_linux_opt")' not in adapted_c, adapted_c
+    assert "noinline" in adapted_c and "noipa" not in adapted_c, adapted_c
+    bad_foundation = c_foundation.replace("#if defined(__ELF__)\n", "#if defined(__OTHER__)\n", 1)
+    rejects(
+        lambda: adapt_c_text(bad_foundation, is_foundation=True),
+        match="QJS_FAST_SLOW_OP_ATTR",
+    )
+    # Legal preprocessor whitespace variants (e.g. double spaces after #define or #if) must be
+    # rewritten rather than silently bypassed, and wrong guards with extra whitespace must fail.
+    spaced_foundation = c_foundation.replace(
+        "#if defined(__ELF__)\n#define QJS_FAST_SLOW_OP_ATTR ",
+        "  #  if  defined( __ELF__ )\n  #  define  QJS_FAST_SLOW_OP_ATTR ",
+        1,
+    )
+    adapted_spaced = adapt_c_text(spaced_foundation, is_foundation=True)
+    assert "defined(__ELF__) || defined(__APPLE__)" in adapted_spaced, adapted_spaced
+    assert 'section("__TEXT,__qjs_opt,regular,pure_instructions")' in adapted_spaced, adapted_spaced
+    bad_spaced = bad_foundation.replace(
+        "#define QJS_FAST_SLOW_OP_ATTR ", "#define  QJS_FAST_SLOW_OP_ATTR ", 1
+    )
+    rejects(
+        lambda: adapt_c_text(bad_spaced, is_foundation=True),
+        match="QJS_FAST_SLOW_OP_ATTR",
+    )
+    # Legal C comment between #define and macro name must never silently pass as 0 == 0.
+    commented_def = c_foundation.replace(
+        "#define QJS_FAST_SLOW_OP_ATTR ",
+        "#define /* hot leaf */ QJS_FAST_SLOW_OP_ATTR ",
+        1,
+    )
+    rejects(
+        lambda: adapt_c_text(commented_def, is_foundation=True),
+        match="QJS_FAST_SLOW_OP_ATTR",
+    )
+    # Missing macro definition when fast-slow-ops.inc is included or native_c_invoke requires it.
+    missing_def_with_inc = (
+        '#include "src/common/kernel/fast-slow-ops.inc"\n'
+        "static JSValue js_function_apply(void) { return 0; }\n"
+        "static JSValue js_function_call(void) { return 0; }\n"
+    )
+    rejects(
+        lambda: adapt_c_text(missing_def_with_inc, is_foundation=True),
+        match="QJS_FAST_SLOW_OP_ATTR",
+    )
+    minimal_no_attr = (
+        "static JSValue js_function_apply(void) { return 0; }\n"
+        "static JSValue js_function_call(void) { return 0; }\n"
+    )
+    rejects(
+        lambda: adapt_c_text(minimal_no_attr, is_foundation=True, require_fast_slow_op=True),
+        match="QJS_FAST_SLOW_OP_ATTR",
+    )
+    assert 'section("__TEXT,__qjs_opt,regular,pure_instructions")' in adapt_c_text(
+        c_foundation, is_foundation=True, require_fast_slow_op=True
+    )
+    wave_l2_foundation = (
+        c_foundation
+        + "static JSValue js_string_charCodeAt(void) { return 0; }\n"
+        + "static JSValue js_object_create(void) { return 0; }\n"
+        + "static JSValue js_reflect_apply(void) { return 0; }\n"
+        + "static inline int qjs_json_buf_ensure8(void *b) { return 0; }\n"
+        + "static inline int qjs_json_putc8_fast(void *b) { return 0; }\n"
+        + "static inline int qjs_inline_property_current(const void *p) { return 0; }\n"
+    )
+    inline_hits = {}
+    adapted_l2 = adapt_c_text(
+        wave_l2_foundation,
+        is_foundation=True,
+        require_fast_slow_op=True,
+        inline_counts=inline_hits,
+    )
+    for fn in ("js_string_charCodeAt", "js_object_create", "js_reflect_apply"):
+        assert f'__attribute__((used, noinline, visibility("hidden"))) JSValue {fn}(' in adapted_l2
+    assert inline_hits.get("qjs_json_buf_ensure8") == 1, inline_hits
+    assert inline_hits.get("qjs_json_putc8_fast") == 1, inline_hits
+    assert inline_hits.get("qjs_inline_property_current") == 1, inline_hits
+    verify_alias_identity(
+        {
+            "_qjs_linux_core_js_reflect_apply": {"value": 0x100053BF0},
+            "_js_reflect_apply": {"value": 0x100053BF0},
+        },
+        (("qjs_linux_core_js_reflect_apply", "js_reflect_apply"),),
+    )
+    rejects(
+        lambda: verify_alias_identity(
+            {
+                "_qjs_linux_core_js_reflect_apply": {"value": 0x100053BF0},
+                "_js_reflect_apply": {"value": 0x100053C00},
+            },
+            (("qjs_linux_core_js_reflect_apply", "js_reflect_apply"),),
+        ),
+        match="mismatch",
+    )
+    rejects(
+        lambda: verify_alias_identity(
+            {"_js_reflect_apply": {"value": 0x100053BF0}},
+            (("qjs_linux_core_js_reflect_apply", "js_reflect_apply"),),
+        ),
+        match="Missing Mach-O alias pair",
+    )
+    verify_hot_opt_section(
+        dict(addr=0x100130D40, size=12793, flags=S_ATTR_PURE_INSTRUCTIONS | 0x400),
+        dict(addr=0x100148DC0, size=195413, flags=0),
+    )
+    rejects(
+        lambda: verify_hot_opt_section(
+            dict(addr=0x100130D40, size=12793, flags=0x400),
+            dict(addr=0x100148DC0, size=195413, flags=0),
+        ),
+        match="S_ATTR_PURE_INSTRUCTIONS",
+    )
+    rejects(
+        lambda: verify_hot_opt_section(
+            dict(addr=0x1001E60D0, size=12793, flags=S_ATTR_PURE_INSTRUCTIONS | 0x400),
+            dict(addr=0x100148DC0, size=195413, flags=0),
+        ),
+        match="before __TEXT,__const",
+    )
+    rejects(
+        lambda: verify_hot_opt_section(
+            dict(addr=0x100130D40, size=0, flags=S_ATTR_PURE_INSTRUCTIONS | 0x400),
+            dict(addr=0x100148DC0, size=195413, flags=0),
+        ),
+        match="Empty",
+    )
+    bf_src = (TOOLS_DIR / "x86/linux/build-foundation.py").read_text(encoding="utf-8")
+    bf_sections = re.findall(r'section\("([^"]+)"\)', bf_src)
+    assert ".qjs_linux_opt" in bf_sections, bf_sections
+    for sec in bf_sections:
+        assert "," in map_c_section(sec), sec
 
 # Verify CVM DWARF FDE coverage, compact-unwind offset matching, and body-row integrity.
 CVM_BASE = 0x10012B1D0
@@ -371,12 +607,30 @@ with tempfile.TemporaryDirectory() as tmp:
         "adapted_include_files": {"macos-inc/src/kept.inc": sha(kept_inc)},
     }
     (nat / "MACOS-ADAPT.json").write_text(json.dumps(adapt_json), encoding="utf-8")
+    # Also plant a second stale architecture receipt in the same build directory.
+    other = bld / "generated/other-native"
+    other.mkdir(parents=True, exist_ok=True)
+    (other / "other.c").write_bytes(b"int other(void) { return 0; }\n")
+    (other / "MACOS-ADAPT.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "target": "macos-other-macho",
+                "c_files": {"other.c": sha(other / "other.c")},
+                "asm_files": {},
+                "adapted_includes": [],
+                "adapted_include_files": {},
+            }
+        ),
+        encoding="utf-8",
+    )
     bundle = export_pregen_bundle(src_vm, bld, out)
     manifest = json.loads((bundle / "PREGEN-MANIFEST.json").read_text(encoding="utf-8"))
     exported = set(manifest["files"].keys())
     assert "generated/macos-native/macos-inc/src/kept.inc" in exported
     assert "generated/macos-native/macos-inc/src/stale-tls.inc" not in exported
     assert "generated/macos-native/stale.c" not in exported
+    assert not any(k.startswith("generated/other-native/") for k in exported)
     assert manifest["file_count"] == 4
 
 print(

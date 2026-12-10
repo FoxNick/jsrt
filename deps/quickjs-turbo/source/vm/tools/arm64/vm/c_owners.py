@@ -45,6 +45,18 @@ def _specialize_c_owners(source, output):
         raise ValueError(f"Expected 1 JS_LinuxLiteralEnter anchor, got {n_lit}")
     fast_ctor_inc = (source / "src/common/kernel/fast-construct.inc").read_text(encoding="utf-8")
     instof_inc = (source / "src/common/value/instanceof-fast.inc").read_text(encoding="utf-8")
+    # Clang (including the Android NDK toolchain) rejects __atomic_load_n() on a
+    # _Atomic-typed object, which GCC tolerates. The instanceof fast path reads
+    # the _Atomic mode field here; use the equivalent C11 spelling already used
+    # by the common slow-direct extractor so Clang-built targets compile without
+    # the QJS_FAST_INSTANCEOF_NO_DIRECT_DATA fallback.
+    instof_inc = _replace_exact(
+        instof_inc,
+        "__atomic_load_n(&JS_FrameSlowDirectData.mode, __ATOMIC_RELAXED)",
+        "atomic_load_explicit(&JS_FrameSlowDirectData.mode, memory_order_relaxed)",
+        1,
+        "instanceof _Atomic mode load (clang/NDK compatibility)",
+    )
     fg_inc = _tls_fast_inc(
         source,
         "src/common/property/fast-get-field.inc",
@@ -266,9 +278,9 @@ def _specialize_c_owners(source, output):
         "#define QJS_VM_INSTRUMENT\n"
         "#else\n"
         "#define QJS_INLINE_PROPERTY_DEFINE_REALLOC_RT\n"
+        "#define QJS_HYBRID_INLINE_PROPERTIES 1\n"
         "#endif\n"
         '#include "src/common/property/inline-properties.h"\n'
-        "#define QJS_HYBRID_INLINE_PROPERTIES 1\n"
         "#undef QJS_INLINE_PROPERTY_DEFINE_REALLOC_RT\n"
         "#undef QJS_VM_INSTRUMENT\n\n"
     )
@@ -385,6 +397,7 @@ def _specialize_c_owners(source, output):
         "#define QJS_EMIT_FAST_FOR_OF_NEXT_SYMBOL\n"
         '#include "src/common/call/fast-for-of-next.inc"\n'
         "#undef QJS_EMIT_FAST_FOR_OF_NEXT_SYMBOL\n"
+        '#include "src/common/kernel/fast-slow-ops.inc"\n'
         "#endif\n"
     )
     core_path.write_text(core)
@@ -405,8 +418,8 @@ def _specialize_c_owners(source, output):
     null_text = null_path.read_text()
     n_null = len(re.findall(r"\bp->is_prototype\s*=\s*0\s*;", null_text))
     n_null_flags = len(re.findall(r"\bp->turbo_obj_flags\s*=\s*0\s*;", null_text))
-    if n_null != 1 or n_null_flags < 1:
-        raise ValueError(f"Expected 1 null-proto birth initializer, got {n_null}/{n_null_flags}")
+    if n_null not in (1, 2) or n_null_flags < n_null:
+        raise ValueError(f"Expected 1-2 null-proto birth initializers, got {n_null}/{n_null_flags}")
     updated["null_proto"] = sha(null_path)
 
     return updated

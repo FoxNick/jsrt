@@ -20,19 +20,6 @@
 
 #if defined(__EMSCRIPTEN__) || defined(__wasi__)
 
-void cdp_server_update_signal(QJSCdpServer *srv, QJSDebugSignal *new_sig)
-{
-    (void)srv;
-    (void)new_sig;
-}
-
-void cdp_server_set_sampling(QJSCdpServer *srv, int active, uint32_t interval_us)
-{
-    (void)srv;
-    (void)active;
-    (void)interval_us;
-}
-
 QJS_CDP_EXTERN void QJS_CdpServerOptionsInit(QJSCdpServerOptions *opts)
 {
     if (!opts)
@@ -713,8 +700,9 @@ static void cdp_drain_js_wake(QJSCdpServer *srv)
 #endif
 }
 
-void cdp_server_update_signal(QJSCdpServer *srv, QJSDebugSignal *new_sig)
+static void cdp_server_update_signal_cb(QJSDebugSignal *new_sig, void *opaque)
 {
+    QJSCdpServer *srv = (QJSCdpServer *)opaque;
     QJSDebugSignal *old_sig;
     if (!srv)
         return;
@@ -733,8 +721,9 @@ void cdp_server_update_signal(QJSCdpServer *srv, QJSDebugSignal *new_sig)
         QJS_DebugReleaseSignal(old_sig);
 }
 
-void cdp_server_set_sampling(QJSCdpServer *srv, int active, uint32_t interval_us)
+static void cdp_server_set_sampling_cb(int active, uint32_t interval_us, void *opaque)
 {
+    QJSCdpServer *srv = (QJSCdpServer *)opaque;
     if (!srv)
         return;
     cdp_lock_sig(srv);
@@ -1262,7 +1251,40 @@ static int cdp_strcasestr_token(const char *hay, const char *needle)
     return 0;
 }
 
-/* Anti-DNS-Rebinding: accept ONLY 127.0.0.1, localhost, or [::1] (with optional :port). */
+static int cdp_ipv4_is_loopback_literal(const char *s)
+{
+    unsigned int octets[4];
+    int part;
+    const char *p = s;
+    for (part = 0; part < 4; part++) {
+        unsigned int val = 0;
+        int digits = 0;
+        if (*p < '0' || *p > '9')
+            return 0;
+        if (*p == '0' && p[1] >= '0' && p[1] <= '9')
+            return 0; /* Reject ambiguous leading zeros */
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10u + (unsigned int)(*p - '0');
+            if (val > 255u)
+                return 0;
+            digits++;
+            p++;
+        }
+        if (digits == 0)
+            return 0;
+        octets[part] = val;
+        if (part < 3) {
+            if (*p != '.')
+                return 0;
+            p++;
+        }
+    }
+    if (*p != '\0')
+        return 0;
+    return octets[0] == 127u;
+}
+
+/* Anti-DNS-Rebinding: accept ONLY 127.0.0.0/8, localhost, or [::1] (with optional :port). */
 static int cdp_host_header_is_loopback(const char *host)
 {
     char hbuf[128];
@@ -1321,20 +1343,25 @@ static int cdp_host_header_is_loopback(const char *host)
     if (*p != '\0')
         return 0;
 
-    return (cdp_strcasecmp(hbuf, "127.0.0.1") == 0 || cdp_strcasecmp(hbuf, "localhost") == 0);
+    return (cdp_ipv4_is_loopback_literal(hbuf) || cdp_strcasecmp(hbuf, "localhost") == 0);
 }
 
-/* Anti-CSWSH: reject web page origins (http:// or https://) on loopback WS upgrades. */
+/* Anti-CSWSH: when an Origin header is present on loopback WS upgrades, allow ONLY
+ * DevTools frontend origins (devtools:// or chrome-devtools://). Reject Origin: null,
+ * http(s)://, file://, data:, etc. Non-browser clients omit Origin entirely. */
 static int cdp_origin_is_forbidden(const char *origin)
 {
     const char *p = origin;
-    if (!origin || !origin[0])
-        return 0;
+    if (!origin)
+        return 1;
     while (*p == ' ' || *p == '\t')
         p++;
-    if (cdp_strncasecmp(p, "http://", 7) == 0 || cdp_strncasecmp(p, "https://", 8) == 0)
+    if (!*p)
         return 1;
-    return 0;
+    if (cdp_strncasecmp(p, "devtools://", 11) == 0 ||
+        cdp_strncasecmp(p, "chrome-devtools://", 18) == 0)
+        return 0;
+    return 1;
 }
 
 static void cdp_http_queue_response(CdpHttpConn *c, const char *status, const char *content_type,
@@ -1389,6 +1416,8 @@ static void cdp_http_handle_request(QJSCdpServer *srv, CdpHttpConn *c, size_t he
     char conn_hdr[128];
     char ws_key[128];
     char origin_hdr[256];
+    int origin_seen = 0;
+    int origin_invalid = 0;
     const char *p;
     size_t mlen = 0, plen = 0;
 
@@ -1451,10 +1480,14 @@ static void cdp_http_handle_request(QJSCdpServer *srv, CdpHttpConn *c, size_t he
                        vlen < sizeof(ws_key)) {
                 memcpy(ws_key, vstart, vlen);
                 ws_key[vlen] = '\0';
-            } else if (klen == 6 && cdp_strncasecmp(p, "Origin", 6) == 0 &&
-                       vlen < sizeof(origin_hdr)) {
-                memcpy(origin_hdr, vstart, vlen);
-                origin_hdr[vlen] = '\0';
+            } else if (klen == 6 && cdp_strncasecmp(p, "Origin", 6) == 0) {
+                if (origin_seen || vlen == 0 || vlen >= sizeof(origin_hdr)) {
+                    origin_invalid = 1;
+                } else {
+                    origin_seen = 1;
+                    memcpy(origin_hdr, vstart, vlen);
+                    origin_hdr[vlen] = '\0';
+                }
             }
         }
         p = eol + 2;
@@ -1483,7 +1516,8 @@ static void cdp_http_handle_request(QJSCdpServer *srv, CdpHttpConn *c, size_t he
         size_t extra_len;
 
         /* Anti-CSWSH Origin check on loopback binding. */
-        if (srv->is_loopback && cdp_origin_is_forbidden(origin_hdr)) {
+        if (srv->is_loopback &&
+            (origin_invalid || (origin_seen && cdp_origin_is_forbidden(origin_hdr)))) {
             cdp_http_queue_response(c, "403 Forbidden", "text/plain", "Forbidden Origin", 16);
             return;
         }
@@ -1705,7 +1739,10 @@ static void cdp_service_http_conn(QJSCdpServer *srv, CdpHttpConn *c)
                 if (hend > 0) {
                     /* Ensure NUL termination for header scanning. */
                     uint8_t z = 0;
-                    (void)cdp_bb_append(&c->rx, &z, 1);
+                    if (cdp_bb_append(&c->rx, &z, 1) < 0) {
+                        cdp_http_close_slot(srv, c);
+                        return;
+                    }
                     c->rx.len--;
                     cdp_http_handle_request(srv, c, hend);
                     if (c->sock == CDP_INVALID_SOCK)
@@ -2394,6 +2431,7 @@ static void cdp_server_stop_internal(QJSCdpSession *session)
     }
 
     (void)QJS_DebugSetInterruptCallback(session->rt, NULL, NULL);
+    QJS_CdpSetEmbedderHooks(session, NULL, NULL);
     session->server = NULL;
     QJS_CdpDestroy(session);
     cdp_server_cleanup_partial(srv);
@@ -2578,6 +2616,14 @@ QJS_CDP_EXTERN QJSCdpSession *QJS_CdpStartServer(JSContext *ctx, const QJSCdpSer
     if (!sess) {
         cdp_server_cleanup_partial(srv);
         return NULL;
+    }
+    {
+        QJSCdpEmbedderHooks hooks;
+        memset(&hooks, 0, sizeof(hooks));
+        hooks.struct_size = (uint32_t)sizeof(hooks);
+        hooks.on_signal_update = cdp_server_update_signal_cb;
+        hooks.on_sampling_change = cdp_server_set_sampling_cb;
+        QJS_CdpSetEmbedderHooks(sess, &hooks, srv);
     }
     sess->server = srv;
     srv->session = sess;
