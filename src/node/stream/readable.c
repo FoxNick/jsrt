@@ -1,4 +1,5 @@
 #include "../../util/debug.h"
+#include "../../util/jsutils.h"
 #include "stream_internal.h"
 
 // Readable stream implementation
@@ -145,34 +146,14 @@ JSValue js_readable_push(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     stream->buffered_data = realloc(stream->buffered_data, sizeof(JSValue) * stream->buffer_capacity);
   }
 
-  // Apply encoding if set (convert ArrayBuffer/Buffer to string)
+  // Apply encoding if set (convert binary chunk to string via unified extractor)
   JSValue processed_chunk = JS_DupValue(ctx, chunk);
   if (stream->options.encoding && strlen(stream->options.encoding) > 0) {
-    // Try to convert ArrayBuffer to string
-    size_t buf_len;
-    uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_len, chunk);
-    if (buf_data) {
-      // Try to get as typed array buffer
-      processed_chunk = JS_NewStringLen(ctx, (const char*)buf_data, buf_len);
-    } else {
-      // Try .buffer property (for TypedArray/Buffer objects)
-      JSValue buf_val = JS_GetPropertyStr(ctx, chunk, "buffer");
-      if (!JS_IsUndefined(buf_val)) {
-        buf_data = JS_GetArrayBuffer(ctx, &buf_len, buf_val);
-        if (buf_data) {
-          // Also check for byteOffset and byteLength
-          JSValue byte_offset = JS_GetPropertyStr(ctx, chunk, "byteOffset");
-          JSValue byte_length = JS_GetPropertyStr(ctx, chunk, "byteLength");
-          int32_t offset = 0, length = buf_len;
-          JS_ToInt32(ctx, &offset, byte_offset);
-          JS_ToInt32(ctx, &length, byte_length);
-          processed_chunk = JS_NewStringLen(ctx, (const char*)(buf_data + offset), length);
-          JS_FreeValue(ctx, byte_offset);
-          JS_FreeValue(ctx, byte_length);
-        }
-      }
-      JS_FreeValue(ctx, buf_val);
+    jsrt_str_t chunk_view;
+    if (!JS_IsException(jsrt_typed_array_data(ctx, chunk, &chunk_view))) {
+      processed_chunk = JS_NewStringLen(ctx, (const char*)chunk_view.start, chunk_view.length);
     }
+    // Non-binary chunks keep their original value.
   }
 
   stream->buffered_data[stream->buffer_size++] = processed_chunk;

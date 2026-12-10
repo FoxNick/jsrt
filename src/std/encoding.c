@@ -1,4 +1,5 @@
 #include "encoding.h"
+#include "../util/jsutils.h"
 
 #include <ctype.h>
 #include <quickjs.h>
@@ -1219,236 +1220,21 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     JS_FreeValue(ctx, stream_val);
   }
 
-  uint8_t* input_data = NULL;
-  size_t input_len = 0;
-
-  // Try to get as ArrayBuffer first
-  input_data = JS_GetArrayBuffer(ctx, &input_len, argv[0]);
-
-  if (input_data) {
-    // ArrayBuffer path
-    if (input_len == 0 && (decoder->incomplete == NULL || decoder->incomplete_len == 0)) {
-      return JS_NewString(ctx, "");
-    }
-
-    // Skip BOM if not ignoring it and present
-    size_t start_pos = 0;
-    if (!decoder->ignore_bom && input_len >= 3 && input_data[0] == 0xEF && input_data[1] == 0xBB &&
-        input_data[2] == 0xBF) {
-      start_pos = 3;
-    }
-
-    // Validate input if fatal mode is enabled. UTF-8 validation is performed
-    // by JSRT_DecodeUTF8Chunk so that streaming / incomplete sequences are
-    // handled correctly.
-    if (decoder->fatal) {
-      if (strcmp(decoder->encoding, "utf-16le") == 0) {
-        // Validate UTF-16LE: must have even number of bytes for complete code units
-        size_t remaining_len = input_len - start_pos;
-        if (remaining_len % 2 != 0) {
-          return JS_ThrowTypeError(ctx, "Incomplete UTF-16LE code unit");
-        }
-        // Additional UTF-16LE validation could be added here for surrogate pairs, etc.
-      } else if (strcmp(decoder->encoding, "utf-16be") == 0) {
-        // Validate UTF-16BE: must have even number of bytes for complete code units
-        size_t remaining_len = input_len - start_pos;
-        if (remaining_len % 2 != 0) {
-          return JS_ThrowTypeError(ctx, "Incomplete UTF-16BE code unit");
-        }
-      }
-      // For other encodings, we don't implement strict validation in this server runtime
-    }
-
-    // Handle different encodings
-    if (strcmp(decoder->encoding, "utf-16le") == 0 || strcmp(decoder->encoding, "UTF-16LE") == 0) {
-      // UTF-16LE decoding
-      size_t remaining_len = input_len - start_pos;
-      const uint8_t* utf16_data = input_data + start_pos;
-
-      size_t utf8_capacity = remaining_len * 3 + 1;
-      char* utf8_output = malloc(utf8_capacity);
-      if (!utf8_output) {
-        return JS_EXCEPTION;
-      }
-
-      size_t utf8_len = 0;
-      size_t i = 0;
-
-      while (i + 1 < remaining_len) {
-        uint16_t code_unit = utf16_data[i] | (utf16_data[i + 1] << 8);
-        i += 2;
-
-        if (code_unit < 0x80) {
-          utf8_output[utf8_len++] = (char)code_unit;
-        } else if (code_unit < 0x800) {
-          utf8_output[utf8_len++] = 0xC0 | (code_unit >> 6);
-          utf8_output[utf8_len++] = 0x80 | (code_unit & 0x3F);
-        } else if (code_unit >= 0xD800 && code_unit <= 0xDBFF) {
-          if (i + 1 < remaining_len) {
-            uint16_t low_surrogate = utf16_data[i] | (utf16_data[i + 1] << 8);
-            if (low_surrogate >= 0xDC00 && low_surrogate <= 0xDFFF) {
-              uint32_t code_point = 0x10000 + ((code_unit & 0x3FF) << 10) + (low_surrogate & 0x3FF);
-              i += 2;
-
-              utf8_output[utf8_len++] = 0xF0 | (code_point >> 18);
-              utf8_output[utf8_len++] = 0x80 | ((code_point >> 12) & 0x3F);
-              utf8_output[utf8_len++] = 0x80 | ((code_point >> 6) & 0x3F);
-              utf8_output[utf8_len++] = 0x80 | (code_point & 0x3F);
-            } else {
-              utf8_output[utf8_len++] = 0xEF;
-              utf8_output[utf8_len++] = 0xBF;
-              utf8_output[utf8_len++] = 0xBD;
-            }
-          } else {
-            utf8_output[utf8_len++] = 0xEF;
-            utf8_output[utf8_len++] = 0xBF;
-            utf8_output[utf8_len++] = 0xBD;
-          }
-        } else if (code_unit >= 0xDC00 && code_unit <= 0xDFFF) {
-          utf8_output[utf8_len++] = 0xEF;
-          utf8_output[utf8_len++] = 0xBF;
-          utf8_output[utf8_len++] = 0xBD;
-        } else {
-          utf8_output[utf8_len++] = 0xE0 | (code_unit >> 12);
-          utf8_output[utf8_len++] = 0x80 | ((code_unit >> 6) & 0x3F);
-          utf8_output[utf8_len++] = 0x80 | (code_unit & 0x3F);
-        }
-      }
-
-      utf8_output[utf8_len] = '\0';
-      JSValue result = JS_NewStringLen(ctx, utf8_output, utf8_len);
-      free(utf8_output);
-      return result;
-    } else if (strcmp(decoder->encoding, "utf-16be") == 0 || strcmp(decoder->encoding, "UTF-16BE") == 0) {
-      // UTF-16BE decoding
-      size_t remaining_len = input_len - start_pos;
-      const uint8_t* utf16_data = input_data + start_pos;
-
-      size_t utf8_capacity = remaining_len * 3 + 1;
-      char* utf8_output = malloc(utf8_capacity);
-      if (!utf8_output) {
-        return JS_EXCEPTION;
-      }
-
-      size_t utf8_len = 0;
-      size_t i = 0;
-
-      while (i + 1 < remaining_len) {
-        uint16_t code_unit = (utf16_data[i] << 8) | utf16_data[i + 1];
-        i += 2;
-
-        if (code_unit < 0x80) {
-          utf8_output[utf8_len++] = (char)code_unit;
-        } else if (code_unit < 0x800) {
-          utf8_output[utf8_len++] = 0xC0 | (code_unit >> 6);
-          utf8_output[utf8_len++] = 0x80 | (code_unit & 0x3F);
-        } else if (code_unit >= 0xD800 && code_unit <= 0xDBFF) {
-          if (i + 1 < remaining_len) {
-            uint16_t low_surrogate = (utf16_data[i] << 8) | utf16_data[i + 1];
-            if (low_surrogate >= 0xDC00 && low_surrogate <= 0xDFFF) {
-              uint32_t code_point = 0x10000 + ((code_unit & 0x3FF) << 10) + (low_surrogate & 0x3FF);
-              i += 2;
-
-              utf8_output[utf8_len++] = 0xF0 | (code_point >> 18);
-              utf8_output[utf8_len++] = 0x80 | ((code_point >> 12) & 0x3F);
-              utf8_output[utf8_len++] = 0x80 | ((code_point >> 6) & 0x3F);
-              utf8_output[utf8_len++] = 0x80 | (code_point & 0x3F);
-            } else {
-              utf8_output[utf8_len++] = 0xEF;
-              utf8_output[utf8_len++] = 0xBF;
-              utf8_output[utf8_len++] = 0xBD;
-            }
-          } else {
-            utf8_output[utf8_len++] = 0xEF;
-            utf8_output[utf8_len++] = 0xBF;
-            utf8_output[utf8_len++] = 0xBD;
-          }
-        } else if (code_unit >= 0xDC00 && code_unit <= 0xDFFF) {
-          utf8_output[utf8_len++] = 0xEF;
-          utf8_output[utf8_len++] = 0xBF;
-          utf8_output[utf8_len++] = 0xBD;
-        } else {
-          utf8_output[utf8_len++] = 0xE0 | (code_unit >> 12);
-          utf8_output[utf8_len++] = 0x80 | ((code_unit >> 6) & 0x3F);
-          utf8_output[utf8_len++] = 0x80 | (code_unit & 0x3F);
-        }
-      }
-
-      utf8_output[utf8_len] = '\0';
-      JSValue result = JS_NewStringLen(ctx, utf8_output, utf8_len);
-      free(utf8_output);
-      return result;
-    } else {
-      // UTF-8 (and other encodings handled as UTF-8). Defer to the streaming
-      // decoder which honours fatal / ignoreBOM / stream.
-      return JSRT_DecodeUTF8Chunk(ctx, decoder, input_data, input_len, stream);
-    }
+  // Unified binary input extraction: ArrayBuffer / SharedArrayBuffer /
+  // TypedArray / DataView. jsrt_typed_array_data() applies side-effect-free
+  // class guards, so no wrong-type TypeError lingers in ctx (the same class
+  // of bug as the catvod regression), and byteOffset is already folded into
+  // start. The returned pointer is GC-managed and must NOT be freed.
+  jsrt_str_t input_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &input_view))) {
+    return JS_ThrowTypeError(ctx, "input must be an ArrayBuffer, typed array, or DataView");
   }
-
-  // Try to get as typed array (including DataView)
-  size_t byte_offset, bytes_per_element;
-  JSValue array_buffer = JS_GetTypedArrayBuffer(ctx, argv[0], &byte_offset, &input_len, &bytes_per_element);
-  if (JS_IsException(array_buffer)) {
-    // Clear the exception and try DataView
-    JS_FreeValue(ctx, array_buffer);
-
-    // Check if it's a DataView
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue dataview_ctor = JS_GetPropertyStr(ctx, global, "DataView");
-
-    if (!JS_IsException(dataview_ctor) && !JS_IsUndefined(dataview_ctor)) {
-      int is_dataview = JS_IsInstanceOf(ctx, argv[0], dataview_ctor);
-      JS_FreeValue(ctx, dataview_ctor);
-
-      if (is_dataview > 0) {
-        // Handle DataView: get its buffer, byteOffset, and byteLength
-        JSValue buffer_prop = JS_GetPropertyStr(ctx, argv[0], "buffer");
-        JSValue offset_prop = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-        JSValue length_prop = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-
-        if (!JS_IsException(buffer_prop) && !JS_IsException(offset_prop) && !JS_IsException(length_prop)) {
-          array_buffer = buffer_prop;
-
-          if (JS_ToIndex(ctx, &byte_offset, offset_prop) == 0) {
-            if (JS_ToIndex(ctx, &input_len, length_prop) != 0) {
-              input_len = 0;
-            }
-          }
-
-          JS_FreeValue(ctx, offset_prop);
-          JS_FreeValue(ctx, length_prop);
-        } else {
-          JS_FreeValue(ctx, global);
-          JS_FreeValue(ctx, buffer_prop);
-          JS_FreeValue(ctx, offset_prop);
-          JS_FreeValue(ctx, length_prop);
-          return JS_ThrowTypeError(ctx, "input must be an ArrayBuffer, typed array, or DataView");
-        }
-      } else {
-        JS_FreeValue(ctx, global);
-        return JS_ThrowTypeError(ctx, "input must be an ArrayBuffer, typed array, or DataView");
-      }
-    } else {
-      JS_FreeValue(ctx, global);
-      JS_FreeValue(ctx, dataview_ctor);
-      return JS_ThrowTypeError(ctx, "input must be an ArrayBuffer, typed array, or DataView");
-    }
-    JS_FreeValue(ctx, global);
-  }
+  const uint8_t* input_data = input_view.start;
+  size_t input_len = input_view.length;
 
   if (input_len == 0 && (decoder->incomplete == NULL || decoder->incomplete_len == 0)) {
-    JS_FreeValue(ctx, array_buffer);
     return JS_NewString(ctx, "");
   }
-
-  size_t buffer_size;
-  uint8_t* buffer = JS_GetArrayBuffer(ctx, &buffer_size, array_buffer);
-  if (!buffer) {
-    JS_FreeValue(ctx, array_buffer);
-    return JS_ThrowTypeError(ctx, "Failed to get buffer from typed array");
-  }
-
-  input_data = buffer + byte_offset;
 
   // Skip BOM if not ignoring it and present
   size_t start_pos = 0;
@@ -1461,17 +1247,13 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
   // JSRT_DecodeUTF8Chunk so that streaming / incomplete sequences are handled.
   if (decoder->fatal) {
     if (strcmp(decoder->encoding, "utf-16le") == 0) {
-      // Validate UTF-16LE: must have even number of bytes for complete code units
       size_t remaining_len = input_len - start_pos;
       if (remaining_len % 2 != 0) {
-        JS_FreeValue(ctx, array_buffer);
         return JS_ThrowTypeError(ctx, "Incomplete UTF-16LE code unit");
       }
     } else if (strcmp(decoder->encoding, "utf-16be") == 0) {
-      // Validate UTF-16BE: must have even number of bytes for complete code units
       size_t remaining_len = input_len - start_pos;
       if (remaining_len % 2 != 0) {
-        JS_FreeValue(ctx, array_buffer);
         return JS_ThrowTypeError(ctx, "Incomplete UTF-16BE code unit");
       }
     }
@@ -1488,7 +1270,6 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     size_t utf8_capacity = remaining_len * 3 + 1;
     char* utf8_output = malloc(utf8_capacity);
     if (!utf8_output) {
-      JS_FreeValue(ctx, array_buffer);
       return JS_EXCEPTION;
     }
 
@@ -1557,7 +1338,6 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     size_t utf8_capacity = remaining_len * 3 + 1;
     char* utf8_output = malloc(utf8_capacity);
     if (!utf8_output) {
-      JS_FreeValue(ctx, array_buffer);
       return JS_EXCEPTION;
     }
 
@@ -1624,7 +1404,6 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
     result = JSRT_DecodeUTF8Chunk(ctx, decoder, input_data, input_len, stream);
   }
 
-  JS_FreeValue(ctx, array_buffer);
   return result;
 }
 

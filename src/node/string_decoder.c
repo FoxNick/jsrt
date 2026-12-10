@@ -18,6 +18,7 @@
 
 #include "../runtime.h"
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 #include "node_modules.h"
 
 // ---------------------------------------------------------------------------
@@ -218,36 +219,13 @@ static int js_get_decoder_input(JSContext* ctx, JSValueConst val, const uint8_t*
     return -1;
   }
 
-  // TypedArray view (covers Buffer, which is a Uint8Array subclass).
-  size_t byte_offset = 0;
-  size_t byte_length = 0;
-  JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &byte_offset, &byte_length, NULL);
-  if (!JS_IsException(ab)) {
-    if (!JS_IsNull(ab) && !JS_IsUndefined(ab)) {
-      size_t ab_size = 0;
-      uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_size, ab);
-      JS_FreeValue(ctx, ab);
-      if (ab_data) {
-        *out_data = ab_data + byte_offset;
-        *out_len = byte_length;
-        return 0;
-      }
-    } else {
-      JS_FreeValue(ctx, ab);
-    }
-  } else {
-    // Clear the exception left by the failed typed-array probe so the caller
-    // can throw a clean TypeError if every strategy fails.
-    JSValue exc = JS_GetException(ctx);
-    JS_FreeValue(ctx, exc);
-  }
-
-  // Plain ArrayBuffer.
-  size_t ab_size = 0;
-  uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_size, val);
-  if (ab_data) {
-    *out_data = ab_data;
-    *out_len = ab_size;
+  // TypedArray / DataView / ArrayBuffer via unified extraction. The helper
+  // uses side-effect-free class guards (no lingering TypeError) and folds in
+  // byteOffset; it also adds DataView support the old hand-rolled probe missed.
+  jsrt_str_t view;
+  if (!JS_IsException(jsrt_typed_array_data(ctx, val, &view)) && view.start != NULL) {
+    *out_data = view.start;
+    *out_len = view.length;
     return 0;
   }
 

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include "../runtime.h"
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 #include "../wasm/wasm3_runtime.h"
 #include "webassembly.h"
 
@@ -527,31 +528,36 @@ static JSValue qjs_wasm_new_module(JSContext *ctx, JSValueConst this_val, int ar
     m->js_buffer = JS_UNDEFINED;
     JS_SetOpaque(obj, m);
 
+    /* Unified binary extraction: ArrayBuffer / SharedArrayBuffer / TypedArray /
+     * DataView with byteOffset folded in. jsrt_typed_array_data() uses
+     * side-effect-free class guards, so a wrong-type probe no longer leaves a
+     * TypeError pending in ctx (the catvod-regression class of bug).
+     *
+     * wasm3's m3_ParseModule keeps pointers into the input buffer, so we must
+     * keep the backing ArrayBuffer alive until bytes are copied into m->data
+     * below. The helper returns a GC-managed pointer and does not retain a
+     * reference, so take an explicit holder here with the same guarded API
+     * (JS_GetTypedArrayBuffer on a TypedArray, JS_GetDataViewBuffer on a
+     * DataView, JS_DupValue on a plain ArrayBuffer). */
     JSValue ab_holder = JS_UNDEFINED;
-    /* The JS layer (bufferSourceToArrayBuffer) already converts to ArrayBuffer.
-     * Try ArrayBuffer first, then TypedArray as fallback. */
-    size_t size;
-    uint8_t *buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
-    if (buf) {
+    if (JS_IsArrayBuffer(argv[0])) {
         ab_holder = JS_DupValue(ctx, argv[0]);
-    } else {
-        /* Try typed array - get underlying ArrayBuffer */
-        size_t byte_offset, byte_length, bytes_per_element;
-        JSValue ta_buf = JS_GetTypedArrayBuffer(ctx, argv[0], &byte_offset, &byte_length, &bytes_per_element);
-        if (!JS_IsException(ta_buf) && !JS_IsUndefined(ta_buf)) {
-            ab_holder = ta_buf;
-            buf = JS_GetArrayBuffer(ctx, &size, ab_holder);
-            if (buf && byte_offset > 0) {
-                buf += byte_offset;
-                size = byte_length;
-            }
-        } else {
-            JS_FreeValue(ctx, ta_buf);
-        }
+    } else if (JS_IsTypedArray(argv[0])) {
+        ab_holder = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, NULL, NULL);
+    } else if (JS_IsDataView(argv[0])) {
+        ab_holder = JS_GetDataViewBuffer(ctx, argv[0], NULL, NULL, NULL);
     }
-    if (!buf) {
-        JS_FreeValue(ctx, obj);
+    jsrt_str_t input_view;
+    size_t size;
+    uint8_t *buf = JS_IsException(jsrt_typed_array_data(ctx, argv[0], &input_view))
+                       ? NULL
+                       : (uint8_t *)input_view.start;
+    if (buf) {
+        size = input_view.length;
+    }
+    if (!buf || JS_IsException(ab_holder)) {
         if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
+        JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
 
@@ -1634,11 +1640,12 @@ static JSValue qjs_wasm_init_table_class(JSContext *ctx, JSValueConst this_val, 
 static JSValue qjs_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     IM3Environment env = jsrt_wasm3_get_env();
-    size_t size;
-    uint8_t *buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
-    if (!buf) return JS_FALSE;
+    jsrt_str_t view;
+    if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &view))) {
+        return JS_FALSE;
+    }
     IM3Module module = NULL;
-    M3Result r = m3_ParseModule(env, &module, buf, size);
+    M3Result r = m3_ParseModule(env, &module, (uint8_t *)view.start, view.length);
     if (r) return JS_FALSE;
     m3_FreeModule(module);
     return JS_TRUE;

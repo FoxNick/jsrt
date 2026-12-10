@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <stdint.h>
 #include "../../util/debug.h"
+#include "../../util/jsutils.h"
 #include "../net/net_internal.h"
 #include "http_client.h"
 #include "http_internal.h"
@@ -167,38 +168,13 @@ static JSValue http_client_socket_data_handler(JSContext* ctx, JSValueConst this
 
   JSRT_Debug_Truncated("[debug] client handler req=%p argc=%d\n", client_req, argc);
 
-  // Parse received data with llhttp
-  // Handle ArrayBuffer (primary - socket emits ArrayBuffer for binary-safe transfer)
-  size_t data_len;
-  uint8_t* data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-  if (data) {
-    llhttp_execute(&client_req->parser, (const char*)data, data_len);
-  } else {
-    // Try TypedArray/Buffer (.buffer property)
-    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buf_val)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buf_val);
-      if (data) {
-        JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-        JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-        int32_t offset = 0, length = data_len;
-        JS_ToInt32(ctx, &offset, byte_offset);
-        JS_ToInt32(ctx, &length, byte_length);
-        llhttp_execute(&client_req->parser, (const char*)(data + offset), length);
-        JS_FreeValue(ctx, byte_offset);
-        JS_FreeValue(ctx, byte_length);
-      }
-      JS_FreeValue(ctx, buf_val);
-    }
-
-    if (!data) {
-      // Fall back to string conversion (use JS_ToCStringLen for binary safety)
-      const char* str_data = JS_ToCStringLen(ctx, &data_len, argv[0]);
-      if (str_data) {
-        llhttp_execute(&client_req->parser, str_data, data_len);
-        JS_FreeCString(ctx, str_data);
-      }
-    }
+  // Parse received data with llhttp. Unified extraction accepts ArrayBuffer /
+  // SharedArrayBuffer / TypedArray / DataView / string with correct byteOffset
+  // and no residual TypeError on class mismatch.
+  jsrt_bytes_t data_bytes;
+  if (jsrt_to_bytes(ctx, &data_bytes, argv[0]) == 0 && data_bytes.start != NULL) {
+    llhttp_execute(&client_req->parser, (const char*)data_bytes.start, data_bytes.length);
+    jsrt_bytes_free(ctx, &data_bytes);
   }
 
   return JS_UNDEFINED;

@@ -1,4 +1,5 @@
 #include "../../crypto/crypto_subtle.h"
+#include "../../util/jsutils.h"
 #include "../node_modules.h"
 #include "node_crypto_internal.h"
 
@@ -432,41 +433,15 @@ JSValue js_crypto_create_secret_key(JSContext* ctx, JSValueConst this_val, int a
     return JS_ThrowTypeError(ctx, "createSecretKey requires at least 1 argument");
   }
 
-  // Parse key input (Buffer or TypedArray)
-  size_t key_size;
-  uint8_t* key_data = NULL;
-
-  // Try ArrayBuffer first
-  key_data = JS_GetArrayBuffer(ctx, &key_size, argv[0]);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!key_data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        key_data = buffer_data + offset;
-        key_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!key_data) {
+  // Parse key input via unified extractor (Buffer / TypedArray / DataView /
+  // ArrayBuffer / SharedArrayBuffer) with correct byteOffset and no residual
+  // exception on wrong-typed input.
+  jsrt_str_t key_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &key_view))) {
     return JS_ThrowTypeError(ctx, "Key must be a Buffer or TypedArray");
   }
+  uint8_t* key_data = (uint8_t*)key_view.start;
+  size_t key_size = key_view.length;
 
   // Create CryptoKey using WebCrypto importKey with raw format.
   // We call the underlying C function (jsrt_subtle_importKey) directly instead
@@ -654,37 +629,12 @@ JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int a
   }
 
   // Case 4: Input is a Buffer/TypedArray (DER format)
-  size_t der_size;
-  uint8_t* der_data = JS_GetArrayBuffer(ctx, &der_size, key_input);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!der_data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, key_input, "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, key_input, "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, key_input, "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        der_data = buffer_data + offset;
-        der_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!der_data) {
+  jsrt_str_t der_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, key_input, &der_view))) {
     return JS_ThrowTypeError(ctx, "Key must be a KeyObject, JWK, PEM string, or DER buffer");
   }
+  uint8_t* der_data = (uint8_t*)der_view.start;
+  size_t der_size = der_view.length;
 
   // Import DER format (SPKI) as public key. We call the underlying C function
   // (jsrt_subtle_importKey) directly so we can return the KeyObject
@@ -868,37 +818,12 @@ JSValue js_crypto_create_private_key(JSContext* ctx, JSValueConst this_val, int 
   }
 
   // Case 4: Input is a Buffer/TypedArray (DER format)
-  size_t der_size;
-  uint8_t* der_data = JS_GetArrayBuffer(ctx, &der_size, key_input);
-
-  // If not ArrayBuffer, try TypedArray
-  if (!der_data) {
-    JSValue buffer_val = JS_GetPropertyStr(ctx, key_input, "buffer");
-    JSValue byteOffset_val = JS_GetPropertyStr(ctx, key_input, "byteOffset");
-    JSValue byteLength_val = JS_GetPropertyStr(ctx, key_input, "byteLength");
-
-    if (!JS_IsUndefined(buffer_val) && !JS_IsUndefined(byteOffset_val) && !JS_IsUndefined(byteLength_val)) {
-      size_t buffer_size;
-      uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer_val);
-
-      if (buffer_data) {
-        uint32_t offset, length;
-        JS_ToUint32(ctx, &offset, byteOffset_val);
-        JS_ToUint32(ctx, &length, byteLength_val);
-
-        der_data = buffer_data + offset;
-        der_size = length;
-      }
-    }
-
-    JS_FreeValue(ctx, buffer_val);
-    JS_FreeValue(ctx, byteOffset_val);
-    JS_FreeValue(ctx, byteLength_val);
-  }
-
-  if (!der_data) {
+  jsrt_str_t der_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, key_input, &der_view))) {
     return JS_ThrowTypeError(ctx, "Key must be a KeyObject, JWK, PEM string, or DER buffer");
   }
+  uint8_t* der_data = (uint8_t*)der_view.start;
+  size_t der_size = der_view.length;
 
   // Import DER format (PKCS8) as private key. We call the underlying C function
   // (jsrt_subtle_importKey) directly so we can return the KeyObject
@@ -1359,28 +1284,11 @@ static int jsrt_node_rsa_extract_der(JSContext* ctx, JSValueConst options, bool 
       JS_FreeCString(ctx, pem);
     }
   } else if (!JS_IsUndefined(key_val)) {
-    // DER Buffer / TypedArray / ArrayBuffer
-    size_t n = 0;
-    uint8_t* p = JS_GetArrayBuffer(ctx, &n, key_val);
-    if (!p) {
-      JSValue buf = JS_GetPropertyStr(ctx, key_val, "buffer");
-      JSValue off = JS_GetPropertyStr(ctx, key_val, "byteOffset");
-      JSValue len = JS_GetPropertyStr(ctx, key_val, "byteLength");
-      if (!JS_IsUndefined(buf) && !JS_IsUndefined(len)) {
-        size_t bs = 0;
-        uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, buf);
-        if (bd) {
-          uint32_t o = 0, l = 0;
-          if (!JS_IsUndefined(off)) JS_ToUint32(ctx, &o, off);
-          JS_ToUint32(ctx, &l, len);
-          if (o + l <= bs) { p = bd + o; n = l; }
-        }
-      }
-      JS_FreeValue(ctx, buf); JS_FreeValue(ctx, off); JS_FreeValue(ctx, len);
-    }
-    if (p && n > 0) {
-      *out_der = (uint8_t*)malloc(n);
-      if (*out_der) { memcpy(*out_der, p, n); *out_len = n; rc = 0; }
+    // DER Buffer / TypedArray / DataView / ArrayBuffer / SAB: unified extract.
+    jsrt_str_t key_view;
+    if (!JS_IsException(jsrt_typed_array_data(ctx, key_val, &key_view)) && key_view.length > 0) {
+      *out_der = (uint8_t*)malloc(key_view.length);
+      if (*out_der) { memcpy(*out_der, key_view.start, key_view.length); *out_len = key_view.length; rc = 0; }
     }
   }
   JS_FreeValue(ctx, key_val);
@@ -1399,29 +1307,15 @@ static JSValue js_node_rsa_crypt(JSContext* ctx, JSValueConst this_val, int argc
     return JS_ThrowTypeError(ctx, "Invalid RSA key");
   }
 
-  // Input buffer
-  size_t in_len = 0;
-  uint8_t* in = JS_GetArrayBuffer(ctx, &in_len, argv[1]);
-  if (!in) {
-    JSValue buf = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    JSValue off = JS_GetPropertyStr(ctx, argv[1], "byteOffset");
-    JSValue len = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-    if (!JS_IsUndefined(buf) && !JS_IsUndefined(len)) {
-      size_t bs = 0; uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, buf);
-      if (bd) {
-        uint32_t o = 0, l = 0;
-        if (!JS_IsUndefined(off)) JS_ToUint32(ctx, &o, off);
-        JS_ToUint32(ctx, &l, len);
-        if (o + l <= bs) { in = bd + o; in_len = l; }
-      }
-    }
-    JS_FreeValue(ctx, buf); JS_FreeValue(ctx, off); JS_FreeValue(ctx, len);
-  }
-  if (!in) {
+  // Input buffer: unified extract (Buffer / TypedArray / DataView / AB / SAB).
+  jsrt_str_t in_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &in_view))) {
     free(der);
     if (!JS_IsUndefined(pad_opt)) JS_FreeValue(ctx, pad_opt);
     return JS_ThrowTypeError(ctx, "Data must be a Buffer or TypedArray");
   }
+  uint8_t* in = (uint8_t*)in_view.start;
+  size_t in_len = in_view.length;
 
   // Load EVP_PKEY from DER: public => SPKI(d2i_PUBKEY), private => try PKCS8 then PKCS1
   void* rsa_key = NULL;
@@ -1597,17 +1491,12 @@ static JSValue js_node_crypto_sign(JSContext* ctx, JSValueConst this_val, int ar
   if (!JS_IsUndefined(pad_opt)) JS_FreeValue(ctx, pad_opt);
   if (!rsa_key) return JS_ThrowTypeError(ctx, "Invalid signing key");
 
-  size_t in_len = 0; uint8_t* in = JS_GetArrayBuffer(ctx, &in_len, argv[1]);
-  if (!in) {
-    JSValue buf = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    JSValue len = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-    if (!JS_IsUndefined(buf) && !JS_IsUndefined(len)) {
-      size_t bs = 0; uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, buf);
-      if (bd) { uint32_t l = 0; JS_ToUint32(ctx, &l, len); if (l <= bs) { in = bd; in_len = l; } }
-    }
-    JS_FreeValue(ctx, buf); JS_FreeValue(ctx, len);
+  jsrt_str_t in_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &in_view))) {
+    jsrt_crypto_rsa_free_key(rsa_key); return JS_ThrowTypeError(ctx, "Data must be Buffer");
   }
-  if (!in) { jsrt_crypto_rsa_free_key(rsa_key); return JS_ThrowTypeError(ctx, "Data must be Buffer"); }
+  uint8_t* in = (uint8_t*)in_view.start;
+  size_t in_len = in_view.length;
 
   jsrt_rsa_params_t params; memset(&params, 0, sizeof(params));
   params.algorithm = JSRT_RSASSA_PKCS1_V1_5;
@@ -1637,44 +1526,20 @@ static JSValue js_node_crypto_verify(JSContext* ctx, JSValueConst this_val, int 
   if (!JS_IsUndefined(pad_opt)) JS_FreeValue(ctx, pad_opt);
   if (!rsa_key) return JS_ThrowTypeError(ctx, "Invalid verification key");
 
-  size_t dlen = 0, slen = 0;
-  uint8_t* data = JS_GetArrayBuffer(ctx, &dlen, argv[1]);
-  uint8_t* sig = JS_GetArrayBuffer(ctx, &slen, argv[3]);
-  // Buffer/TypedArray fallback (Buffer may not be a raw ArrayBuffer)
-  if (!data) {
-    JSValue b = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    JSValue l = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-    JSValue o = JS_GetPropertyStr(ctx, argv[1], "byteOffset");
-    if (!JS_IsUndefined(b) && !JS_IsUndefined(l)) {
-      size_t bs = 0; uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, b);
-      if (bd) { uint32_t off = 0, ln = 0;
-        if (!JS_IsUndefined(o)) JS_ToUint32(ctx, &off, o);
-        JS_ToUint32(ctx, &ln, l);
-        if ((size_t)off + ln <= bs) { data = bd + off; dlen = ln; } }
-    }
-    JS_FreeValue(ctx, b); JS_FreeValue(ctx, l); JS_FreeValue(ctx, o);
+  // Extract data & signature via unified helper. On wrong-typed input Node's
+  // crypto.verify returns false (rather than throwing) once the key is valid.
+  jsrt_str_t data_view, sig_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &data_view)) ||
+      JS_IsException(jsrt_typed_array_data(ctx, argv[3], &sig_view))) {
+    jsrt_crypto_rsa_free_key(rsa_key);
+    return JS_NewBool(ctx, false);
   }
-  if (!sig) {
-    JSValue b = JS_GetPropertyStr(ctx, argv[3], "buffer");
-    JSValue l = JS_GetPropertyStr(ctx, argv[3], "byteLength");
-    JSValue o = JS_GetPropertyStr(ctx, argv[3], "byteOffset");
-    if (!JS_IsUndefined(b) && !JS_IsUndefined(l)) {
-      size_t bs = 0; uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, b);
-      if (bd) { uint32_t off = 0, ln = 0;
-        if (!JS_IsUndefined(o)) JS_ToUint32(ctx, &off, o);
-        JS_ToUint32(ctx, &ln, l);
-        if ((size_t)off + ln <= bs) { sig = bd + off; slen = ln; } }
-    }
-    JS_FreeValue(ctx, b); JS_FreeValue(ctx, l); JS_FreeValue(ctx, o);
-  }
-  bool valid = false;
-  if (data && sig) {
-    jsrt_rsa_params_t params; memset(&params, 0, sizeof(params));
-    params.algorithm = JSRT_RSASSA_PKCS1_V1_5;
-    params.hash_algorithm = hash_alg;
-    params.rsa_key = rsa_key;
-    valid = jsrt_crypto_rsa_verify(&params, data, dlen, sig, slen);
-  }
+  jsrt_rsa_params_t params; memset(&params, 0, sizeof(params));
+  params.algorithm = JSRT_RSASSA_PKCS1_V1_5;
+  params.hash_algorithm = hash_alg;
+  params.rsa_key = rsa_key;
+  bool valid = jsrt_crypto_rsa_verify(&params, data_view.start, data_view.length,
+                                      sig_view.start, sig_view.length);
   jsrt_crypto_rsa_free_key(rsa_key);
   return JS_NewBool(ctx, valid);
 }
@@ -1706,17 +1571,10 @@ static JSValue js_node_crypto_hash(JSContext* ctx, JSValueConst this_val, int ar
     a = jsrt_crypto_parse_algorithm(ctx, alg);
   }
   JS_FreeValue(ctx, alg);
-  size_t in_len = 0; uint8_t* in = JS_GetArrayBuffer(ctx, &in_len, argv[1]);
-  if (!in) {
-    JSValue buf = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    JSValue len = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-    if (!JS_IsUndefined(buf) && !JS_IsUndefined(len)) {
-      size_t bs = 0; uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, buf);
-      if (bd) { uint32_t l = 0; JS_ToUint32(ctx, &l, len); if (l <= bs) { in = bd; in_len = l; } }
-    }
-    JS_FreeValue(ctx, buf); JS_FreeValue(ctx, len);
-  }
-  if (!in) return JS_ThrowTypeError(ctx, "Data must be Buffer");
+  jsrt_str_t in_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &in_view))) return JS_ThrowTypeError(ctx, "Data must be Buffer");
+  uint8_t* in = (uint8_t*)in_view.start;
+  size_t in_len = in_view.length;
   uint8_t* out = NULL; size_t out_len = 0;
   if (jsrt_crypto_digest_data(a, in, in_len, &out, &out_len) != 0 || !out) {
     JS_ThrowInternalError(ctx, "hash failed");
@@ -1749,18 +1607,12 @@ static JSValue js_node_crypto_hash(JSContext* ctx, JSValueConst this_val, int ar
 // crypto.randomFillSync(buffer[, offset[, size]])
 static JSValue js_node_crypto_randomFillSync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) return JS_ThrowTypeError(ctx, "randomFillSync requires buffer");
-  size_t offset = 0, size = 0;
-  uint8_t* buf = JS_GetArrayBuffer(ctx, &size, argv[0]);
-  if (!buf) {
-    JSValue b = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    JSValue len = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-    if (!JS_IsUndefined(b) && !JS_IsUndefined(len)) {
-      size_t bs = 0; uint8_t* bd = JS_GetArrayBuffer(ctx, &bs, b);
-      if (bd) { uint32_t l = 0; JS_ToUint32(ctx, &l, len); if (l <= bs) { buf = bd; size = l; } }
-    }
-    JS_FreeValue(ctx, b); JS_FreeValue(ctx, len);
-  }
-  if (!buf) return JS_ThrowTypeError(ctx, "randomFillSync requires buffer");
+  // Extract the caller's buffer view (start already includes byteOffset, which
+  // the old probe ignored). We write into this GC-owned backing store in place.
+  jsrt_str_t buf_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &buf_view))) return JS_ThrowTypeError(ctx, "randomFillSync requires buffer");
+  size_t offset = 0, size = buf_view.length;
+  uint8_t* buf = (uint8_t*)buf_view.start;
   if (argc >= 2) { uint32_t o = 0; JS_ToUint32(ctx, &o, argv[1]); offset = o; }
   if (argc >= 3) { uint32_t sz = 0; JS_ToUint32(ctx, &sz, argv[2]); size = sz; }
   JSValue global = JS_GetGlobalObject(ctx);

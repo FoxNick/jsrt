@@ -1,4 +1,5 @@
 #include "../../crypto/crypto_kdf.h"
+#include "../../util/jsutils.h"
 #include "node_crypto_internal.h"
 
 // Free callback for ArrayBuffers wrapping malloc'd derived-key bytes. QuickJS
@@ -52,43 +53,29 @@ static jsrt_crypto_algorithm_t parse_hash_algorithm(const char* hash_name) {
   return JSRT_CRYPTO_ALG_UNKNOWN;
 }
 
-// Helper to convert JSValue to buffer data
+// Helper to convert JSValue (string / Buffer / TypedArray / DataView /
+// ArrayBuffer / SharedArrayBuffer) to an owned heap copy.
+// Returns 1 on success (caller must free(*data)), -1 on error.
+// Uses the unified jsrt_to_bytes() extractor: it applies byteOffset correctly
+// (the old ad-hoc probe ignored it for typed arrays) and never leaves a
+// residual TypeError in ctx on wrong-typed input.
 static int get_buffer_data(JSContext* ctx, JSValueConst val, uint8_t** data, size_t* len) {
-  size_t buffer_len;
-  uint8_t* buffer = JS_GetArrayBuffer(ctx, &buffer_len, val);
-
-  if (!buffer) {
-    // Try to get as typed array
-    JSValue buffer_prop = JS_GetPropertyStr(ctx, val, "buffer");
-    if (!JS_IsUndefined(buffer_prop)) {
-      buffer = JS_GetArrayBuffer(ctx, &buffer_len, buffer_prop);
-      JS_FreeValue(ctx, buffer_prop);
-    }
-  }
-
-  if (!buffer) {
-    // Try as string (UTF-8)
-    const char* str = JS_ToCString(ctx, val);
-    if (str) {
-      *len = strlen(str);
-      *data = malloc(*len);
-      if (*data) {
-        memcpy(*data, str, *len);
-        JS_FreeCString(ctx, str);
-        return 1;  // Indicates allocated memory
-      }
-      JS_FreeCString(ctx, str);
-    }
-    return -1;  // Error
-  }
-
-  // Copy buffer data
-  *len = buffer_len;
-  *data = malloc(buffer_len);
-  if (!*data) {
+  jsrt_bytes_t bytes;
+  if (jsrt_to_bytes(ctx, &bytes, val) != 0 || bytes.start == NULL) {
+    *data = NULL;
+    *len = 0;
     return -1;
   }
-  memcpy(*data, buffer, buffer_len);
+  *len = bytes.length;
+  *data = malloc(bytes.length ? bytes.length : 1);
+  if (*data == NULL) {
+    jsrt_bytes_free(ctx, &bytes);
+    return -1;
+  }
+  if (bytes.length > 0) {
+    memcpy(*data, bytes.start, bytes.length);
+  }
+  jsrt_bytes_free(ctx, &bytes);
   return 1;  // Indicates allocated memory
 }
 

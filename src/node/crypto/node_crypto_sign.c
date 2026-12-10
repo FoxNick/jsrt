@@ -1,5 +1,6 @@
 #include "../../crypto/crypto_ec.h"
 #include "../../crypto/crypto_rsa.h"
+#include "../../util/jsutils.h"
 #include "node_crypto_internal.h"
 
 //==============================================================================
@@ -44,22 +45,13 @@ static JSValue js_node_sign_update(JSContext* ctx, JSValueConst this_val, int ar
     return JS_ThrowTypeError(ctx, "sign.update() requires data argument");
   }
 
-  // Get data buffer
-  size_t data_len;
-  uint8_t* data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
-  }
-
-  if (!data) {
+  // Get data via unified extractor (Buffer / TypedArray / DataView / AB / SAB).
+  jsrt_str_t data_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
     return JS_ThrowTypeError(ctx, "data must be a Buffer or TypedArray");
   }
+  const uint8_t* data = data_view.start;
+  size_t data_len = data_view.length;
 
   // Append to buffer
   size_t new_len = sign_ctx->buffer_len + data_len;
@@ -291,22 +283,13 @@ static JSValue js_node_verify_update(JSContext* ctx, JSValueConst this_val, int 
     return JS_ThrowTypeError(ctx, "verify.update() requires data argument");
   }
 
-  // Get data buffer
-  size_t data_len;
-  uint8_t* data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
-  }
-
-  if (!data) {
+  // Get data via unified extractor (Buffer / TypedArray / DataView / AB / SAB).
+  jsrt_str_t data_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
     return JS_ThrowTypeError(ctx, "data must be a Buffer or TypedArray");
   }
+  const uint8_t* data = data_view.start;
+  size_t data_len = data_view.length;
 
   // Append to buffer
   size_t new_len = verify_ctx->buffer_len + data_len;
@@ -359,22 +342,14 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
     return JS_ThrowTypeError(ctx, "Invalid public key data");
   }
 
-  // Get signature data
-  size_t sig_len;
-  uint8_t* sig_data = JS_GetArrayBuffer(ctx, &sig_len, argv[1]);
-  if (!sig_data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    if (!JS_IsUndefined(buffer)) {
-      sig_data = JS_GetArrayBuffer(ctx, &sig_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
-  }
-
-  if (!sig_data) {
+  // Get signature data via unified extractor.
+  jsrt_str_t sig_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &sig_view))) {
     JS_FreeValue(ctx, key_data_val);
     return JS_ThrowTypeError(ctx, "signature must be a Buffer or TypedArray");
   }
+  const uint8_t* sig_data = sig_view.start;
+  size_t sig_len = sig_view.length;
 
   // Get algorithm from key
   JSValue alg_obj = JS_GetPropertyStr(ctx, argv[0], "algorithm");

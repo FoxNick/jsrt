@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "../../util/jsutils.h"
 #include "http_incoming.h"
 #include "http_internal.h"
 
@@ -892,48 +893,14 @@ JSValue js_http_llhttp_data_handler(JSContext* ctx, JSValueConst this_val, int a
   if (!CONN_ALIVE(conn))
     return JS_UNDEFINED;
 
-  // Get data buffer - handle ArrayBuffer, TypedArray, and string
-  size_t data_len;
-  const char* data;
-  bool need_free = false;
-
-  // Try ArrayBuffer first (socket now emits ArrayBuffer for binary-safe transfer)
-  uint8_t* ab_data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-  if (ab_data) {
-    data = (const char*)ab_data;
-  } else {
-    // Try TypedArray/Buffer (.buffer property)
-    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buf_val)) {
-      ab_data = JS_GetArrayBuffer(ctx, &data_len, buf_val);
-      if (ab_data) {
-        JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-        JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-        int32_t offset = 0, length = data_len;
-        JS_ToInt32(ctx, &offset, byte_offset);
-        JS_ToInt32(ctx, &length, byte_length);
-        data = (const char*)(ab_data + offset);
-        data_len = length;
-        JS_FreeValue(ctx, byte_offset);
-        JS_FreeValue(ctx, byte_length);
-      }
-      JS_FreeValue(ctx, buf_val);
-    }
-
-    if (!ab_data) {
-      // Fall back to string conversion
-      if (JS_IsString(argv[0])) {
-        data = JS_ToCStringLen(ctx, &data_len, argv[0]);
-        need_free = true;
-      } else {
-        data = JS_ToCStringLen(ctx, &data_len, argv[0]);
-        need_free = true;
-      }
-    }
-  }
-
-  if (!data)
+  // Unified extraction: ArrayBuffer / SharedArrayBuffer / TypedArray /
+  // DataView / string with correct byteOffset and no residual exception.
+  jsrt_bytes_t data_bytes;
+  if (jsrt_to_bytes(ctx, &data_bytes, argv[0]) != 0 || data_bytes.start == NULL)
     return JS_UNDEFINED;
+  const char* data = (const char*)data_bytes.start;
+  size_t data_len = data_bytes.length;
+  bool need_free = (data_bytes.tag == JSRT_BYTES_TAG_STRING);
 
   // CRITICAL: Set parsing flag to prevent cleanup during parse
   conn->parsing_in_progress = true;

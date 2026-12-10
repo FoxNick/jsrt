@@ -1,4 +1,5 @@
 #include "node_crypto_internal.h"
+#include "../../util/jsutils.h"
 
 //==============================================================================
 // Utility Functions and Constants
@@ -35,59 +36,17 @@ JSValue js_crypto_timing_safe_equal(JSContext* ctx, JSValueConst this_val, int a
     return JS_ThrowTypeError(ctx, "timingSafeEqual requires 2 arguments");
   }
 
-  // Get buffer data for both arguments
-  size_t a_size, b_size;
-  uint8_t* a_data = JS_GetArrayBuffer(ctx, &a_size, argv[0]);
-  uint8_t* b_data = JS_GetArrayBuffer(ctx, &b_size, argv[1]);
-
-  // Also try TypedArray view
-  if (!a_data) {
-    JSValue buffer_a = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buffer_a)) {
-      a_data = JS_GetArrayBuffer(ctx, &a_size, buffer_a);
-      // Adjust for offset and length
-      JSValue offset_val = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-      JSValue length_val = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-      int32_t offset = 0, length = 0;
-      if (!JS_IsUndefined(offset_val))
-        JS_ToInt32(ctx, &offset, offset_val);
-      if (!JS_IsUndefined(length_val))
-        JS_ToInt32(ctx, &length, length_val);
-      if (a_data) {
-        a_data += offset;
-        a_size = length;
-      }
-      JS_FreeValue(ctx, offset_val);
-      JS_FreeValue(ctx, length_val);
-    }
-    JS_FreeValue(ctx, buffer_a);
-  }
-
-  if (!b_data) {
-    JSValue buffer_b = JS_GetPropertyStr(ctx, argv[1], "buffer");
-    if (!JS_IsUndefined(buffer_b)) {
-      b_data = JS_GetArrayBuffer(ctx, &b_size, buffer_b);
-      // Adjust for offset and length
-      JSValue offset_val = JS_GetPropertyStr(ctx, argv[1], "byteOffset");
-      JSValue length_val = JS_GetPropertyStr(ctx, argv[1], "byteLength");
-      int32_t offset = 0, length = 0;
-      if (!JS_IsUndefined(offset_val))
-        JS_ToInt32(ctx, &offset, offset_val);
-      if (!JS_IsUndefined(length_val))
-        JS_ToInt32(ctx, &length, length_val);
-      if (b_data) {
-        b_data += offset;
-        b_size = length;
-      }
-      JS_FreeValue(ctx, offset_val);
-      JS_FreeValue(ctx, length_val);
-    }
-    JS_FreeValue(ctx, buffer_b);
-  }
-
-  if (!a_data || !b_data) {
+  // Extract bytes via the unified helper: accepts Buffer / TypedArray /
+  // DataView / ArrayBuffer / SharedArrayBuffer with correct byteOffset, and
+  // never leaves a residual TypeError in ctx on wrong-typed input.
+  jsrt_str_t a_view, b_view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &a_view)) ||
+      JS_IsException(jsrt_typed_array_data(ctx, argv[1], &b_view))) {
     return JS_ThrowTypeError(ctx, "Arguments must be Buffer, TypedArray, or DataView");
   }
+  const uint8_t* a_data = a_view.start;
+  const uint8_t* b_data = b_view.start;
+  size_t a_size = a_view.length, b_size = b_view.length;
 
   // Lengths must match
   if (a_size != b_size) {

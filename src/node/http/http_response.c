@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include "../../util/debug.h"
+#include "../../util/jsutils.h"
 #include "../../util/user_agent.h"
 #include "http_internal.h"
 
@@ -299,68 +300,16 @@ JSValue js_http_response_write(JSContext* ctx, JSValueConst this_val, int argc, 
     // Node.js semantics: res.write(null) and res.write(undefined) are no-ops.
     // Without this check, JS_ToCString would convert them to the string
     // "null"/"undefined" and append it to the response body.
-    // Handle different data types: ArrayBuffer, TypedArray, Buffer, string
-    //
-    // IMPORTANT: JS_GetArrayBuffer()/JS_GetTypedArrayBuffer() THROW a TypeError
-    // ("X object expected") on QuickJS-NG/turbo engines for a class mismatch
-    // (older Bellard engines silently returned NULL). A bare probe here leaves
-    // a pending exception that corrupts the response on every string write.
-    // Guard every probe with a no-side-effect predicate.
-    const char* data = NULL;
-    size_t data_len = 0;
-    bool need_free = false;
-    JSValueConst chunk = argv[0];
-
-    if (JS_IsArrayBuffer(chunk)) {
-      size_t buf_len = 0;
-      uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_len, chunk);
-      if (buf_data) {
-        data = (const char*)buf_data;
-        data_len = buf_len;
-      }
-    } else if (JS_IsTypedArray(chunk)) {
-      size_t offset = 0, length = 0;
-      JSValue buf_val = JS_GetTypedArrayBuffer(ctx, chunk, &offset, &length, NULL);
-      if (!JS_IsException(buf_val)) {
-        size_t buf_len = 0;
-        uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_len, buf_val);
-        JS_FreeValue(ctx, buf_val);
-        if (buf_data && offset + length <= buf_len) {
-          data = (const char*)(buf_data + offset);
-          data_len = length;
-        }
-      }
-    } else if (JS_IsObject(chunk)) {
-      // DataView or Buffer-like object exposing .buffer/.byteOffset/.byteLength.
-      JSValue buf_val = JS_GetPropertyStr(ctx, chunk, "buffer");
-      if (!JS_IsException(buf_val) && JS_IsArrayBuffer(buf_val)) {
-        size_t buf_len = 0;
-        uint8_t* buf_data = JS_GetArrayBuffer(ctx, &buf_len, buf_val);
-        if (buf_data) {
-          JSValue byte_offset = JS_GetPropertyStr(ctx, chunk, "byteOffset");
-          JSValue byte_length = JS_GetPropertyStr(ctx, chunk, "byteLength");
-          int32_t offset = 0, length = (int32_t)buf_len;
-          if (!JS_IsException(byte_offset)) JS_ToInt32(ctx, &offset, byte_offset);
-          if (!JS_IsException(byte_length)) JS_ToInt32(ctx, &length, byte_length);
-          if (offset >= 0 && length >= 0 && (size_t)offset + (size_t)length <= buf_len) {
-            data = (const char*)(buf_data + offset);
-            data_len = (size_t)length;
-          }
-          JS_FreeValue(ctx, byte_offset);
-          JS_FreeValue(ctx, byte_length);
-        }
-      }
-      JS_FreeValue(ctx, buf_val);
+    // Unified extraction for string / TypedArray / DataView / ArrayBuffer /
+    // SharedArrayBuffer (jsrt_to_bytes applies byteOffset and never leaves a
+    // residual TypeError in ctx on class mismatch).
+    jsrt_bytes_t body_bytes;
+    if (jsrt_to_bytes(ctx, &body_bytes, argv[0]) != 0 || body_bytes.start == NULL) {
+      return JS_EXCEPTION;
     }
-
-    if (!data) {
-      // Fall back to string conversion
-      data = JS_ToCString(ctx, chunk);
-      need_free = true;
-      if (data) {
-        data_len = strlen(data);
-      }
-    }
+    const char* data = (const char*)body_bytes.start;
+    size_t data_len = body_bytes.length;
+    bool need_free = (body_bytes.tag == JSRT_BYTES_TAG_STRING);
 
     if (data && !JS_IsUndefined(res->socket)) {
       bytes_written = data_len;

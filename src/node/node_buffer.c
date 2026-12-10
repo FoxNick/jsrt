@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 #include "node_modules.h"
 
 // Forward declarations
@@ -410,23 +411,17 @@ static JSValue js_new_string_from_ascii(JSContext* ctx, const uint8_t* data, siz
   return result;
 }
 
-// Helper to get buffer data from JSValue
+// Helper to get writable buffer data from a JSValue.
+// Unified extraction covers TypedArray / DataView / ArrayBuffer / SAB with
+// byteOffset folded in, and uses side-effect-free class guards so a wrong-type
+// probe never leaves a TypeError pending in ctx (the catvod-regression class).
 static uint8_t* get_buffer_data(JSContext* ctx, JSValue obj, size_t* size) {
-  size_t byte_offset;
-  JSValue array_buffer = JS_GetTypedArrayBuffer(ctx, obj, &byte_offset, size, NULL);
-  if (JS_IsException(array_buffer)) {
+  jsrt_str_t view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, obj, &view)) || view.start == NULL) {
     return NULL;
   }
-
-  size_t buffer_size;
-  uint8_t* buffer = JS_GetArrayBuffer(ctx, &buffer_size, array_buffer);
-  JS_FreeValue(ctx, array_buffer);
-
-  if (!buffer) {
-    return NULL;
-  }
-
-  return buffer + byte_offset;
+  *size = view.length;
+  return (uint8_t*)view.start;
 }
 
 // Helper to create Uint8Array from ArrayBuffer with Buffer methods
@@ -1072,28 +1067,11 @@ static JSValue js_buffer_byte_length(JSContext* ctx, JSValueConst this_val, int 
     return JS_NewInt64(ctx, (int64_t)byte_length);
   }
 
-  // Handle Buffer/Uint8Array/TypedArray input
+  // Handle Buffer / TypedArray / DataView / ArrayBuffer / SAB uniformly.
   size_t buffer_size;
-  uint8_t* buffer_data = get_buffer_data(ctx, arg, &buffer_size);
-  if (buffer_data) {
+  if (get_buffer_data(ctx, arg, &buffer_size)) {
     return JS_NewInt64(ctx, buffer_size);
   }
-
-  // Handle ArrayBuffer input
-  JSValue global_obj = JS_GetGlobalObject(ctx);
-  JSValue array_buffer_ctor = JS_GetPropertyStr(ctx, global_obj, "ArrayBuffer");
-  if (JS_IsInstanceOf(ctx, arg, array_buffer_ctor) > 0) {
-    size_t buffer_size;
-    uint8_t* buffer = JS_GetArrayBuffer(ctx, &buffer_size, arg);
-    JS_FreeValue(ctx, array_buffer_ctor);
-    JS_FreeValue(ctx, global_obj);
-
-    if (buffer) {
-      return JS_NewInt64(ctx, buffer_size);
-    }
-  }
-  JS_FreeValue(ctx, array_buffer_ctor);
-  JS_FreeValue(ctx, global_obj);
 
   return JS_ThrowTypeError(ctx, "Buffer.byteLength() argument must be a string, Buffer, TypedArray, or ArrayBuffer");
 }

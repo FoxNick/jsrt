@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #endif
 #include "../../util/debug.h"
+#include "../../util/jsutils.h"
 #include "dgram_internal.h"
 
 // socket.send(msg, [offset, length,] port [, address] [, callback])
@@ -62,50 +63,17 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
   JSValue callback = JS_UNDEFINED;
   int arg_idx = 1;
 
-  // Check if Buffer or string
-  size_t msg_len;
-  uint8_t* msg_data = NULL;
-  bool is_buffer = false;
-
-  // Try to get buffer data
-  JSValue buffer_module = JSRT_LoadNodeModuleCommonJS(ctx, "buffer");
-  if (!JS_IsException(buffer_module)) {
-    JSValue buffer_class = JS_GetPropertyStr(ctx, buffer_module, "Buffer");
-    if (!JS_IsException(buffer_class)) {
-      JSValue is_buffer_func = JS_GetPropertyStr(ctx, buffer_class, "isBuffer");
-      if (JS_IsFunction(ctx, is_buffer_func)) {
-        JSValue argv_check[] = {msg};
-        JSValue result = JS_Call(ctx, is_buffer_func, buffer_class, 1, argv_check);
-        is_buffer = JS_ToBool(ctx, result);
-        JS_FreeValue(ctx, result);
-      }
-      JS_FreeValue(ctx, is_buffer_func);
-
-      if (is_buffer) {
-        msg_data = JS_GetArrayBuffer(ctx, &msg_len, msg);
-        if (!msg_data) {
-          // Try getting from Buffer's underlying ArrayBuffer
-          JSValue ab = JS_GetPropertyStr(ctx, msg, "buffer");
-          if (!JS_IsException(ab)) {
-            msg_data = JS_GetArrayBuffer(ctx, &msg_len, ab);
-          }
-          JS_FreeValue(ctx, ab);
-        }
-      }
-    }
-    JS_FreeValue(ctx, buffer_class);
-    JS_FreeValue(ctx, buffer_module);
+  // Unified extraction: Buffer / TypedArray / DataView / ArrayBuffer / string.
+  // jsrt_to_bytes() uses side-effect-free class guards, so probing a Buffer
+  // (a Uint8Array subclass) no longer leaves a wrong-type TypeError pending
+  // in ctx (the catvod-regression bug class), and byteOffset is folded in.
+  // tag tells us whether bytes are a GC-managed view or a C string to free.
+  jsrt_bytes_t msg_bytes;
+  if (jsrt_to_bytes(ctx, &msg_bytes, msg) != 0 || msg_bytes.start == NULL) {
+    return JS_ThrowTypeError(ctx, "Message must be a Buffer or string");
   }
-
-  // If not buffer, try string
-  if (!is_buffer) {
-    const char* str = JS_ToCString(ctx, msg);
-    if (!str) {
-      return JS_ThrowTypeError(ctx, "Message must be a Buffer or string");
-    }
-    msg_len = strlen(str);
-    msg_data = (uint8_t*)str;
-  }
+  size_t msg_len = msg_bytes.length;
+  uint8_t* msg_data = msg_bytes.start;
 
   // Parse offset and length if provided (4+ arguments means offset/length present)
   if (argc >= 4 && JS_IsNumber(argv[1]) && JS_IsNumber(argv[2])) {
@@ -114,16 +82,12 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
     arg_idx = 3;
 
     if (offset < 0 || offset >= (int)msg_len) {
-      if (!is_buffer) {
-        JS_FreeCString(ctx, (const char*)msg_data);
-      }
+      jsrt_bytes_free(ctx, &msg_bytes);
       return JS_ThrowRangeError(ctx, "Offset out of range");
     }
 
     if (length < 0 || offset + length > (int)msg_len) {
-      if (!is_buffer) {
-        JS_FreeCString(ctx, (const char*)msg_data);
-      }
+      jsrt_bytes_free(ctx, &msg_bytes);
       return JS_ThrowRangeError(ctx, "Length out of range");
     }
   } else {
@@ -136,9 +100,7 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
     JS_ToInt32(ctx, &port, argv[arg_idx]);
     arg_idx++;
   } else {
-    if (!is_buffer) {
-      JS_FreeCString(ctx, (const char*)msg_data);
-    }
+    jsrt_bytes_free(ctx, &msg_bytes);
     return JS_ThrowTypeError(ctx, "Port is required");
   }
 
@@ -161,9 +123,7 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
   // Create send request
   JSDgramSendReq* send_req = malloc(sizeof(JSDgramSendReq));
   if (!send_req) {
-    if (!is_buffer) {
-      JS_FreeCString(ctx, (const char*)msg_data);
-    }
+    jsrt_bytes_free(ctx, &msg_bytes);
     if (address && strcmp(address, "127.0.0.1") != 0 && strcmp(address, "::1") != 0) {
       JS_FreeCString(ctx, address);
     }
@@ -181,9 +141,7 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
     JS_FreeValue(ctx, send_req->socket_obj);
     JS_FreeValue(ctx, send_req->callback);
     free(send_req);
-    if (!is_buffer) {
-      JS_FreeCString(ctx, (const char*)msg_data);
-    }
+    jsrt_bytes_free(ctx, &msg_bytes);
     if (address && strcmp(address, "127.0.0.1") != 0 && strcmp(address, "::1") != 0) {
       JS_FreeCString(ctx, address);
     }
@@ -201,9 +159,7 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
     result = uv_ip6_addr(address, port, (struct sockaddr_in6*)&dest_addr);
   }
 
-  if (!is_buffer) {
-    JS_FreeCString(ctx, (const char*)msg_data);
-  }
+  jsrt_bytes_free(ctx, &msg_bytes);
   if (address && strcmp(address, "127.0.0.1") != 0 && strcmp(address, "::1") != 0) {
     JS_FreeCString(ctx, address);
   }
