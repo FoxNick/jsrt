@@ -217,29 +217,53 @@ JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValue
 
   // Handle binary data (ArrayBuffer, TypedArray, Buffer) directly without string conversion
   // String conversion via JS_ToCStringLen corrupts binary data by expanding bytes > 0x7F to UTF-8
+  //
+  // IMPORTANT: JS_GetArrayBuffer()/JS_GetTypedArrayBuffer() THROW a TypeError
+  // ("X object expected") on QuickJS-NG/turbo engines when the value is not of
+  // the matching class (older Bellard engines silently returned NULL). Using
+  // them as bare type probes leaves a pending exception that later surfaces as
+  // a spurious "ArrayBuffer object expected" error on every response write.
+  // Guard every probe with a no-side-effect predicate first.
   const char* data = NULL;
   size_t len = 0;
   bool need_free = false;
+  JSValueConst chunk = argv[0];
 
-  // Try ArrayBuffer first
-  size_t ab_len;
-  uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_len, argv[0]);
-  if (ab_data) {
-    data = (const char*)ab_data;
-    len = ab_len;
-  } else {
-    // Try TypedArray/Buffer (.buffer property)
-    JSValue buf_val = JS_GetPropertyStr(ctx, argv[0], "buffer");
-    if (!JS_IsUndefined(buf_val)) {
-      ab_data = JS_GetArrayBuffer(ctx, &ab_len, buf_val);
-      if (ab_data) {
-        JSValue byte_offset = JS_GetPropertyStr(ctx, argv[0], "byteOffset");
-        JSValue byte_length = JS_GetPropertyStr(ctx, argv[0], "byteLength");
-        int32_t offset = 0, length = ab_len;
-        JS_ToInt32(ctx, &offset, byte_offset);
-        JS_ToInt32(ctx, &length, byte_length);
+  if (JS_IsArrayBuffer(chunk)) {
+    size_t ab_len = 0;
+    uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_len, chunk);
+    if (ab_data) {
+      data = (const char*)ab_data;
+      len = ab_len;
+    }
+  } else if (JS_IsTypedArray(chunk)) {
+    size_t offset = 0, length = 0;
+    JSValue buf_val = JS_GetTypedArrayBuffer(ctx, chunk, &offset, &length, NULL);
+    if (!JS_IsException(buf_val)) {
+      size_t ab_len = 0;
+      uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_len, buf_val);
+      JS_FreeValue(ctx, buf_val);
+      if (ab_data && offset + length <= ab_len) {
         data = (const char*)(ab_data + offset);
         len = length;
+      }
+    }
+  } else if (JS_IsObject(chunk)) {
+    // DataView or a Buffer-like object exposing .buffer/.byteOffset/.byteLength.
+    JSValue buf_val = JS_GetPropertyStr(ctx, chunk, "buffer");
+    if (!JS_IsException(buf_val) && JS_IsArrayBuffer(buf_val)) {
+      size_t ab_len = 0;
+      uint8_t* ab_data = JS_GetArrayBuffer(ctx, &ab_len, buf_val);
+      if (ab_data) {
+        JSValue byte_offset = JS_GetPropertyStr(ctx, chunk, "byteOffset");
+        JSValue byte_length = JS_GetPropertyStr(ctx, chunk, "byteLength");
+        int32_t offset = 0, length = (int32_t)ab_len;
+        if (!JS_IsException(byte_offset)) JS_ToInt32(ctx, &offset, byte_offset);
+        if (!JS_IsException(byte_length)) JS_ToInt32(ctx, &length, byte_length);
+        if (offset >= 0 && length >= 0 && (size_t)offset + (size_t)length <= ab_len) {
+          data = (const char*)(ab_data + offset);
+          len = (size_t)length;
+        }
         JS_FreeValue(ctx, byte_offset);
         JS_FreeValue(ctx, byte_length);
       }
@@ -248,8 +272,9 @@ JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValue
   }
 
   if (!data) {
-    // Fall back to string conversion for text data
-    data = JS_ToCStringLen(ctx, &len, argv[0]);
+    // Fall back to string conversion for text data (covers JS strings and
+    // any object whose toString() yields the payload, e.g. Node Buffer).
+    data = JS_ToCStringLen(ctx, &len, chunk);
     need_free = true;
     if (!data) {
       return JS_EXCEPTION;

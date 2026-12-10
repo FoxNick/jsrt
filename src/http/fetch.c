@@ -1764,13 +1764,26 @@ static int jsrt_store_body_as_arraybuffer(JSContext* ctx, JSValue obj, JSValueCo
     JSValue inner_buf = JS_GetPropertyStr(ctx, body_val, "_buffer");
     if (!JS_IsException(inner_buf) && !JS_IsUndefined(inner_buf) && !JS_IsNull(inner_buf)) {
       size_t inner_size = 0;
-      uint8_t* inner_data = JS_GetArrayBuffer(ctx, &inner_size, inner_buf);
+      uint8_t* inner_data = NULL;
+      // Only call JS_GetArrayBuffer on a real ArrayBuffer: QuickJS-NG/turbo
+      // throw a TypeError ("ArrayBuffer object expected") otherwise, which
+      // would linger in the context since this path still returns success.
+      if (JS_IsArrayBuffer(inner_buf)) {
+        inner_data = JS_GetArrayBuffer(ctx, &inner_size, inner_buf);
+      }
       if (inner_data) {
         body_ab = JS_NewArrayBufferCopy(ctx, inner_data, inner_size);
       } else {
         body_ab = JS_NewArrayBufferCopy(ctx, NULL, 0);
       }
     } else {
+      // JS_GetPropertyStr for "_buffer" may itself have thrown (e.g. a Proxy
+      // getter); clear that pending exception before continuing so it cannot
+      // linger and corrupt unrelated later operations.
+      if (JS_IsException(inner_buf)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+      }
       // Use the unified helper to handle String/TypedArray/DataView/
       // ArrayBuffer/fallback uniformly. This fixes the previous fallthrough
       // bug where a TypedArray would slip through JS_GetArrayBuffer (which

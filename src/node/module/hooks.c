@@ -710,49 +710,39 @@ static int jsrt_extract_source_data(JSContext* ctx, JSValue value, JSRTHookLoadR
     }
 
     case JSRT_HOOK_SOURCE_UINT8_ARRAY: {
-      // Extract Uint8Array source data
-      size_t byte_len;
-      uint8_t* array_buffer = JS_GetArrayBuffer(ctx, &byte_len, value);
-      if (!array_buffer) {
-        // Try treating it as a typed array view
-        size_t offset = 0;
-        size_t length = 0;
-        JSValue buffer_val = JS_GetTypedArrayBuffer(ctx, value, &offset, &length, NULL);
-        if (JS_IsException(buffer_val)) {
-          JS_FreeValue(ctx, buffer_val);
-          JSRT_Debug("Failed to get Uint8Array buffer");
-          return -1;
-        }
-        array_buffer = JS_GetArrayBuffer(ctx, &byte_len, buffer_val);
+      // Uint8Array / Node Buffer: extract via the typed-array view API only.
+      // NEVER call JS_GetArrayBuffer(value) on a typed array here: QuickJS-NG /
+      // turbo engines throw "ArrayBuffer object expected" from js_get_array_buffer()
+      // for non-ArrayBuffer classes, leaving a pending exception in the context
+      // that later bubbles up as a JS error (this broke drpy-node catvod sources
+      // whose standard Node load hook returns `source: Buffer.from(code)`).
+      size_t offset = 0;
+      size_t length = 0;
+      JSValue buffer_val = JS_GetTypedArrayBuffer(ctx, value, &offset, &length, NULL);
+      if (JS_IsException(buffer_val)) {
         JS_FreeValue(ctx, buffer_val);
-        if (!array_buffer) {
-          JSRT_Debug("Failed to get underlying ArrayBuffer for Uint8Array");
-          return -1;
-        }
-        // Apply offset and length
-        if (offset + length > byte_len) {
-          JSRT_Debug("Uint8Array view out of bounds");
-          return -1;
-        }
-        result->source.string = malloc(length + 1);
-        if (!result->source.string) {
-          JSRT_Debug("Failed to allocate memory for Uint8Array source");
-          return -1;
-        }
-        memcpy(result->source.string, array_buffer + offset, length);
-        result->source.string[length] = '\0';
-        JSRT_Debug("Extracted Uint8Array source data (length: %zu)", length);
-        return 0;
+        JSRT_Debug("Failed to get Uint8Array buffer");
+        return -1;
       }
-      // Direct ArrayBuffer-backed Uint8Array
-      result->source.string = malloc(byte_len + 1);
+      size_t byte_len = 0;
+      uint8_t* array_buffer = JS_GetArrayBuffer(ctx, &byte_len, buffer_val);
+      JS_FreeValue(ctx, buffer_val);
+      if (!array_buffer) {
+        JSRT_Debug("Failed to get underlying ArrayBuffer for Uint8Array");
+        return -1;
+      }
+      if (offset + length > byte_len) {
+        JSRT_Debug("Uint8Array view out of bounds");
+        return -1;
+      }
+      result->source.string = malloc(length + 1);
       if (!result->source.string) {
         JSRT_Debug("Failed to allocate memory for Uint8Array source");
         return -1;
       }
-      memcpy(result->source.string, array_buffer, byte_len);
-      result->source.string[byte_len] = '\0';
-      JSRT_Debug("Extracted Uint8Array source data (length: %zu)", byte_len);
+      memcpy(result->source.string, array_buffer + offset, length);
+      result->source.string[length] = '\0';
+      JSRT_Debug("Extracted Uint8Array source data (length: %zu)", length);
       return 0;
     }
 

@@ -81,7 +81,7 @@ int jsrt_to_bytes(JSContext* ctx, jsrt_bytes_t* bytes, JSValueConst value) {
    * QuickJS has no JS_IsTypedArray predicate; JS_GetTypedArrayBuffer
    * returns JS_EXCEPTION for non-typed-array values, which we use as the
    * detection test. */
-  {
+  if (JS_IsTypedArray(value)) {
     ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, NULL);
     if (!JS_IsException(ab)) {
       bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, ab);
@@ -110,8 +110,11 @@ int jsrt_to_bytes(JSContext* ctx, jsrt_bytes_t* bytes, JSValueConst value) {
     }
   }
 
-  /* 4. ArrayBuffer / SharedArrayBuffer -> direct data pointer */
-  {
+  /* 4. ArrayBuffer / SharedArrayBuffer -> direct data pointer.
+   * Guard with a no-side-effect predicate: calling JS_GetArrayBuffer on a
+   * non-ArrayBuffer throws a TypeError on QuickJS-NG/turbo engines, which
+   * would linger in the context and corrupt unrelated later operations. */
+  if (JS_IsArrayBuffer(value)) {
     bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, value);
     if (bytes->start != NULL) {
       bytes->tag = JSRT_BYTES_TAG_OBJECT;
