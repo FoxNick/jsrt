@@ -400,15 +400,9 @@ static JSValue js_vm_transfer_value(JSContext* src_ctx, JSContext* dst_ctx, JSVa
   js_free(src_ctx, buf);
 
   if (JS_IsException(result)) {
-    // JSON fallback
-    JSValue src_global = JS_GetGlobalObject(src_ctx);
-    JSValue json_obj = JS_GetPropertyStr(src_ctx, src_global, "JSON");
-    JSValue stringify_fn = JS_GetPropertyStr(src_ctx, json_obj, "stringify");
-    JSValue json_str_val = JS_Call(src_ctx, stringify_fn, json_obj, 1, &val);
-    JS_FreeValue(src_ctx, stringify_fn);
-    JS_FreeValue(src_ctx, json_obj);
-    JS_FreeValue(src_ctx, src_global);
-
+    // JSON fallback — engine-native stringify/parse: no global lookups and
+    // immune to monkey-patched global JSON (Node-internal structured clone).
+    JSValue json_str_val = JS_JSONStringify(src_ctx, val, JS_UNDEFINED, JS_UNDEFINED);
     if (JS_IsException(json_str_val) || JS_IsNull(json_str_val) || JS_IsUndefined(json_str_val)) {
       JS_FreeValue(src_ctx, json_str_val);
       return JS_UNDEFINED;
@@ -418,15 +412,7 @@ static JSValue js_vm_transfer_value(JSContext* src_ctx, JSContext* dst_ctx, JSVa
     JS_FreeValue(src_ctx, json_str_val);
     if (!json_str) return JS_UNDEFINED;
 
-    JSValue dst_global = JS_GetGlobalObject(dst_ctx);
-    JSValue dst_json = JS_GetPropertyStr(dst_ctx, dst_global, "JSON");
-    JSValue parse_fn = JS_GetPropertyStr(dst_ctx, dst_json, "parse");
-    JSValue json_arg = JS_NewString(dst_ctx, json_str);
-    JSValue result2 = JS_Call(dst_ctx, parse_fn, dst_json, 1, &json_arg);
-    JS_FreeValue(dst_ctx, json_arg);
-    JS_FreeValue(dst_ctx, parse_fn);
-    JS_FreeValue(dst_ctx, dst_json);
-    JS_FreeValue(dst_ctx, dst_global);
+    JSValue result2 = JS_ParseJSON(dst_ctx, json_str, strlen(json_str), "<vm-transfer>");
     JS_FreeCString(src_ctx, json_str);
 
     if (JS_IsException(result2)) {
@@ -699,14 +685,9 @@ static JSValue js_vm_transfer_value_dir_impl(JSContext* src_ctx, JSContext* dst_
     if (parent_to_child) {
       return JS_DupValue(dst_ctx, val);
     }
-    // JSON fallback
-    JSValue src_global = JS_GetGlobalObject(src_ctx);
-    JSValue json_obj = JS_GetPropertyStr(src_ctx, src_global, "JSON");
-    JSValue stringify_fn = JS_GetPropertyStr(src_ctx, json_obj, "stringify");
-    JSValue json_str_val = JS_Call(src_ctx, stringify_fn, json_obj, 1, &val);
-    JS_FreeValue(src_ctx, stringify_fn);
-    JS_FreeValue(src_ctx, json_obj);
-    JS_FreeValue(src_ctx, src_global);
+    // JSON fallback — engine-native stringify/parse: no global lookups and
+    // immune to monkey-patched global JSON (Node-internal structured clone).
+    JSValue json_str_val = JS_JSONStringify(src_ctx, val, JS_UNDEFINED, JS_UNDEFINED);
     if (JS_IsException(json_str_val) || JS_IsNull(json_str_val) || JS_IsUndefined(json_str_val)) {
       JS_FreeValue(src_ctx, json_str_val);
       return JS_UNDEFINED;
@@ -714,15 +695,7 @@ static JSValue js_vm_transfer_value_dir_impl(JSContext* src_ctx, JSContext* dst_
     const char* json_str = JS_ToCString(src_ctx, json_str_val);
     JS_FreeValue(src_ctx, json_str_val);
     if (!json_str) return JS_UNDEFINED;
-    JSValue dst_global = JS_GetGlobalObject(dst_ctx);
-    JSValue dst_json = JS_GetPropertyStr(dst_ctx, dst_global, "JSON");
-    JSValue parse_fn = JS_GetPropertyStr(dst_ctx, dst_json, "parse");
-    JSValue json_arg = JS_NewString(dst_ctx, json_str);
-    JSValue result2 = JS_Call(dst_ctx, parse_fn, dst_json, 1, &json_arg);
-    JS_FreeValue(dst_ctx, json_arg);
-    JS_FreeValue(dst_ctx, parse_fn);
-    JS_FreeValue(dst_ctx, dst_json);
-    JS_FreeValue(dst_ctx, dst_global);
+    JSValue result2 = JS_ParseJSON(dst_ctx, json_str, strlen(json_str), "<vm-transfer>");
     JS_FreeCString(src_ctx, json_str);
     if (JS_IsException(result2)) {
       JS_FreeValue(dst_ctx, result2);

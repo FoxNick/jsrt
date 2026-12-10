@@ -136,27 +136,21 @@ static JSValue JSRT_DOMExceptionConstructor(JSContext* ctx, JSValueConst new_tar
   }
 
   // DOMException inherits from Error; mirror Error instances by attaching a
-  // `stack` own property. The backtrace is built by the Error constructor
-  // (JS_NewError alone does not populate `stack`), so invoke it and copy the
-  // resulting trace onto this instance.
+  // `stack` own property. Use the engine-native JS_NewError (which builds the
+  // backtrace internally) as the template instead of calling the global Error
+  // constructor: fewer API calls and immune to monkey-patching of global Error.
   {
-    JSValue global_obj = JS_GetGlobalObject(ctx);
-    JSValue error_ctor = JS_GetPropertyStr(ctx, global_obj, "Error");
-    JS_FreeValue(ctx, global_obj);
-    if (JS_IsFunction(ctx, error_ctor)) {
-      JSValue tmp_error = JS_CallConstructor(ctx, error_ctor, 0, NULL);
-      if (!JS_IsException(tmp_error)) {
-        JSValue stack = JS_GetPropertyStr(ctx, tmp_error, "stack");
-        if (JS_IsString(stack)) {
-          // JS_DefinePropertyValueStr takes ownership of `stack`.
-          JS_DefinePropertyValueStr(ctx, obj, "stack", stack, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-        } else {
-          JS_FreeValue(ctx, stack);
-        }
-        JS_FreeValue(ctx, tmp_error);
+    JSValue tmp_error = JS_NewError(ctx);
+    if (!JS_IsException(tmp_error)) {
+      JSValue stack = JS_GetPropertyStr(ctx, tmp_error, "stack");
+      if (JS_IsString(stack)) {
+        // JS_DefinePropertyValueStr takes ownership of `stack`.
+        JS_DefinePropertyValueStr(ctx, obj, "stack", stack, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+      } else {
+        JS_FreeValue(ctx, stack);
       }
+      JS_FreeValue(ctx, tmp_error);
     }
-    JS_FreeValue(ctx, error_ctor);
   }
 
   if (argc >= 1)

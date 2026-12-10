@@ -105,22 +105,18 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
           break;
         }
         case 'j': {  // JSON placeholder
-          JSValue json_global = JS_GetGlobalObject(ctx);
-          JSValue json_obj = JS_GetPropertyStr(ctx, json_global, "JSON");
-          JSValue stringify_fn = JS_GetPropertyStr(ctx, json_obj, "stringify");
-
-          if (JS_IsFunction(ctx, stringify_fn)) {
-            JSValue json_result = JS_Call(ctx, stringify_fn, json_obj, 1, &argv[arg_index]);
-            if (!JS_IsException(json_result)) {
-              replacement = JS_ToCString(ctx, json_result);
-              should_free = true;
-            }
-            JS_FreeValue(ctx, json_result);
+          // Engine-native JSON.stringify (no replacer/space), identical to
+          // JSON.stringify(value). Avoids global lookups + JS_Call and is
+          // immune to monkey-patching of global JSON (Node-internal behavior).
+          JSValue json_result = JS_JSONStringify(ctx, argv[arg_index], JS_UNDEFINED, JS_UNDEFINED);
+          if (!JS_IsException(json_result)) {
+            replacement = JS_ToCString(ctx, json_result);
+            should_free = true;
+          } else {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
           }
-
-          JS_FreeValue(ctx, json_global);
-          JS_FreeValue(ctx, json_obj);
-          JS_FreeValue(ctx, stringify_fn);
+          JS_FreeValue(ctx, json_result);
           break;
         }
         case 'o':    // Object placeholder (util.inspect without options)
@@ -754,21 +750,14 @@ static bool js_types_instanceof_global(JSContext* ctx, JSValueConst val, const c
   return result;
 }
 
-// Check whether val is any kind of TypedArray by attempting to extract
-// its backing ArrayBuffer.  JS_GetTypedArrayBuffer sets an exception when
-// the value is not a typed array, so we catch and discard it.
+// Check whether val is any kind of TypedArray.
+// Use the engine-native JS_IsTypedArray predicate (JS_GetTypedArrayType >= 0):
+// it is O(1) and never touches the exception path. The previous approach called
+// JS_GetTypedArrayBuffer and discarded a thrown exception for every non-typed
+// array, which is expensive on the cold (negative) path.
 static bool js_types_is_typed_array_val(JSContext* ctx, JSValueConst val) {
-  if (!JS_IsObject(val)) {
-    return false;
-  }
-  JSValue buf = JS_GetTypedArrayBuffer(ctx, val, NULL, NULL, NULL);
-  if (JS_IsException(buf)) {
-    JSValue exc = JS_GetException(ctx);
-    JS_FreeValue(ctx, exc);
-    return false;
-  }
-  JS_FreeValue(ctx, buf);
-  return true;
+  (void)ctx;
+  return JS_IsTypedArray(val) != 0;
 }
 
 // Compare Object.prototype.toString.call(val) to an expected tag string
