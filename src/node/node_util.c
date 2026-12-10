@@ -1047,6 +1047,17 @@ static JSValue js_util_types_is_weak_set(JSContext* ctx, JSValueConst this_val, 
   return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "WeakSet"));
 }
 
+// util.types.isFloat16Array(val) — Node22 exposes the predicate even though the
+// Float16Array global is not yet shipped; use instanceof so ordinary values are
+// false (Node22-compatible) while engine-provided Float16Array instances are true.
+static JSValue js_util_types_is_float16_array(JSContext* ctx, JSValueConst this_val, int argc,
+                                              JSValueConst* argv) {
+  if (argc < 1 || !JS_IsObject(argv[0])) {
+    return JS_FALSE;
+  }
+  return JS_NewBool(ctx, js_types_instanceof_global(ctx, argv[0], "Float16Array"));
+}
+
 // util.types.isProxy(val) — detect Proxy objects via engine-native API.
 static JSValue js_util_types_is_proxy(JSContext* ctx, JSValueConst this_val, int argc,
                                        JSValueConst* argv) {
@@ -1245,6 +1256,8 @@ JSValue JSRT_InitNodeUtil(JSContext* ctx) {
   // Proxy (engine-native detection)
   JS_SetPropertyStr(ctx, types_obj, "isProxy",
                     JS_NewCFunction(ctx, js_util_types_is_proxy, "isProxy", 1));
+  JS_SetPropertyStr(ctx, types_obj, "isFloat16Array",
+                    JS_NewCFunction(ctx, js_util_types_is_float16_array, "isFloat16Array", 1));
 
   JS_SetPropertyStr(ctx, util_obj, "types", types_obj);
 

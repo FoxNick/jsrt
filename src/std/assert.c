@@ -1546,5 +1546,40 @@ JSValue JSRT_CreateAssertModule(JSContext* ctx) {
   // Export AssertionError on the assert module object
   JS_SetPropertyStr(ctx, assert_func, "AssertionError", AssertionError_ctor);
 
+  // assert.partialDeepStrictEqual(actual, expected[, message]) — Node 18+.
+  // Assert expected is a deep subset of actual: recursively walk expected's own
+  // keys and reuse the engine-native deepStrictEqual for each leaf. Reusing the
+  // existing comparator avoids duplicating the 200-line type-aware deep compare.
+  {
+    static const char pds_js[] =
+      "(function (a) {\n"
+      "  function isObj(v){ return v !== null && typeof v === 'object'; }\n"
+      "  function subset(act, exp){\n"
+      "    if (!isObj(exp) || !isObj(act)) { a.deepStrictEqual(act, exp); return; }\n"
+      "    // Arrays are subsets by index (expected longer than actual throws).\n"
+      "    var ks = Object.keys(exp);\n"
+      "    for (var i = 0; i < ks.length; i++) {\n"
+      "      var k = ks[i];\n"
+      "      if (!Object.prototype.hasOwnProperty.call(act, k))\n"
+      "        a.deepStrictEqual(act, exp); // throws with standard diff\n"
+      "      subset(act[k], exp[k]);\n"
+      "    }\n"
+      "  }\n"
+      "  a.partialDeepStrictEqual = function (act, exp, msg){\n"
+      "    subset(act, exp);\n"
+      "  };\n"
+      "  if (a.strict) a.strict.partialDeepStrictEqual = a.partialDeepStrictEqual;\n"
+      "  return a;\n"
+      "})\n";
+    JSValue fn = JS_Eval(ctx, pds_js, strlen(pds_js) - 1, "<assert-partial>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue arg = JS_DupValue(ctx, assert_func);
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, arg);
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   return assert_func;
 }

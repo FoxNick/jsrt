@@ -39,9 +39,10 @@ static JSValue js_querystring_unescape(JSContext* ctx, JSValueConst this_val, in
   size_t len = strlen(str);
   size_t out_len;
 
-  // Reuse WPT-compliant url_decode_query_with_length_and_output_len()
-  // which handles + -> space and proper UTF-8 validation
-  char* decoded = url_decode_query_with_length_and_output_len(str, len, &out_len);
+  // Node22 querystring.unescape uses decodeURIComponent semantics: %XX are
+  // decoded but '+' is preserved (only parse() maps '+' to space). Reuse the
+  // WPT-compliant url_decode_with_length_and_output_len() which keeps '+'.
+  char* decoded = url_decode_with_length_and_output_len(str, len, &out_len);
   JS_FreeCString(ctx, str);
 
   if (!decoded) {
@@ -51,6 +52,61 @@ static JSValue js_querystring_unescape(JSContext* ctx, JSValueConst this_val, in
   JSValue result = JS_NewStringLen(ctx, decoded, out_len);
   free(decoded);
   return result;
+}
+
+static inline int qs_hexval(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// querystring.unescapeBuffer(str) — byte-level percent decode returning a Buffer.
+// Unlike unescape() it does NOT validate/normalize UTF-8: raw bytes (e.g. %FF)
+// are preserved. '+' is preserved. Mirrors Node's decodeStr->Buffer path.
+static JSValue js_querystring_unescape_buffer(JSContext* ctx, JSValueConst this_val,
+                                              int argc, JSValueConst* argv) {
+  if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
+    return JS_ThrowTypeError(ctx, "Cannot read properties of undefined (reading 'length')");
+  }
+  const char* str = JS_ToCString(ctx, argv[0]);
+  if (!str) return JS_EXCEPTION;
+
+  size_t len = strlen(str);
+  // Worst case every input byte survives (%XX -> 1 byte).
+  uint8_t* out = (uint8_t*)malloc(len ? len : 1);
+  if (!out) { JS_FreeCString(ctx, str); return JS_ThrowOutOfMemory(ctx); }
+
+  size_t olen = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)str[i];
+    if (c == '%' && i + 2 < len) {
+      int hi = qs_hexval(str[i + 1]);
+      int lo = qs_hexval(str[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out[olen++] = (uint8_t)((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    out[olen++] = c;
+  }
+  JS_FreeCString(ctx, str);
+
+  // Wrap via engine: ArrayBuffer copy + Uint8Array ctor + Buffer marker.
+  JSValue ab = JS_NewArrayBufferCopy(ctx, out, olen);
+  free(out);
+  if (JS_IsException(ab)) return JS_EXCEPTION;
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue u8ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
+  JSValue buf = JS_CallConstructor(ctx, u8ctor, 1, &ab);
+  JS_FreeValue(ctx, u8ctor);
+  JS_FreeValue(ctx, global);
+  JS_FreeValue(ctx, ab);
+  if (JS_IsException(buf)) return buf;
+  JS_SetPropertyStr(ctx, buf, "_isBuffer", JS_TRUE);
+  return buf;
 }
 
 // querystring.parse(str[, sep[, eq[, options]]])
@@ -579,6 +635,8 @@ JSValue JSRT_InitNodeQueryString(JSContext* ctx) {
   // Add escape and unescape methods
   JS_SetPropertyStr(ctx, querystring, "escape", JS_NewCFunction(ctx, js_querystring_escape, "escape", 1));
   JS_SetPropertyStr(ctx, querystring, "unescape", JS_NewCFunction(ctx, js_querystring_unescape, "unescape", 1));
+  JS_SetPropertyStr(ctx, querystring, "unescapeBuffer",
+                    JS_NewCFunction(ctx, js_querystring_unescape_buffer, "unescapeBuffer", 1));
 
   // Add decode and encode as aliases to parse and stringify
   JS_SetPropertyStr(ctx, querystring, "decode", JS_NewCFunction(ctx, js_querystring_parse, "decode", 4));

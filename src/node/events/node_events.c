@@ -137,6 +137,12 @@ JSValue JSRT_InitNodeEvents(JSContext* ctx) {
   // Add captureRejections static property (defaults to false)
   JS_SetPropertyStr(ctx, EventEmitter, "captureRejections", JS_NewBool(ctx, 0));
 
+  // Node exposes defaultMaxListeners (=10) on the module/EventEmitter and a global
+  // captureRejectionSymbol (Symbol.for('nodejs.rejection')).
+  JS_SetPropertyStr(ctx, EventEmitter, "defaultMaxListeners", JS_NewInt32(ctx, 10));
+  JS_SetPropertyStr(ctx, EventEmitter, "captureRejectionSymbol",
+                    JS_NewSymbol(ctx, "nodejs.rejection", 1));
+
   // Add static listenerCount(emitter, eventName) method
   JS_SetPropertyStr(ctx, EventEmitter, "listenerCount",
                     JS_NewCFunction(ctx, js_events_listener_count_static, "listenerCount", 2));

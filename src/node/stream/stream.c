@@ -818,7 +818,7 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   // constructor (require('stream') returns this constructor, not stream_module).
   static const char* predicate_names[] = {
     "isReadable", "isWritable", "isErrored", "isDestroyed", "isDisturbed",
-    "getDefaultHighWaterMark", NULL
+    "getDefaultHighWaterMark", "promises", NULL
   };
   for (int i = 0; predicate_names[i]; i++) {
     JSValue v = JS_GetPropertyStr(ctx, stream_module, predicate_names[i]);
