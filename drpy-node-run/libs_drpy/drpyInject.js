@@ -247,12 +247,15 @@ async function request(url, opt = {}) {
         }
         return {code: resp.status, headers: resHeader, content: responseData};
     } catch (error) {
-        const {response: resp} = error;
-        console.error(`[request] Request error: ${error.message}`);
+        // 网络层错误（超时 / SSL 失败 / 连接失败）可能不带 response，
+        // 这里做空值兜底，避免 resp.data 抛 "cannot read property 'data' of undefined"
+        // 并级联出 JSON5.parse('') 等噪声。
+        const resp = (error && error.response) || {status: 0, headers: {}, data: ''};
+        console.error(`[request] Request error: ${error && error.message}`);
         let responseData = '';
         // console.log('responseData:',responseData);
         try {
-            const buffer = Buffer.from(resp.data);
+            const buffer = Buffer.from(resp.data || '');
             if (encoding && encoding.toLowerCase() !== 'utf-8') {
                 // console.log('Detected encoding:', encoding);
                 responseData = iconv.decode(buffer, encoding);

@@ -323,25 +323,50 @@ class FetchAxios {
             // 清除超时定时器
             if (timeoutId) clearTimeout(timeoutId);
 
-            // 处理不同类型的错误
-            if (err.name === 'AbortError') {
-                // 超时错误
-                const timeoutError = new Error(`Request timeout of ${finalConfig.timeout}ms exceeded`);
-                timeoutError.code = 'ECONNABORTED';
-                timeoutError.config = finalConfig;
-                timeoutError.request = finalConfig.url;
-                throw timeoutError;
-            } else if (err.name === 'TypeError' && err.message.includes('fetch')) {
-                // 网络错误
-                const networkError = new Error('Network Error');
-                networkError.code = 'NETWORK_ERROR';
-                networkError.config = finalConfig;
-                networkError.request = finalConfig.url;
-                throw networkError;
-            } else {
-                // 其他错误直接抛出
+            // 业务层已构造好 response 的错误（如 validateStatus / 重定向错误）
+            // 原样抛出，避免覆盖其 status / headers。
+            if (err && err.response) {
                 throw err;
             }
+
+            // 网络层错误统一规范化。jsrt 原生 fetch 在连接失败 / SSL 失败 /
+            // 超时 / abort 时 reject 的是普通 Error（name='Error'），message 形如
+            // "SSL read failed or timeout" / "Fetch aborted" / "Connection failed: ..."，
+            // 既不是 AbortError 也不是含 'fetch' 的 TypeError。旧逻辑里这类错误
+            // 走 else 原样抛出且不带 response，导致上层 drpyInject 的
+            // `const {response: resp} = error; resp.data` 抛
+            // "cannot read property 'data' of undefined"，并级联出
+            // JSON5.parse('') 等噪声。这里给所有网络错误补齐 axios 标准结构，
+            // response.data 用与 responseType 匹配的空值，让上层安全兜底。
+            const msg = (err && err.message) || '';
+            const isAbort = err && (err.name === 'AbortError' || /aborted/i.test(msg));
+            const isTimeout = /timeout|timed?\s*out|ECONNABORTED/i.test(msg);
+            let emptyData;
+            if (finalConfig.responseType === 'json') {
+                emptyData = null;
+            } else if (finalConfig.responseType === 'arraybuffer') {
+                emptyData = new ArrayBuffer(0);
+            } else {
+                emptyData = '';
+            }
+            const netError = new Error(
+                isAbort || isTimeout
+                    ? `Request timeout of ${finalConfig.timeout}ms exceeded`
+                    : (msg ? `Network Error: ${msg}` : 'Network Error')
+            );
+            netError.code = isAbort || isTimeout ? 'ECONNABORTED' : 'NETWORK_ERROR';
+            netError.config = finalConfig;
+            netError.request = finalConfig.url;
+            netError.isAxiosError = true;
+            netError.response = {
+                data: emptyData,
+                status: 0,
+                statusText: '',
+                headers: {},
+                config: finalConfig,
+                request: finalConfig.url,
+            };
+            throw netError;
         }
     }
 
