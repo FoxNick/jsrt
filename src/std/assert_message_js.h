@@ -58,7 +58,7 @@ static const char JSRT_ASSERT_MESSAGE_JS[] =
   "  }\n"
   "  while (i < n) { lines.push('+ ' + A[i]); i++; }\n"
   "  while (j < m) { lines.push('- ' + B[j]); j++; }\n"
-  "  return 'Expected values to be strictly deep-equal:\\n+ actual - expected\\n\\n' + lines.join('\\n');\n"
+  "  return 'Expected values to be strictly deep-equal:\\n+ actual - expected\\n\\n' + lines.join('\\n') + '\\n';\n"
   "})\n"
 ;
 
