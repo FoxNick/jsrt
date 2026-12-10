@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../util/colorize.h"
+#include "assert_message_js.h"
 
 // Forward declarations
 static JSValue jsrt_assert(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -57,6 +58,24 @@ static JSValue create_assertion_error(JSContext* ctx, const char* message, JSVal
   JS_SetPropertyStr(ctx, error, "generatedMessage", JS_NewBool(ctx, generated_message));
 
   return error;
+}
+
+// Build a Node-style generated message via the embedded JS formatter.
+// Returns an owned JS string (or exception); caller passes it to
+// create_assertion_error which copies it, then must JS_FreeValue it.
+static JSValue assert_generated_message(JSContext* ctx, const char* kind,
+                                         JSValueConst actual, JSValueConst expected) {
+  JSValue fn = JS_Eval(ctx, JSRT_ASSERT_MESSAGE_JS, strlen(JSRT_ASSERT_MESSAGE_JS),
+                       "node:assert-message", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(fn)) return fn;
+  JSValue kind_val = JS_NewString(ctx, kind);
+  JSValue args[3] = { kind_val, JS_DupValue(ctx, actual), JS_DupValue(ctx, expected) };
+  JSValue msg = JS_Call(ctx, fn, JS_UNDEFINED, 3, args);
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, args[1]);
+  JS_FreeValue(ctx, args[2]);
+  JS_FreeValue(ctx, fn);
+  return msg;
 }
 
 // Helper function to throw AssertionError (legacy - uses enhanced version)
@@ -240,17 +259,25 @@ static JSValue jsrt_assert_strictEqual(JSContext* ctx, JSValueConst this_val, in
 
   int equal = JS_StrictEq(ctx, argv[0], argv[1]);
   if (equal != 1) {
-    const char* message = "Expected values to be strictly equal (===)";
+    const char* message = NULL;
     int generated = 1;
+    JSValue gen_msg = JS_UNDEFINED;
     if (argc > 2 && JS_IsString(argv[2])) {
       message = JS_ToCString(ctx, argv[2]);
       generated = 0;
+    } else {
+      gen_msg = assert_generated_message(ctx, "strict", argv[0], argv[1]);
+      if (JS_IsException(gen_msg)) return gen_msg;
+      message = JS_ToCString(ctx, gen_msg);
     }
 
     print_assertion_error(ctx, message, argv[0], argv[1]);
-    JSValue error = create_assertion_error(ctx, message, argv[0], argv[1], "===", generated);
+    JSValue error = create_assertion_error(ctx, message ? message : "", argv[0], argv[1], "===", generated);
 
-    if (argc > 2 && JS_IsString(argv[2])) {
+    if (generated) {
+      JS_FreeCString(ctx, message);
+      JS_FreeValue(ctx, gen_msg);
+    } else {
       JS_FreeCString(ctx, message);
     }
 
@@ -825,19 +852,23 @@ static JSValue jsrt_assert_deepStrictEqual(JSContext* ctx, JSValueConst this_val
   JS_FreeValue(ctx, visited);
 
   if (result != 1) {
-    const char* message = "Expected values to be deeply and strictly equal";
+    const char* message = NULL;
     int generated = 1;
+    JSValue gen_msg = JS_UNDEFINED;
     if (argc > 2 && JS_IsString(argv[2])) {
       message = JS_ToCString(ctx, argv[2]);
       generated = 0;
+    } else {
+      gen_msg = assert_generated_message(ctx, "deep", argv[0], argv[1]);
+      if (JS_IsException(gen_msg)) return gen_msg;
+      message = JS_ToCString(ctx, gen_msg);
     }
 
     print_assertion_error(ctx, message, argv[0], argv[1]);
-    JSValue error = create_assertion_error(ctx, message, argv[0], argv[1], "deepStrictEqual", generated);
+    JSValue error = create_assertion_error(ctx, message ? message : "", argv[0], argv[1], "deepStrictEqual", generated);
 
-    if (argc > 2 && JS_IsString(argv[2])) {
-      JS_FreeCString(ctx, message);
-    }
+    JS_FreeCString(ctx, message);
+    JS_FreeValue(ctx, gen_msg);
 
     return JS_Throw(ctx, error);
   }
