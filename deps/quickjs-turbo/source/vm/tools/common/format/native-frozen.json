@@ -3,11 +3,11 @@
   "digest": "sha256 after CRLF to LF normalization",
   "files": {
     "quickjs.c": {
-      "sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+      "sha256": "2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a",
       "reason": "pinned upstream source"
     },
     "quickjs.h": {
-      "sha256": "50689b8d0ef5eedcbb8513a45d1a5fd56c81c124148b79af991abf394df3024a",
+      "sha256": "402116757282bcd6bd6a4e7811738947690c356029c3313cf6d85eb69250b890",
       "reason": "pinned upstream source"
     },
     "quickjs-opcode.h": {

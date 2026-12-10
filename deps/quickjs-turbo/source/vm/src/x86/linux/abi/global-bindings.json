@@ -7,7 +7,7 @@
     "src/common/call/interpreter-context-types.inc": "d06023f6c75af07582cb92c09c842575fa6e8f5a7d3e0d95f648220ab6078b31",
     "tools/x86/common/codegen/own-bytecode.py": "8210519432ce38958858599a9ad066f864b301f051a3a2992b3bd5a1e2e8ea74"
   },
-  "pinned_core_sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+  "pinned_core_sha256": "2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a",
   "profile": "Compiler-measured Linux LP64 inline-header/JSValue16;existing frame128/state168 and sites16x32",
   "accepted_provenance": {
     "product": "70638ed/source92a48f8",

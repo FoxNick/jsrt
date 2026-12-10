@@ -59319,7 +59319,8 @@ JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
 }
 
 bool JS_IsArrayBuffer(JSValueConst obj) {
-    return JS_GetClassID(obj) == JS_CLASS_ARRAY_BUFFER;
+    return JS_GetClassID(obj) == JS_CLASS_ARRAY_BUFFER ||
+           JS_GetClassID(obj) == JS_CLASS_SHARED_ARRAY_BUFFER;
 }
 
 /* create a new ArrayBuffer of length 'len' and copy 'buf' to it */
@@ -62128,6 +62129,39 @@ static bool dataview_is_oob(JSObject *p)
     if (ta->track_rab)
         return false;
     return (int64_t)ta->offset + ta->length > abuf->byte_length;
+}
+
+/* Get the underlying ArrayBuffer of a DataView (ECMA-262 DataView internal
+ * [[ViewedArrayBuffer]]). Mirrors JS_GetTypedArrayBuffer but for DataView,
+ * whose OOB/detached state is tracked by dataview_is_oob(). */
+JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
+                             size_t *pbyte_offset,
+                             size_t *pbyte_length,
+                             size_t *pbytes_per_element)
+{
+    JSObject *p;
+    JSTypedArray *ta;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT) {
+        JS_ThrowTypeError(ctx, "not a DataView");
+        return JS_EXCEPTION;
+    }
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id != JS_CLASS_DATAVIEW) {
+        JS_ThrowTypeError(ctx, "not a DataView");
+        return JS_EXCEPTION;
+    }
+    if (dataview_is_oob(p)) {
+        return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    }
+    ta = p->u.typed_array;
+    if (pbyte_offset)
+        *pbyte_offset = ta->offset;
+    if (pbyte_length)
+        *pbyte_length = ta->length;
+    if (pbytes_per_element)
+        *pbytes_per_element = 1;
+    return js_dup(JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
 }
 
 static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)

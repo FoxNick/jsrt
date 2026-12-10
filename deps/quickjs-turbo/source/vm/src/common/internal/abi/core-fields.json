@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+  "source_sha256": "2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a",
   "scope": "Required private field names only. Values must be measured from actual compiler input; no foreign offsets are inherited.",
   "sizes": [
     "JSValue",

@@ -39,6 +39,6 @@
   "frame_growth": 0,
   "state_growth": 0,
   "new_strong_roots": 0,
-  "pinned_core_sha256": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+  "pinned_core_sha256": "2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a",
   "retained_strict_slow_sha256": "bf460cd0a834f1ef64d1078f6baa85518c367c0d5b94ce1c937d27fee505a70c"
 }

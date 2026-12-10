@@ -2,7 +2,7 @@
   "schema": 1,
   "target": "Linux AArch64 LP64/glibc/GCC/AAPCS64",
   "source_owners": {
-    "quickjs.c": "51b1d3919ffe812d0e01793f85d347bcea48c924c11262c5c5f00df1e4759d74",
+    "quickjs.c": "2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a",
     "src/common/kernel/prepared-callback.inc": "e2a5b646169416e8496b2e0fbcba95ac16a7b905e12a1d1d7ab1338d9e536d8e",
     "src/common/linux/interpreter-linux-prepared-callback.inc": "fb80253654ff8b0bd5985a1912e8d0d05fcfc834c749e5d51763d61296217607",
     "tools/common/c_extract/prepared_callback_c.py": "3ec2fbb7b6339740d548e1d34af4ee19dd46edf2dec325b8870a69ee990c270e",

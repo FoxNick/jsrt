@@ -1127,6 +1127,11 @@ JS_EXTERN JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
                                          size_t *pbyte_offset,
                                          size_t *pbyte_length,
                                          size_t *pbytes_per_element);
+/* Get the underlying ArrayBuffer of a DataView; throws TypeError for non-DataView. */
+JS_EXTERN JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
+                                       size_t *pbyte_offset,
+                                       size_t *pbyte_length,
+                                       size_t *pbytes_per_element);
 JS_EXTERN JSValue JS_NewUint8Array(JSContext *ctx, uint8_t *buf, size_t len,
                                    JSReallocArrayBufferDataFunc *realloc_func,
                                    void *opaque, bool is_shared);

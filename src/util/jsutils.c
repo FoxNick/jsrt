@@ -11,18 +11,18 @@
 /* ------------------------------------------------------------------ */
 
 /*
- * DataView detection helper.
+ * DataView backing-store extraction, entirely via engine-native APIs.
  *
- * Use the engine-native JS_IsDataView() predicate (a side-effect-free
- * class_id check exported by QuickJS-NG/turbo). This replaces the old
- * hand-rolled "globalThis.DataView + JS_IsInstanceOf" approach, which was
- * slower and could be spoofed or broken when the global DataView constructor
- * was monkey-patched or when the value came from another realm.
+ * JS_IsDataView() is a side-effect-free class_id check; JS_GetDataViewBuffer()
+ * (backported into this QuickJS-Turbo build) reads [[ViewedArrayBuffer]],
+ * byteOffset and byteLength in one C call and performs the detached/OOB
+ * check internally (dataview_is_oob). This replaces the previous hand-rolled
+ * "globalThis.DataView + JS_IsInstanceOf + 3 property reads + 2 ToInt64"
+ * sequence, which was slower and could be spoofed/broken by monkey-patching
+ * the global DataView or by cross-realm values.
  *
- * QuickJS-NG/turbo does not export a C-level JS_GetDataViewBuffer(), so the
- * three built-in accessors (.buffer/.byteOffset/.byteLength) are still read
- * here. Given the class_id is already confirmed, these are native getters
- * with no user-script side effects.
+ * JS_GetDataViewBuffer() throws a TypeError for a non-DataView, so the
+ * JS_IsDataView() guard is required first to keep the probe side-effect-free.
  */
 static int jsrt_get_dataview_buffer(JSContext* ctx, JSValueConst value,
                                     JSValue* pab, size_t* pbyte_offset,
@@ -30,60 +30,31 @@ static int jsrt_get_dataview_buffer(JSContext* ctx, JSValueConst value,
   if (!JS_IsDataView(value)) {
     return -1;
   }
-
-  /* Read .byteOffset and .byteLength as integers */
-  JSValue bo = JS_GetPropertyStr(ctx, value, "byteOffset");
-  JSValue bl = JS_GetPropertyStr(ctx, value, "byteLength");
-  JSValue buf = JS_GetPropertyStr(ctx, value, "buffer");
-
-  if (JS_IsException(bo) || JS_IsException(bl) || JS_IsException(buf)) {
-    JS_FreeValue(ctx, bo);
-    JS_FreeValue(ctx, bl);
+  JSValue buf = JS_GetDataViewBuffer(ctx, value, pbyte_offset, pbyte_length, NULL);
+  if (JS_IsException(buf)) {
     JS_FreeValue(ctx, buf);
     return -1;
   }
-
-  int64_t off = 0, len = 0;
-  int ok = 1;
-  if (JS_ToInt64(ctx, &off, bo) < 0) ok = 0;
-  if (JS_ToInt64(ctx, &len, bl) < 0) ok = 0;
-  JS_FreeValue(ctx, bo);
-  JS_FreeValue(ctx, bl);
-
-  if (!ok) {
-    JS_FreeValue(ctx, buf);
-    /* JS_ToInt64 may have left an exception in ctx; clear it so it cannot
-     * leak into a later, unrelated operation. */
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    return -1;
-  }
-
   *pab = buf; /* transfer ownership to caller */
-  *pbyte_offset = (size_t)off;
-  *pbyte_length = (size_t)len;
   return 0;
 }
 
 /*
- * Fetch the raw data pointer of an ArrayBuffer or SharedArrayBuffer without
- * leaving a residual exception behind for wrong-typed inputs.
+ * Fetch the raw data pointer of an ArrayBuffer or SharedArrayBuffer.
  *
- * JS_GetArrayBuffer() accepts BOTH the ARRAY_BUFFER and SHARED_ARRAY_BUFFER
- * class ids in this engine, but this build exports no JS_IsSharedArrayBuffer()
- * and JS_IsArrayBuffer() matches only ARRAY_BUFFER. Garding with the latter
- * would therefore drop SharedArrayBuffer inputs (a behaviour regression).
- * Instead we probe with JS_GetArrayBuffer() itself and, on failure, clear the
- * "ArrayBuffer object expected" TypeError it raises. JS_GetException() is
- * safe to call even when no exception is pending (it returns JS_UNDEFINED).
+ * In this engine JS_IsArrayBuffer() matches BOTH the ARRAY_BUFFER and
+ * SHARED_ARRAY_BUFFER class ids, so it is a correct no-side-effect guard for
+ * JS_GetArrayBuffer() (which accepts the same two class ids). Guarding avoids
+ * the "ArrayBuffer object expected" TypeError that a wrong-type probe would
+ * otherwise leave pending in ctx — the same class of bug as the catvod
+ * regression.
  */
 static uint8_t* jsrt_array_buffer_data(JSContext* ctx, JSValueConst value,
                                        size_t* plength) {
-  uint8_t* data = JS_GetArrayBuffer(ctx, plength, value);
-  if (data == NULL) {
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    *plength = 0;
+  if (!JS_IsArrayBuffer(value)) {
+    return NULL;
   }
-  return data;
+  return JS_GetArrayBuffer(ctx, plength, value);
 }
 
 int jsrt_to_bytes(JSContext* ctx, jsrt_bytes_t* bytes, JSValueConst value) {
