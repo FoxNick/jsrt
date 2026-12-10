@@ -31,11 +31,15 @@ static void add_immediate(NodeImmediate* immediate) {
   immediates[immediate_count++] = immediate;
 }
 
-// Remove immediate from tracking array
+// Remove immediate from tracking array in O(1) via swap-with-last.
+// The old code only NULLed the slot, so count never decreased and the array
+// grew without bound under repeated setImmediate/clearImmediate cycles.
 static void remove_immediate(uint64_t immediate_id) {
   for (size_t i = 0; i < immediate_count; i++) {
     if (immediates[i] && immediates[i]->immediate_id == immediate_id) {
-      immediates[i] = NULL;  // Mark as removed
+      immediate_count--;
+      immediates[i] = immediates[immediate_count];  // swap last into slot i
+      immediates[immediate_count] = NULL;           // drop stale duplicate
       break;
     }
   }

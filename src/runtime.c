@@ -371,6 +371,9 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // until process exit as an arena leak.  Doing it here also runs the stream
   // finalizers while the uv loop is still alive, so they can close their handles.
   jsrt_process_cleanup(rt->ctx);  // frees static g_process_module + signal/event state
+  // nextTick entries hold JSValue refs in a global C array; QuickJS GC cannot
+  // see them, so release any leftovers explicitly while the runtime is alive.
+  jsrt_process_node_cleanup(rt->rt);
   {
     JSPropertyEnum* props = NULL;
     uint32_t count = 0;
@@ -755,12 +758,10 @@ JSRT_EvalResult JSRT_RuntimeAwaitEvalResult(JSRT_Runtime* rt, JSRT_EvalResult* r
    * as errors (so the process doesn't silently hang on a rejected module).
    */
 
-  int is_promise = 0;
-  if (JS_IsObject(res->value)) {
-    JSValue then_val = JS_GetPropertyStr(rt->ctx, res->value, "then");
-    is_promise = JS_IsFunction(rt->ctx, then_val);
-    JS_FreeValue(rt->ctx, then_val);
-  }
+  /* Use the engine brand check instead of probing a "then" property: JS_EvalFunction
+   * returns a native Promise only for TLA modules. A plain module exporting a
+   * function named `then` would otherwise be misdetected as a Promise. */
+  int is_promise = JS_IsPromise(res->value);
 
   if (is_promise) {
     /* Attach then/catch handlers to track TLA resolution and surface errors.
@@ -813,8 +814,7 @@ JSRT_EvalResult JSRT_RuntimeAwaitEvalResult(JSRT_Runtime* rt, JSRT_EvalResult* r
 }
 
 bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
-  uint64_t counter = 0;
-  for (;; counter++) {
+  for (;;) {
     // Drain nextTick callbacks and microtasks BEFORE processing I/O events.
     // In Node.js, nextTick has higher priority than timers and I/O callbacks.
     // This must happen before uv_run to maintain correct event loop semantics.
@@ -826,14 +826,10 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
       }
     }
 
-    // All JS jobs are drained, now process I/O events.
-    // Following the txiki.js pattern (TJS_Run with uv__maybe_idle):
-    // - When there are pending JS jobs, use UV_RUN_NOWAIT to avoid blocking
-    //   (the idle handle in txiki.js prevents blocking; we emulate by using NOWAIT)
-    // - When there are no pending jobs, use UV_RUN_ONCE to block for I/O
-    //   (this allows the loop to sleep when idle, e.g. waiting for HTTP requests)
-    bool has_pending = JS_IsJobPending(rt->rt) || jsrt_process_has_next_tick();
-    int ret = uv_run(rt->uv_loop, has_pending ? UV_RUN_NOWAIT : UV_RUN_ONCE);
+    // All JS jobs are drained, now block for I/O. There is no pending JS work
+    // here (the while above drained everything), so UV_RUN_ONCE is always the
+    // correct mode; the old has_pending/UV_RUN_NOWAIT branch was dead code.
+    int ret = uv_run(rt->uv_loop, UV_RUN_ONCE);
     if (ret < 0) {
       JSRT_Debug("uv_run error: ret=%d", ret);
       return false;
@@ -866,8 +862,21 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
 }
 
 bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
+  /* One Node.js microtask checkpoint, in standard order:
+   *   1) drain the entire nextTick queue (including nextTicks enqueued by
+   *      nextTick callbacks) before any Promise job;
+   *   2) drain the whole Promise/microtask job queue as a single batch.
+   * nextTicks enqueued from within a job are handled by the next checkpoint,
+   * matching Node (a Promise reaction doesn't preempt the current job batch). */
+  while (jsrt_process_has_next_tick()) {
+    jsrt_process_execute_next_tick(rt->ctx);
+  }
+
   JSContext* ctx1 = NULL;
-  int status = JS_ExecutePendingJob(JS_GetRuntime(rt->ctx), &ctx1);
+  int status;
+  while ((status = JS_ExecutePendingJob(JS_GetRuntime(rt->ctx), &ctx1)) > 0) {
+    /* keep draining the job batch */
+  }
   // JSRT_Debug("runtime execute pending job: status=%d", status);
   if (status < 0) {
     /* 异常属于 JS_ExecutePendingJob 返回的 ctx1（可能是 VM 子上下文），
@@ -880,9 +889,6 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
     JS_FreeValue(err_ctx, e);
     return false;
   }
-
-  // Execute nextTick callbacks after processing pending jobs
-  jsrt_process_execute_next_tick(rt->ctx);
 
   return true;
 }

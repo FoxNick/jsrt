@@ -1320,19 +1320,9 @@ JSValue jsrt_find_source_map(JSContext* ctx, JSRT_SourceMapCache* cache, const c
       if (map_path) {
         char* map_content = read_file_contents(map_path);
         if (map_content) {
-          // Parse JSON
-          JSValue global = JS_GetGlobalObject(ctx);
-          JSValue json_obj = JS_GetPropertyStr(ctx, global, "JSON");
-          JSValue parse_fn = JS_GetPropertyStr(ctx, json_obj, "parse");
-          JS_FreeValue(ctx, global);
-          JS_FreeValue(ctx, json_obj);
-
-          if (!JS_IsException(parse_fn)) {
-            JSValue json_str = JS_NewString(ctx, map_content);
-            source_map_json = JS_Call(ctx, parse_fn, JS_UNDEFINED, 1, &json_str);
-            JS_FreeValue(ctx, parse_fn);
-            JS_FreeValue(ctx, json_str);
-          }
+          // Parse JSON with the engine's native parser: no temporary JS string,
+          // no global JSON.parse lookup, immune to monkey-patching.
+          source_map_json = JS_ParseJSON(ctx, map_content, strlen(map_content), "sourcemap");
           free(map_content);
         }
         free(map_path);
@@ -1351,19 +1341,8 @@ JSValue jsrt_find_source_map(JSContext* ctx, JSRT_SourceMapCache* cache, const c
       if (map_content) {
         JSRT_Debug("Found adjacent .map file: %s", map_path);
 
-        // Parse JSON
-        JSValue global = JS_GetGlobalObject(ctx);
-        JSValue json_obj = JS_GetPropertyStr(ctx, global, "JSON");
-        JSValue parse_fn = JS_GetPropertyStr(ctx, json_obj, "parse");
-        JS_FreeValue(ctx, global);
-        JS_FreeValue(ctx, json_obj);
-
-        if (!JS_IsException(parse_fn)) {
-          JSValue json_str = JS_NewString(ctx, map_content);
-          source_map_json = JS_Call(ctx, parse_fn, JS_UNDEFINED, 1, &json_str);
-          JS_FreeValue(ctx, parse_fn);
-          JS_FreeValue(ctx, json_str);
-        }
+        // Parse JSON with the engine's native parser (see above).
+        source_map_json = JS_ParseJSON(ctx, map_content, strlen(map_content), "sourcemap");
         free(map_content);
       }
       free(map_path);
