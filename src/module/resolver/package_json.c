@@ -525,6 +525,353 @@ bool jsrt_pkg_scan_type(JSContext* ctx, const char* dir_path, bool* json_found, 
   return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Lightweight conditional-exports resolver.
+//
+// Resolves a package subpath straight from the raw package.json text without
+// building the full JSValue object graph (which is the dominant parse cost for
+// large `exports` maps). Semantics mirror jsrt_package_resolve_exports /
+// resolve_conditional_export exactly:
+//   * string exports -> only "." matches
+//   * object exports -> look up subpath; "." falls back to "default" key
+//   * conditional values -> priority [require|import, node, default], skipping
+//     null/undefined; arrays and non-string scalars resolve to no-match.
+// Any structural surprise (malformed JSON, over-deep nesting, unsupported
+// escapes) makes the scan non-definitive so the caller falls back to the full
+// parser — this is what keeps the fast path semantically safe.
+// ---------------------------------------------------------------------------
+
+#define R6_MAX_JSON_DEPTH 32
+
+typedef enum { JV_STRING, JV_OBJECT, JV_ARRAY, JV_OTHER } JValKind;
+
+typedef struct {
+  JValKind kind;
+  const char* content;   // JV_STRING: first byte inside quotes
+  size_t content_len;    // JV_STRING: byte length (may contain escapes)
+  size_t inner_begin;    // JV_OBJECT/JV_ARRAY: pos just after '{' / '['
+  size_t inner_end;      // JV_OBJECT/JV_ARRAY: pos of matching '}' / ']'
+} JVal;
+
+// Find the matching close bracket for an open brace/bracket, skipping strings.
+static bool r6_find_close(const char* s, size_t len, size_t open, char open_ch,
+                          char close_ch, size_t* close_pos) {
+  int depth = 0;
+  size_t i = open;
+  while (i < len) {
+    char ch = s[i];
+    if (ch == '"') {
+      size_t t = i;
+      if (!skip_json_string(s, len, &t)) return false;
+      i = t;
+      continue;
+    }
+    if (ch == open_ch) depth++;
+    else if (ch == close_ch) {
+      depth--;
+      if (depth == 0) { *close_pos = i; return true; }
+    }
+    i++;
+  }
+  return false;
+}
+
+// Parse one JSON value at *pos (bounded by len). Strings are validated for
+// escape well-formedness here; actual decoding happens on demand.
+static bool r6_parse_value(const char* s, size_t len, size_t* pos, JVal* out,
+                           int depth) {
+  skip_json_ws(s, len, pos);
+  if (*pos >= len || depth > R6_MAX_JSON_DEPTH) return false;
+  char c = s[*pos];
+  if (c == '"') {
+    size_t start = *pos;
+    if (!skip_json_string(s, len, pos)) return false;
+    out->kind = JV_STRING;
+    out->content = s + start + 1;
+    out->content_len = (*pos - 1) - (start + 1);  // exclude quotes
+    return true;
+  }
+  if (c == '{' || c == '[') {
+    char close_ch = (c == '{') ? '}' : ']';
+    size_t cp;
+    if (!r6_find_close(s, len, *pos, c, close_ch, &cp)) return false;
+    out->kind = (c == '{') ? JV_OBJECT : JV_ARRAY;
+    out->inner_begin = *pos + 1;
+    out->inner_end = cp;
+    *pos = cp + 1;
+    return true;
+  }
+  // primitive: null / true / false / number — advance to a delimiter
+  size_t i = *pos;
+  while (i < len) {
+    char ch = s[i];
+    if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' ||
+        ch == '\n' || ch == '\r') break;
+    i++;
+  }
+  if (i == *pos) return false;
+  out->kind = JV_OTHER;
+  out->content = s + *pos;
+  out->content_len = i - *pos;
+  *pos = i;
+  return true;
+}
+
+// Compare a JSON string (possibly escaped) against a C string.
+static bool r6_json_str_equals(const char* s, size_t start, size_t len,
+                               const char* cstr) {
+  size_t clen = strlen(cstr);
+  if (memchr(s + start, '\\', len) == NULL) {
+    return len == clen && memcmp(s + start, cstr, clen) == 0;
+  }
+  // Rare: decode escapes into a small stack buffer and compare.
+  char buf[256];
+  if (len >= sizeof(buf)) return false;
+  size_t o = 0;
+  for (size_t i = start; i < start + len; i++) {
+    char ch = s[i];
+    if (ch == '\\' && i + 1 < start + len) {
+      char n = s[++i];
+      switch (n) {
+        case '"': buf[o++] = '"'; break;
+        case '\\': buf[o++] = '\\'; break;
+        case '/': buf[o++] = '/'; break;
+        case 'n': buf[o++] = '\n'; break;
+        case 'r': buf[o++] = '\r'; break;
+        case 't': buf[o++] = '\t'; break;
+        default: return false;  // \u etc. not needed for condition keys
+      }
+    } else {
+      buf[o++] = ch;
+    }
+  }
+  return o == clen && memcmp(buf, cstr, clen) == 0;
+}
+
+// Look up a key in an object value. Sets *found=false when the key is absent
+// (definitive). Returns false only on a structural error.
+static bool r6_obj_find(const char* s, size_t len, const JVal* obj,
+                        const char* key, JVal* out, bool* found, int depth) {
+  *found = false;
+  size_t pos = obj->inner_begin;
+  for (;;) {
+    skip_json_ws(s, obj->inner_end, &pos);
+    if (pos >= obj->inner_end) return true;  // end of object, key absent
+    if (s[pos] != '"') return false;
+    size_t ks = pos;
+    if (!skip_json_string(s, obj->inner_end, &pos)) return false;
+    size_t klen = (pos - 1) - (ks + 1);
+    bool key_match = r6_json_str_equals(s, ks + 1, klen, key);
+    skip_json_ws(s, obj->inner_end, &pos);
+    if (pos >= obj->inner_end || s[pos] != ':') return false;
+    pos++;
+    JVal v;
+    if (!r6_parse_value(s, obj->inner_end, &pos, &v, depth + 1)) return false;
+    if (key_match) { *out = v; *found = true; return true; }
+    skip_json_ws(s, obj->inner_end, &pos);
+    if (pos < obj->inner_end && s[pos] == ',') { pos++; continue; }
+    if (pos >= obj->inner_end || s[pos] == '}') return true;
+    return false;
+  }
+}
+
+static int r6_hex4(const char* s, unsigned* out) {
+  unsigned v = 0;
+  for (int i = 0; i < 4; i++) {
+    char c = s[i];
+    int d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    else return -1;
+    v = (v << 4) | (unsigned)d;
+  }
+  *out = v;
+  return 0;
+}
+
+static void r6_utf8_append(char* buf, size_t* o, unsigned cp) {
+  if (cp < 0x80) buf[(*o)++] = (char)cp;
+  else if (cp < 0x800) {
+    buf[(*o)++] = (char)(0xC0 | (cp >> 6));
+    buf[(*o)++] = (char)(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    buf[(*o)++] = (char)(0xE0 | (cp >> 12));
+    buf[(*o)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[(*o)++] = (char)(0x80 | (cp & 0x3F));
+  } else {
+    buf[(*o)++] = (char)(0xF0 | (cp >> 18));
+    buf[(*o)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[(*o)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[(*o)++] = (char)(0x80 | (cp & 0x3F));
+  }
+}
+
+// Decode a JSON string value into a freshly malloc'd C string. Returns false
+// on any unsupported escape so the caller falls back to the full parser.
+static bool r6_decode_string(const char* s, const JVal* v, char** out) {
+  size_t len = v->content_len;
+  char* buf = (char*)malloc(len + 1);  // decoded output never longer than input
+  if (!buf) return false;
+  size_t o = 0;
+  size_t i = 0;
+  while (i < len) {
+    char ch = v->content[i];
+    if (ch != '\\') { buf[o++] = ch; i++; continue; }
+    if (i + 1 >= len) { free(buf); return false; }
+    char n = v->content[++i];
+    switch (n) {
+      case '"': buf[o++] = '"'; i++; break;
+      case '\\': buf[o++] = '\\'; i++; break;
+      case '/': buf[o++] = '/'; i++; break;
+      case 'b': buf[o++] = '\b'; i++; break;
+      case 'f': buf[o++] = '\f'; i++; break;
+      case 'n': buf[o++] = '\n'; i++; break;
+      case 'r': buf[o++] = '\r'; i++; break;
+      case 't': buf[o++] = '\t'; i++; break;
+      case 'u': {
+        if (i + 5 >= len) { free(buf); return false; }
+        unsigned cp;
+        if (r6_hex4(v->content + i + 1, &cp) != 0) { free(buf); return false; }
+        i += 5;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+          // high surrogate: require following \uXXXX low surrogate
+          if (i + 6 >= len || v->content[i + 1] != '\\' ||
+              v->content[i + 2] != 'u') { free(buf); return false; }
+          unsigned lo;
+          if (r6_hex4(v->content + i + 3, &lo) != 0 ||
+              lo < 0xDC00 || lo > 0xDFFF) { free(buf); return false; }
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          i += 6;
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          free(buf); return false;  // lone low surrogate
+        }
+        r6_utf8_append(buf, &o, cp);
+        break;
+      }
+      default: free(buf); return false;  // unsupported escape -> fallback
+    }
+  }
+  buf[o] = '\0';
+  *out = buf;
+  return true;
+}
+
+// Detect a JSON `null` primitive value.
+static bool r6_is_null(const JVal* v) {
+  return v->kind == JV_OTHER && v->content_len == 4 &&
+         memcmp(v->content, "null", 4) == 0;
+}
+
+// Recursive conditional resolver — mirrors resolve_conditional_export.
+static char* r6_resolve_cond(const char* s, size_t len, const JVal* v,
+                             bool is_esm, bool* ok, int depth) {
+  *ok = true;
+  if (v->kind == JV_STRING) {
+    char* out = NULL;
+    if (!r6_decode_string(s, v, &out)) { *ok = false; return NULL; }
+    return out;
+  }
+  if (v->kind != JV_OBJECT) return NULL;  // arrays/scalars -> no match
+  static const char* cjs_conds[] = {"require", "node", "default", NULL};
+  static const char* esm_conds[] = {"import", "node", "default", NULL};
+  const char** conds = is_esm ? esm_conds : cjs_conds;
+  for (int i = 0; conds[i]; i++) {
+    JVal cv;
+    bool found;
+    if (!r6_obj_find(s, len, v, conds[i], &cv, &found, depth + 1)) {
+      *ok = false; return NULL;
+    }
+    if (!found || r6_is_null(&cv)) continue;
+    char* result = r6_resolve_cond(s, len, &cv, is_esm, ok, depth + 1);
+    if (!*ok) return NULL;
+    if (result) return result;
+  }
+  return NULL;
+}
+
+char* jsrt_exports_scan_fast(JSContext* ctx, const char* json_path,
+                             const char* subpath, bool is_esm, bool* definitive) {
+  *definitive = false;
+  if (!ctx || !json_path || !subpath) return NULL;
+
+  JSRT_PkgTypeCache* cache = jsrt_pkg_cache_from_ctx(ctx);
+  const char* cached_raw = cache ? jsrt_pkg_cache_get_raw(cache, json_path) : NULL;
+  JSRT_ReadFileResult fr = {0};
+  const char* text = NULL;
+  if (cached_raw) {
+    text = cached_raw;
+  } else {
+    fr = JSRT_ReadFile(json_path);
+    if (fr.error != JSRT_READ_FILE_OK) {
+      JSRT_ReadFileResultFree(&fr);
+      return NULL;  // I/O error -> let caller fall back (definitive=false)
+    }
+    text = fr.data;
+    if (cache) jsrt_pkg_cache_put_raw(cache, json_path, text);
+  }
+
+  size_t len = strlen(text);
+  size_t pos = 0;
+  char* result = NULL;
+  bool ok = true;
+
+  // Locate the top-level "exports" field.
+  skip_json_ws(text, len, &pos);
+  if (pos >= len || text[pos] != '{') { ok = false; goto done; }
+  pos++;
+  JVal exports_val;
+  bool found = false;
+  if (!r6_obj_find(text, len, &(JVal){.kind = JV_OBJECT, .inner_begin = pos,
+                                      .inner_end = len},
+                   "exports", &exports_val, &found, 0)) { ok = false; goto done; }
+
+  if (!found) {
+    // No exports field — definitive no-match (caller falls back to main).
+    *definitive = true;
+    goto done;
+  }
+
+  if (exports_val.kind == JV_STRING) {
+    if (strcmp(subpath, ".") == 0) {
+      if (!r6_decode_string(text, &exports_val, &result)) { ok = false; goto done; }
+    }
+    *definitive = true;
+    goto done;
+  }
+
+  if (exports_val.kind != JV_OBJECT) {
+    // exports is null/array/scalar -> definitive no-match.
+    *definitive = true;
+    goto done;
+  }
+
+  // Look up subpath (with "." -> "default" key fallback).
+  JVal sub_val;
+  bool sub_found = false;
+  if (!r6_obj_find(text, len, &exports_val, subpath, &sub_val, &sub_found, 1)) {
+    ok = false; goto done;
+  }
+  if (!sub_found && strcmp(subpath, ".") == 0) {
+    if (!r6_obj_find(text, len, &exports_val, "default", &sub_val, &sub_found, 1)) {
+      ok = false; goto done;
+    }
+  }
+  if (!sub_found) {
+    *definitive = true;
+    goto done;
+  }
+
+  result = r6_resolve_cond(text, len, &sub_val, is_esm, &ok, 1);
+  if (!ok) { free(result); result = NULL; goto done; }
+  *definitive = true;
+
+done:
+  if (!cached_raw) JSRT_ReadFileResultFree(&fr);
+  (void)ok;
+  return result;
+}
+
 void jsrt_package_json_free(JSRT_PackageJson* pkg) {
   if (!pkg)
     return;

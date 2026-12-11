@@ -134,6 +134,23 @@ char* jsrt_resolve_package_exports(JSContext* ctx, const char* package_dir, cons
   if (!package_json_path)
     return NULL;
 
+  // Fast path: resolve exports straight from raw package.json text without
+  // constructing the full JS object graph. Falls back to the full parser when
+  // the scanner reaches an untrustworthy structure.
+  bool definitive = false;
+  char* export_path = jsrt_exports_scan_fast(ctx, package_json_path, subpath, is_esm, &definitive);
+  if (definitive) {
+    free(package_json_path);
+    if (!export_path) {
+      MODULE_DEBUG_RESOLVER("Lightweight exports scan: definitive no-match");
+      return NULL;
+    }
+    char* full = jsrt_path_join(package_dir, export_path);
+    free(export_path);
+    MODULE_DEBUG_RESOLVER("Resolved exports (fast) to '%s'", full ? full : "NULL");
+    return full;
+  }
+
   JSRT_PackageJson* pkg = jsrt_parse_package_json_file(ctx, package_json_path);
   free(package_json_path);
 
@@ -142,7 +159,7 @@ char* jsrt_resolve_package_exports(JSContext* ctx, const char* package_dir, cons
     return NULL;
   }
 
-  char* export_path = jsrt_package_resolve_exports(pkg, subpath, is_esm);
+  export_path = jsrt_package_resolve_exports(pkg, subpath, is_esm);
   if (!export_path) {
     jsrt_package_json_free(pkg);
     return NULL;

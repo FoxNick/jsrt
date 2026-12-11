@@ -111,6 +111,27 @@ char* jsrt_package_get_main(const JSRT_PackageJson* pkg, bool is_esm);
 char* jsrt_package_resolve_exports(const JSRT_PackageJson* pkg, const char* subpath, bool is_esm);
 
 /**
+ * Lightweight conditional-exports resolver that reads only the raw
+ * package.json text — it never builds the full JS object graph. This avoids a
+ * complete JS_ParseJSON of every package.json just to resolve one subpath.
+ *
+ * Semantics are kept identical to jsrt_package_resolve_exports (condition
+ * order require|import -> node -> default, null/undefined skipped, arrays and
+ * non-string scalars treated as no-match, "." default-key fallback).
+ *
+ * @param ctx        JavaScript context (used for the raw-text cache).
+ * @param json_path  Absolute path to package.json.
+ * @param subpath    Export subpath ("." or "./sub").
+ * @param is_esm     ESM vs CJS condition selection.
+ * @param definitive Set true when the scanner reached a trustworthy answer;
+ *                   false means the caller MUST fall back to full parsing.
+ * @return malloc'd relative export path (caller frees), or NULL. When
+ *         *definitive is true, NULL means "definitively no match".
+ */
+char* jsrt_exports_scan_fast(JSContext* ctx, const char* json_path,
+                             const char* subpath, bool is_esm, bool* definitive);
+
+/**
  * Resolve imports field for a package import
  * @param pkg Package.json structure
  * @param import_name Import name (e.g., "#internal/utils")
