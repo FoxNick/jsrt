@@ -30,3 +30,38 @@ ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
 ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
     return syscall(__NR_pwritev, fd, iov, iovcnt, offset);
 }
+
+/* malloc_trim: glibc-only allocator hint used by quickjs-turbo 0.17 NG
+ * (js_shared_source_unlink_and_free / __JS_EvalInternal). Bionic has no
+ * malloc_trim. The turbo engine calls it purely as a heap-reclaim hint; a
+ * no-op is semantically safe (memory is still freed by free()). Provide a
+ * weak stub so the glibc-built prebuilt libqjs.a links cleanly on Android. */
+#include <stddef.h>
+__attribute__((weak)) int malloc_trim(size_t pad) {
+    (void)pad;
+    return 0;
+}
+
+/* glibc 2.38+ hardened/ISO C23 entry points referenced by glibc-built
+ * prebuilt x86_64 libqjs.a. Android bionic provides only the classic
+ * strtol()/printf() forms. Provide thin compatibility wrappers so an
+ * x86_64 Android emulator build can link. Only compiled for Android. */
+#ifdef __x86_64__
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+long __isoc23_strtol(const char* s, char** end, int base) {
+    return strtol(s, end, base);
+}
+unsigned long long __isoc23_strtoull(const char* s, char** end, int base) {
+    return strtoull(s, end, base);
+}
+int __printf_chk(int flag, const char* fmt, ...) {
+    (void)flag;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vprintf(fmt, ap);
+    va_end(ap);
+    return r;
+}
+#endif

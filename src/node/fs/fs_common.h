@@ -58,8 +58,15 @@ static inline void jsrt_fs_decorate_stats(JSContext* ctx, JSValue stats, const s
   JS_SetPropertyStr(ctx, stats, "ino", JS_NewInt64(ctx, (int64_t)st->st_ino));
   JS_SetPropertyStr(ctx, stats, "nlink", JS_NewInt64(ctx, (int64_t)st->st_nlink));
   JS_SetPropertyStr(ctx, stats, "rdev", JS_NewInt64(ctx, (int64_t)st->st_rdev));
+#if defined(_WIN32) || defined(__MINGW32__)
+  /* MinGW/MSVC struct stat has no st_blksize/st_blocks (BSD extensions).
+   * Node.js on Windows reports 0 for these Stats fields; match that. */
+  JS_SetPropertyStr(ctx, stats, "blksize", JS_NewInt64(ctx, 0));
+  JS_SetPropertyStr(ctx, stats, "blocks", JS_NewInt64(ctx, 0));
+#else
   JS_SetPropertyStr(ctx, stats, "blksize", JS_NewInt64(ctx, (int64_t)st->st_blksize));
   JS_SetPropertyStr(ctx, stats, "blocks", JS_NewInt64(ctx, (int64_t)st->st_blocks));
+#endif
 }
 
 // Basic file I/O operations

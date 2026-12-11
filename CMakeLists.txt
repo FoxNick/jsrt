@@ -808,6 +808,9 @@ if(WIN32)
     if(JSRT_STATIC_OPENSSL)
         # These are already added to OPENSSL_LIBRARIES but ensure they're available
         list(APPEND JSRT_PLATFORM_LIBS ws2_32 crypt32 bcrypt)
+        # BoringSSL (thread_pthread.cc) and libuv on llvm-mingw/UCRT use
+        # winpthreads. Link it explicitly; harmless when provided transitively.
+        list(APPEND JSRT_PLATFORM_LIBS winpthread)
     endif()
 elseif(APPLE)
     # On macOS, dl and m are part of system libraries and don't need explicit linking
@@ -915,7 +918,7 @@ set(JSRT_LIB_FILES
 # provide weak stubs that fall back to syscall on API 21.
 if(ANDROID)
     list(APPEND JSRT_LIB_FILES "${CMAKE_SOURCE_DIR}/src/android_ifaddrs_stub.c")
-    message(STATUS "Android: adding preadv/pwritev weak stubs for API 21")
+    message(STATUS "Android: adding preadv/pwritev + malloc_trim stubs (API 21 / bionic)")
 endif()
 
 set(JSRT_LINK_LIBS

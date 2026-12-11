@@ -1,5 +1,16 @@
 #include "fs_common.h"
 
+/* MinGW/MSVC sys/stat.h lacks the BSD S_IFLNK / S_IFSOCK constants.
+ * Define them with the POSIX/Node.js values so fs.constants stays complete. */
+#if defined(_WIN32) || defined(__MINGW32__)
+#ifndef S_IFLNK
+#define S_IFLNK 0xA000
+#endif
+#ifndef S_IFSOCK
+#define S_IFSOCK 0xC000
+#endif
+#endif
+
 // Forward declarations for async functions (libuv-based in fs_async_core.c)
 extern JSValue js_fs_read_file_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_write_file_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

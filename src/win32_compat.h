@@ -129,5 +129,46 @@ static inline int jsrt_win32_readlink(const char* path, char* buf, size_t bufsiz
 }
 #define readlink jsrt_win32_readlink
 
+/* clock_gettime: UCRT (llvm-mingw) renamed to clock_gettime64 and older
+ * MinGW lacks it entirely. Implement the POSIX clocks via Win32 APIs so the
+ * standard name works everywhere. Guarded so a native implementation wins. */
+#if !defined(JSRT_WIN32_NATIVE_CLOCK_GETTIME)
+#include <time.h>
+#include <windows.h>
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#endif
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+static inline int jsrt_win32_clock_gettime(int clk, struct timespec* tp) {
+  if (!tp) return -1;
+  if (clk == CLOCK_REALTIME) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long hn = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    /* FILETIME: 100ns intervals since 1601-01-01; Unix epoch offset 11644473600s. */
+    unsigned long long unix_hn = hn - 116444736000000000ULL;
+    tp->tv_sec = (long long)(unix_hn / 10000000ULL);
+    tp->tv_nsec = (long)((unix_hn % 10000000ULL) * 100);
+    return 0;
+  }
+  /* CLOCK_MONOTONIC and any other id: QueryPerformanceCounter. */
+  static LARGE_INTEGER freq = {0};
+  static LARGE_INTEGER origin = {0};
+  LARGE_INTEGER now;
+  if (freq.QuadPart == 0) {
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&origin);
+  }
+  QueryPerformanceCounter(&now);
+  long long ticks = now.QuadPart - origin.QuadPart;
+  tp->tv_sec = ticks / freq.QuadPart;
+  tp->tv_nsec = (long)(((ticks % freq.QuadPart) * 1000000000LL) / freq.QuadPart);
+  return 0;
+}
+#define clock_gettime jsrt_win32_clock_gettime
+#endif
+
 #endif /* _WIN32 */
 #endif /* JSRT_WIN32_COMPAT_H */
