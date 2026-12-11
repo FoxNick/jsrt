@@ -1,6 +1,6 @@
 # macOS x86-64 Native Mach-O ASM VM (`MACOS_X86_64`)
 
-The `v0.17.0-turbo.11` macOS x86-64 cohort (V8-v7, `micro56`, and JetStream-17) was freshly measured on real Intel Mac hardware (2026-12-09, `main@6508eee`, [turbo.11/macos-x86_64.md](../../../benchmarks/turbo.11/macos-x86_64.md)). The 8-platform `perf-site` cohort includes this run alongside the other platforms. Historical `v0.17.0-turbo.10`, `v0.17.0-turbo.9`, `v0.17.0-turbo.8`, `v0.17.0-turbo.5`, and `v0.15.1` runs remain dated below.
+The `v0.17.0-turbo.12` macOS x86-64 cohort (V8-v7, `micro56`, and JetStream-17) was freshly measured on real Intel Mac hardware (2026-12-11, `release/v0.17.0-turbo.12@fac9250c`, [turbo.12/macos-x86_64.md](../../../benchmarks/turbo.12/macos-x86_64.md)), alongside the `v0.17.0-turbo.11` 8-platform `perf-site` cohort ([turbo.11/macos-x86_64.md](../../../benchmarks/turbo.11/macos-x86_64.md)). Historical `v0.17.0-turbo.10`, `v0.17.0-turbo.9`, `v0.17.0-turbo.8`, `v0.17.0-turbo.5`, and `v0.15.1` runs remain dated below.
 
 ## Overview
 
@@ -16,6 +16,13 @@ bash vm/tools/x86/macos/build/product-macos.sh build/macos-x86_64 out/sdk-macos-
 - **Apple Clang `indirectbr` codegen mitigation** (`vm/cmake/x86/macos/Interpreter.cmake`, `vm/CMakeLists.txt`): when `quickjs-linux-foundation.c` defines both `JS_LegacyCallInternal` and `JS_CVMResumeInternal` in the same TU, Apple Clang 15's pre-RA early tail duplication expands the shared `indirectbr` block across ~300 opcode blocks, causing `RAGreedy` to emit stack-to-stack copies across every opcode boundary (`21,742` vs `1,352` [`16.1×`] stack-addressing instructions in `_JS_LegacyCallInternal`; `10,310` vs `1,501` [`6.87×`] in `_JS_CVMResumeInternal`). Combined compiler-flag probing enables `-mllvm -tail-dup-indirect-size=4` and `-mllvm -tail-dup-placement-threshold=8` on `qjs_macos_core`, while `Release`/`MinSizeRel` builds enable `-fomit-frame-pointer` on `qjs-core`/`qjs` (preserving frame pointers in `Debug` and `RelWithDebInfo`).
 
 ## Verification & Benchmarks
+
+### `v0.17.0-turbo.12` Cohort (2026-12-11, `release/v0.17.0-turbo.12@fac9250c`, Apple Clang 15.0, Darwin 22.6.0, Core i5-7360U)
+
+- Full 6-engine same-host cohort via [`vm/tools/x86/macos/bench_macos.py`](../../../../tools/x86/macos/bench_macos.py) ([turbo.12/macos-x86_64.md](../../../benchmarks/turbo.12/macos-x86_64.md) · [macos-x86_64.json](../../../benchmarks/turbo.12/macos-x86_64.json), `MacBookPro14,1`, Core i5-7360U, serial under `caffeinate -ims` with Darwin `THREAD_AFFINITY_POLICY` tag 1, alternating forward/reverse blocks):
+  - **V8-v7** (4 blocks): **`2,093.3`** (`density 2,104.3`; **`+0.51%`** vs same-session `v0.17.0-turbo.11` `2,082.8`, winning `6/8` subtests including `Crypto +3.14%`, `Splay +1.58%`, `RegExp +0.72%`, `RayTrace +0.43%`; `95.2%` of Node `v26.4.0 --jitless` `2,198.3` at `2.09×` lower peak RSS [`188.8` vs `393.7 MiB`]; `2.04×` stock NG `1,026.7` [`8/8`]; `1.75×` Bellard `1,198.4` [`8/8`]).
+  - **JetStream-17** (102/102 exact compat checks + 2 bench blocks): **`148.54 ms`** (`density 149.35 ms`; **`-0.76%`** vs `v0.17.0-turbo.11` `149.68 ms` [`10/17` wins]; `1.75×` stock NG `260.13 ms` [`17/17` sweep]; `1.59×` Bellard `235.54 ms` [`17/17` sweep]; `82.0%` of Node `v26.4.0 --jitless` `121.76 ms` [`4/17` wins: `crypto`, `bigint-noble-ed25519`, `lazy-collections`, `js-tokens`] at `6.83×` lower median peak RSS [`10.72` vs `73.24 MiB`, below both stock NG `11.57 MiB` and Bellard `11.39 MiB`]).
+  - **`micro56`** (6 blocks): **`44.28 ns/op`** (`sort_bench 0.790`, `density 44.29 ns/op`; **`-0.65%`** vs `v0.17.0-turbo.11` `44.57 ns/op` [`29/56` cases]; `97.4%` of Node `43.13 ns/op`, `1.76×` stock NG `78.03`, `1.65×` Bellard `72.89`).
 
 ### `v0.17.0-turbo.11` Refresh (2026-12-09, `main@6508eee`, Apple Clang 15.0, Darwin 22.6.0, Core i5-7360U)
 
