@@ -8,6 +8,7 @@
 #include "../util/module_debug.h"
 #include "../util/module_errors.h"
 #include "module_cache.h"
+#include "../resolver/package_json.h"
 
 /**
  * Create a new module loader instance
@@ -38,6 +39,9 @@ JSRT_ModuleLoader* jsrt_module_loader_create(JSContext* ctx) {
     js_free(ctx, loader);
     return NULL;
   }
+
+  // package.json type lookup cache (freed with the loader)
+  loader->pkg_type_cache = jsrt_pkg_type_cache_create();
 
   // Initialize configuration with defaults
   loader->enable_cache = 1;
@@ -98,6 +102,12 @@ void jsrt_module_loader_free(JSRT_ModuleLoader* loader) {
   // if (loader->detector) {
   //   jsrt_module_detector_free(loader->detector);
   // }
+
+  // Free package.json type cache
+  if (loader->pkg_type_cache) {
+    jsrt_pkg_type_cache_free(loader->pkg_type_cache);
+    loader->pkg_type_cache = NULL;
+  }
 
   // Free the loader itself
   js_free(ctx, loader);

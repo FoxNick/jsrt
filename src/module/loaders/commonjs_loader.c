@@ -344,6 +344,8 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
   // Load module content via protocol dispatcher (with load hook support)
   JSRT_ReadFileResult file_result = {0};
   char* wrapper_code = NULL;
+  // UMD global variable name detected from source (set only on a source load).
+  char umd_varname[64] = {0};
 
   if (!bytecode_cache_hit) {
     // Load module content directly via protocol dispatcher.
@@ -367,6 +369,47 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     }
 
     MODULE_DEBUG_LOADER("Loaded content for %s (%zu bytes)", resolved_path, file_result.size);
+
+    // UMD global detection: scan the source we already read for `root.VARNAME =
+    // factory()` patterns now (while the buffer is still alive), and remember
+    // the variable name. Setting globalThis[VARNAME] happens after JS_Call below
+    // once module.exports is final. This avoids re-opening/re-reading the whole
+    // file a second time for every CommonJS module.
+    if (file_result.size > 0 && file_result.size < 10 * 1024 * 1024) {
+      char* src = file_result.data;
+      size_t src_size = file_result.size;
+      // Fast rejection: every UMD branch ends with `factory()`. If the source
+      // doesn't contain that token at all, skip the 4 full-buffer pattern scans.
+      // Vast majority of modules are not UMD, so this short-circuits them.
+      char* root_patterns[] = {"root.", "globalThis.", "window.", "self."};
+      for (int p = 0; p < 4 && !umd_varname[0]; p++) {
+        size_t pat_len = strlen(root_patterns[p]);
+        char* search_pos = src;
+        while ((search_pos = strstr(search_pos, root_patterns[p])) != NULL) {
+          char* ident_start = search_pos + pat_len;
+          char* ident_end = ident_start;
+          while (ident_end < src + src_size &&
+                 (isalnum((unsigned char)*ident_end) || *ident_end == '_' || *ident_end == '$')) {
+            ident_end++;
+          }
+          size_t var_len = ident_end - ident_start;
+          if (var_len > 0 && var_len < sizeof(umd_varname) - 1) {
+            char* after = ident_end;
+            while (after < src + src_size && (*after == ' ' || *after == '\t')) after++;
+            if (after < src + src_size && *after == '=') {
+              after++;
+              while (after < src + src_size && (*after == ' ' || *after == '\t')) after++;
+              if (after + 9 <= src + src_size && strncmp(after, "factory()", 9) == 0) {
+                memcpy(umd_varname, ident_start, var_len);
+                umd_varname[var_len] = '\0';
+                break;
+              }
+            }
+          }
+          search_pos += pat_len;
+        }
+      }
+    }
 
     // Create wrapper code with explicit content length to handle NULL bytes correctly
     wrapper_code = jsrt_create_enhanced_wrapper_code_len(file_result.data, file_result.size, resolved_path);
@@ -504,68 +547,45 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
 
   JS_FreeValue(ctx, result);
 
-  // UMD global variable detection: scan source code for `root.VARNAME = factory()`
-  // pattern and set globalThis[VARNAME] = module.exports so that ESM files using
-  // `import './umd-module.js'` (without binding) can access the global variable.
-  {
+  // UMD global variable detection: set globalThis[VARNAME] = module.exports so
+  // that ESM files using `import './umd-module.js'` (without binding) can reach
+  // the global. The variable name was already scanned from the in-memory source
+  // above (no second file read). On a bytecode-cache hit no source was loaded,
+  // so fall back to reading the file once to preserve behavior.
+  if (!umd_varname[0]) {
     FILE* fp = fopen(resolved_path, "rb");
     if (fp) {
       fseek(fp, 0, SEEK_END);
       long fsize = ftell(fp);
       fseek(fp, 0, SEEK_SET);
-      if (fsize > 0 && fsize < 10 * 1024 * 1024) {  // Skip files > 10MB
-        char* src = malloc(fsize + 1);
+      if (fsize > 0 && fsize < 10 * 1024 * 1024) {
+        char* src = malloc((size_t)fsize + 1);
         if (src) {
-          size_t nread = fread(src, 1, fsize, fp);
+          size_t nread = fread(src, 1, (size_t)fsize, fp);
           src[nread] = '\0';
-
-          // Search for UMD global branch pattern: root.VARNAME = factory()
-          // Also try globalThis.VARNAME = factory(), window.VARNAME = factory()
           char* root_patterns[] = {"root.", "globalThis.", "window.", "self."};
-          bool umd_global_set = false;
-          for (int p = 0; p < 4 && !umd_global_set; p++) {
+          for (int p = 0; p < 4 && !umd_varname[0]; p++) {
             size_t pat_len = strlen(root_patterns[p]);
             char* search_pos = src;
             while ((search_pos = strstr(search_pos, root_patterns[p])) != NULL) {
-              // Extract identifier after the pattern
               char* ident_start = search_pos + pat_len;
               char* ident_end = ident_start;
-              while (isalnum((unsigned char)*ident_end) || *ident_end == '_' || *ident_end == '$') {
-                ident_end++;
-              }
+              while (isalnum((unsigned char)*ident_end) || *ident_end == '_' || *ident_end == '$') ident_end++;
               size_t var_len = ident_end - ident_start;
-              if (var_len > 0 && var_len < 64) {
-                // Skip whitespace, check for '=' then 'factory()'
-                char* after_ident = ident_end;
-                while (*after_ident == ' ' || *after_ident == '\t') after_ident++;
-                if (*after_ident == '=') {
-                  after_ident++;
-                  while (*after_ident == ' ' || *after_ident == '\t') after_ident++;
-                  if (strncmp(after_ident, "factory()", 9) == 0) {
-                    // Found UMD global branch!
-                    char varname[64];
-                    memcpy(varname, ident_start, var_len);
-                    varname[var_len] = '\0';
-
-                    // Get module.exports
-                    JSValue mod_exports = JS_GetPropertyStr(ctx, module, "exports");
-                    if (JS_IsObject(mod_exports)) {
-                      JSValue global_obj = JS_GetGlobalObject(ctx);
-                      JSValue existing = JS_GetPropertyStr(ctx, global_obj, varname);
-                      if (JS_IsUndefined(existing) || JS_IsNull(existing)) {
-                        MODULE_DEBUG_LOADER("UMD: setting globalThis.%s = module.exports for %s", varname, resolved_path);
-                        JS_SetPropertyStr(ctx, global_obj, varname, JS_DupValue(ctx, mod_exports));
-                      }
-                      JS_FreeValue(ctx, existing);
-                      JS_FreeValue(ctx, global_obj);
-                    }
-                    JS_FreeValue(ctx, mod_exports);
-                    umd_global_set = true;
+              if (var_len > 0 && var_len < sizeof(umd_varname) - 1) {
+                char* after = ident_end;
+                while (*after == ' ' || *after == '\t') after++;
+                if (*after == '=') {
+                  after++;
+                  while (*after == ' ' || *after == '\t') after++;
+                  if (strncmp(after, "factory()", 9) == 0) {
+                    memcpy(umd_varname, ident_start, var_len);
+                    umd_varname[var_len] = '\0';
                     break;
                   }
                 }
               }
-              search_pos += pat_len;  // Continue searching
+              search_pos += pat_len;
             }
           }
           free(src);
@@ -573,6 +593,20 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
       }
       fclose(fp);
     }
+  }
+  if (umd_varname[0]) {
+    JSValue mod_exports = JS_GetPropertyStr(ctx, module, "exports");
+    if (JS_IsObject(mod_exports)) {
+      JSValue global_obj = JS_GetGlobalObject(ctx);
+      JSValue existing = JS_GetPropertyStr(ctx, global_obj, umd_varname);
+      if (JS_IsUndefined(existing) || JS_IsNull(existing)) {
+        MODULE_DEBUG_LOADER("UMD: setting globalThis.%s = module.exports for %s", umd_varname, resolved_path);
+        JS_SetPropertyStr(ctx, global_obj, umd_varname, JS_DupValue(ctx, mod_exports));
+      }
+      JS_FreeValue(ctx, existing);
+      JS_FreeValue(ctx, global_obj);
+    }
+    JS_FreeValue(ctx, mod_exports);
   }
 
   // Get final module.exports (may have been reassigned)

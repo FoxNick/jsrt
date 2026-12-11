@@ -6,11 +6,141 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
+#endif
+#endif
 
+#include "../../runtime.h"          // JSRT_Runtime -> module_loader
+#include "../core/module_context.h" // JSRT_ModuleLoader definition
 #include "../../util/file.h"
 #include "../../util/json.h"
 #include "../util/module_debug.h"
 #include "path_util.h"
+
+// ---------------------------------------------------------------------------
+// package.json "type" lookup cache
+//
+// Format detection walks up the directory tree to find the nearest
+// package.json for EVERY module. In a typical Node project all files under
+// the same directory resolve to the same package.json, so caching the
+// (starting directory -> type) result avoids repeated stat + file read + JSON
+// parse on the load hot path. Entries are plain C strings (no JSValue), so
+// they are safe to keep alongside the module loader (freed with it) and never
+// dangle across runtimes.
+// ---------------------------------------------------------------------------
+typedef struct JSRT_PkgTypeEntry {
+  char* dir;      // starting directory (cache key)
+  char* type;     // strdup of "module"/"commonjs", or NULL if none/unknown
+  bool found;     // whether lookup was performed (distinguishes cached-NULL)
+  struct JSRT_PkgTypeEntry* next;
+} JSRT_PkgTypeEntry;
+
+typedef struct JSRT_PkgRawEntry {
+  char* path;     // package.json path (cache key)
+  char* text;     // raw JSON text (NUL-terminated copy)
+  struct JSRT_PkgRawEntry* next;
+} JSRT_PkgRawEntry;
+
+struct JSRT_PkgTypeCache {
+  struct JSRT_PkgTypeEntry* head;
+  struct JSRT_PkgRawEntry* raw_head;  // cache of raw package.json text
+};
+
+JSRT_PkgTypeCache* jsrt_pkg_type_cache_create(void) {
+  JSRT_PkgTypeCache* c = (JSRT_PkgTypeCache*)calloc(1, sizeof(JSRT_PkgTypeCache));
+  return c;
+}
+
+void jsrt_pkg_type_cache_free(JSRT_PkgTypeCache* c) {
+  if (!c) return;
+  JSRT_PkgTypeEntry* e = c->head;
+  while (e) {
+    JSRT_PkgTypeEntry* next = e->next;
+    free(e->dir);
+    free(e->type);
+    free(e);
+    e = next;
+  }
+  JSRT_PkgRawEntry* r = c->raw_head;
+  while (r) {
+    JSRT_PkgRawEntry* next = r->next;
+    free(r->path);
+    free(r->text);
+    free(r);
+    r = next;
+  }
+  free(c);
+}
+
+// Raw package.json text cache: avoids repeated stat+fopen+fseek+ftell+fread
+// for the same package.json (exports + main + type may each request it).
+const char* jsrt_pkg_cache_get_raw(JSRT_PkgTypeCache* c, const char* path) {
+  if (!c || !path) return NULL;
+  for (JSRT_PkgRawEntry* r = c->raw_head; r; r = r->next) {
+    if (strcmp(r->path, path) == 0) return r->text;
+  }
+  return NULL;
+}
+
+void jsrt_pkg_cache_put_raw(JSRT_PkgTypeCache* c, const char* path, const char* text) {
+  if (!c || !path || !text) return;
+  // Update existing entry if present.
+  for (JSRT_PkgRawEntry* r = c->raw_head; r; r = r->next) {
+    if (strcmp(r->path, path) == 0) {
+      free(r->text);
+      r->text = strdup(text);
+      return;
+    }
+  }
+  JSRT_PkgRawEntry* r = (JSRT_PkgRawEntry*)calloc(1, sizeof(JSRT_PkgRawEntry));
+  if (!r) return;
+  r->path = strdup(path);
+  r->text = strdup(text);
+  r->next = c->raw_head;
+  c->raw_head = r;
+}
+
+// Get the package cache attached to the current context's loader (may be NULL).
+static JSRT_PkgTypeCache* jsrt_pkg_cache_from_ctx(JSContext* ctx) {
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  return (rt && rt->module_loader) ? rt->module_loader->pkg_type_cache : NULL;
+}
+
+// Look up cached type for a directory. Returns true on hit (including a
+// cached "no type" result, where *type is set to NULL).
+bool jsrt_pkg_type_cache_get(JSRT_PkgTypeCache* c, const char* dir, char** type) {
+  if (!c || !dir) return false;
+  for (JSRT_PkgTypeEntry* e = c->head; e; e = e->next) {
+    if (strcmp(e->dir, dir) == 0) {
+      *type = e->type;  // may be NULL
+      return true;
+    }
+  }
+  return false;
+}
+
+void jsrt_pkg_type_cache_put(JSRT_PkgTypeCache* c, const char* dir, const char* type) {
+  if (!c || !dir) return;
+  // Avoid duplicates (shouldn't happen, but keep it correct).
+  for (JSRT_PkgTypeEntry* e = c->head; e; e = e->next) {
+    if (strcmp(e->dir, dir) == 0) {
+      free(e->type);
+      e->type = type ? strdup(type) : NULL;
+      e->found = true;
+      return;
+    }
+  }
+  JSRT_PkgTypeEntry* e = (JSRT_PkgTypeEntry*)calloc(1, sizeof(JSRT_PkgTypeEntry));
+  if (!e) return;
+  e->dir = strdup(dir);
+  e->type = type ? strdup(type) : NULL;
+  e->found = true;
+  e->next = c->head;
+  c->head = e;
+}
 
 // Helper to get string property from JSON object
 static char* get_string_property(JSContext* ctx, JSValue obj, const char* prop_name) {
@@ -44,17 +174,30 @@ JSRT_PackageJson* jsrt_parse_package_json_file(JSContext* ctx, const char* json_
 
   MODULE_DEBUG_RESOLVER("Parsing package.json from '%s'", json_path);
 
-  // Read file
-  JSRT_ReadFileResult file_result = JSRT_ReadFile(json_path);
-  if (file_result.error != JSRT_READ_FILE_OK) {
-    MODULE_DEBUG_RESOLVER("Failed to read package.json: %s", JSRT_ReadFileErrorToString(file_result.error));
-    JSRT_ReadFileResultFree(&file_result);
-    return NULL;
+  // Fast path: reuse raw package.json text cached earlier in this runtime.
+  // The same package.json is requested by exports/main/type resolution for
+  // every module in a package; the file I/O dominates load time.
+  JSRT_PkgTypeCache* pkg_cache = jsrt_pkg_cache_from_ctx(ctx);
+  const char* cached_raw = pkg_cache ? jsrt_pkg_cache_get_raw(pkg_cache, json_path) : NULL;
+
+  const char* json_text = NULL;
+  JSRT_ReadFileResult file_result = {0};
+  if (cached_raw) {
+    json_text = cached_raw;
+  } else {
+    file_result = JSRT_ReadFile(json_path);
+    if (file_result.error != JSRT_READ_FILE_OK) {
+      MODULE_DEBUG_RESOLVER("Failed to read package.json: %s", JSRT_ReadFileErrorToString(file_result.error));
+      JSRT_ReadFileResultFree(&file_result);
+      return NULL;
+    }
+    json_text = file_result.data;
+    if (pkg_cache) jsrt_pkg_cache_put_raw(pkg_cache, json_path, json_text);
   }
 
-  // Parse JSON
-  JSValue json_obj = JSRT_ParseJSON(ctx, file_result.data);
-  JSRT_ReadFileResultFree(&file_result);
+  // Parse JSON (from cached text or freshly read buffer)
+  JSValue json_obj = JSRT_ParseJSON(ctx, json_text);
+  if (!cached_raw) JSRT_ReadFileResultFree(&file_result);
 
   if (JS_IsNull(json_obj) || JS_IsException(json_obj)) {
     MODULE_DEBUG_RESOLVER("Failed to parse package.json as JSON");
@@ -124,19 +267,20 @@ JSRT_PackageJson* jsrt_parse_package_json(JSContext* ctx, const char* dir_path) 
     if (!json_path)
       break;
 
-    // Check if package.json exists
-    JSRT_ReadFileResult test_result = JSRT_ReadFile(json_path);
-    if (test_result.error == JSRT_READ_FILE_OK) {
-      JSRT_ReadFileResultFree(&test_result);
+    // Lightweight existence check. The old code used JSRT_ReadFile() here,
+    // which did stat + fopen + fseek + ftell + malloc + fread just to test
+    // existence, then jsrt_parse_package_json_file() read the SAME file again.
+    // A stat() is all we need; the real read+parse happens once below.
+    struct stat st;
+    if (stat(json_path, &st) == 0 && S_ISREG(st.st_mode)) {
       MODULE_DEBUG_RESOLVER("Found package.json at '%s'", json_path);
 
-      // Parse it
+      // Parse it (single read)
       result = jsrt_parse_package_json_file(ctx, json_path);
       free(json_path);
       break;
     }
 
-    JSRT_ReadFileResultFree(&test_result);
     free(json_path);
 
     // Move up one directory

@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+typedef struct JSRT_PkgTypeCache JSRT_PkgTypeCache;
+
 /**
  * Parsed package.json structure
  */
@@ -51,6 +53,15 @@ JSRT_PackageJson* jsrt_parse_package_json_file(JSContext* ctx, const char* json_
  * @param pkg Package.json to free
  */
 void jsrt_package_json_free(JSRT_PackageJson* pkg);
+
+/**
+ * package.json "type" lookup cache (plain C strings, no JSValue).
+ * Attached to the module loader and freed with it.
+ */
+JSRT_PkgTypeCache* jsrt_pkg_type_cache_create(void);
+void jsrt_pkg_type_cache_free(JSRT_PkgTypeCache* cache);
+bool jsrt_pkg_type_cache_get(JSRT_PkgTypeCache* cache, const char* dir, char** type);
+void jsrt_pkg_type_cache_put(JSRT_PkgTypeCache* cache, const char* dir, const char* type);
 
 /**
  * Check if package is ES module (type === "module")

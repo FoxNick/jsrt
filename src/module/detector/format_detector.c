@@ -5,6 +5,8 @@
 #include "format_detector.h"
 #include <stdlib.h>
 #include <string.h>
+#include "../../runtime.h"  // JSRT_Runtime (for module_loader / pkg_type_cache)
+#include "../core/module_context.h"  // JSRT_ModuleLoader definition
 #include "../resolver/package_json.h"
 #include "../util/module_debug.h"
 #include "../util/module_errors.h"
@@ -140,19 +142,39 @@ JSRT_ModuleFormat jsrt_detect_format_by_package(JSContext* ctx, const char* path
 
   MODULE_DEBUG_DETECTOR("Looking for package.json from: %s", dir_path);
 
-  // Parse package.json (walks up tree automatically)
-  JSRT_PackageJson* pkg = jsrt_parse_package_json(ctx, dir_path);
-  free(dir_path);
+  // Fast path: cached (starting dir -> package.json type). Format detection
+  // runs for EVERY module; without this cache each one re-walks up the tree
+  // and re-reads/re-parses the same package.json.
+  JSRT_PkgTypeCache* type_cache = NULL;
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  if (rt && rt->module_loader) {
+    type_cache = rt->module_loader->pkg_type_cache;
+  }
 
-  if (!pkg) {
-    MODULE_DEBUG_DETECTOR("No package.json found for: %s", path);
+  char* cached_type = NULL;
+  if (type_cache && jsrt_pkg_type_cache_get(type_cache, dir_path, &cached_type)) {
+    free(dir_path);
+    if (!cached_type) {
+      MODULE_DEBUG_DETECTOR("package.json type: (cached none) -> UNKNOWN");
+      return JSRT_MODULE_FORMAT_UNKNOWN;
+    }
+    if (strcmp(cached_type, "module") == 0) return JSRT_MODULE_FORMAT_ESM;
+    if (strcmp(cached_type, "commonjs") == 0) return JSRT_MODULE_FORMAT_COMMONJS;
     return JSRT_MODULE_FORMAT_UNKNOWN;
   }
 
+  // Cache miss: parse package.json (walks up tree automatically).
+  JSRT_PackageJson* pkg = jsrt_parse_package_json(ctx, dir_path);
+
+  // Store the result keyed by the original directory BEFORE freeing dir_path.
+  if (type_cache) {
+    jsrt_pkg_type_cache_put(type_cache, dir_path, pkg ? pkg->type : NULL);
+  }
+  free(dir_path);
+
   // Check type field
   JSRT_ModuleFormat format = JSRT_MODULE_FORMAT_UNKNOWN;
-
-  if (pkg->type) {
+  if (pkg && pkg->type) {
     if (strcmp(pkg->type, "module") == 0) {
       MODULE_DEBUG_DETECTOR("package.json type: module -> ESM");
       format = JSRT_MODULE_FORMAT_ESM;
@@ -166,7 +188,7 @@ JSRT_ModuleFormat jsrt_detect_format_by_package(JSContext* ctx, const char* path
     MODULE_DEBUG_DETECTOR("package.json has no type field");
   }
 
-  jsrt_package_json_free(pkg);
+  if (pkg) jsrt_package_json_free(pkg);
   return format;
 }
 

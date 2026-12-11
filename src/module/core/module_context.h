@@ -14,6 +14,7 @@
 typedef struct JSRT_ModuleCache JSRT_ModuleCache;
 typedef struct JSRT_ModuleResolver JSRT_ModuleResolver;
 typedef struct JSRT_ModuleDetector JSRT_ModuleDetector;
+typedef struct JSRT_PkgTypeCache JSRT_PkgTypeCache;
 
 typedef enum {
   JSRT_MODULE_REQUEST_ESM = 0,
@@ -35,6 +36,11 @@ typedef struct JSRT_ModuleLoader {
   JSRT_ModuleCache* cache;        // Module cache
   JSRT_ModuleResolver* resolver;  // Module resolver (Phase 2)
   JSRT_ModuleDetector* detector;  // Type detector (Phase 3)
+
+  // Cached "nearest package.json type" lookups. Keyed by starting directory,
+  // avoids re-walking up the tree and re-reading the same package.json for
+  // every module's format detection.
+  JSRT_PkgTypeCache* pkg_type_cache;
 
   JSRT_ModuleRequestType current_request_type;
 
