@@ -163,32 +163,59 @@ JSRT_ModuleFormat jsrt_detect_format_by_package(JSContext* ctx, const char* path
     return JSRT_MODULE_FORMAT_UNKNOWN;
   }
 
-  // Cache miss: parse package.json (walks up tree automatically).
-  JSRT_PackageJson* pkg = jsrt_parse_package_json(ctx, dir_path);
+  // Cache miss: lightweight scan of just the top-level "type" field. This
+  // avoids building the entire JSON object (exports/imports maps can be large)
+  // when all format detection needs is one string. Fall back to the full
+  // parser if the scanner cannot trust the structure.
+  char* scanned_type = NULL;
+  bool json_found = false;
+  bool scanned = jsrt_pkg_scan_type(ctx, dir_path, &json_found, &scanned_type);
+
+  const char* type_value = NULL;
+  char* owned_type = NULL;  // from the full-parse fallback (pkg->type)
+
+  if (scanned) {
+    type_value = scanned_type;  // may be NULL (no type field) - still definitive
+    MODULE_DEBUG_DETECTOR("package.json type (fast scan): %s", type_value ? type_value : "(none)");
+  } else {
+    // Fallback: full parse (rare - unusual JSON structure).
+    JSRT_PackageJson* pkg = jsrt_parse_package_json(ctx, dir_path);
+    if (pkg) {
+      owned_type = pkg->type;         // transfer ownership of the strdup'd string
+      pkg->type = NULL;               // prevent double free in jsrt_package_json_free
+      type_value = owned_type;
+      json_found = true;
+      jsrt_package_json_free(pkg);
+    }
+    MODULE_DEBUG_DETECTOR("package.json type (full parse): %s", type_value ? type_value : "(none)");
+  }
 
   // Store the result keyed by the original directory BEFORE freeing dir_path.
-  if (type_cache) {
-    jsrt_pkg_type_cache_put(type_cache, dir_path, pkg ? pkg->type : NULL);
+  // Cache both "found with type", "found without type" (NULL) and "not found"
+  // (also NULL) so repeated lookups never re-walk the directory tree. Only
+  // skip caching on a structural scan failure that fell back and still failed.
+  if (type_cache && (json_found || scanned)) {
+    jsrt_pkg_type_cache_put(type_cache, dir_path, type_value);
   }
   free(dir_path);
 
-  // Check type field
   JSRT_ModuleFormat format = JSRT_MODULE_FORMAT_UNKNOWN;
-  if (pkg && pkg->type) {
-    if (strcmp(pkg->type, "module") == 0) {
+  if (type_value) {
+    if (strcmp(type_value, "module") == 0) {
       MODULE_DEBUG_DETECTOR("package.json type: module -> ESM");
       format = JSRT_MODULE_FORMAT_ESM;
-    } else if (strcmp(pkg->type, "commonjs") == 0) {
+    } else if (strcmp(type_value, "commonjs") == 0) {
       MODULE_DEBUG_DETECTOR("package.json type: commonjs -> CommonJS");
       format = JSRT_MODULE_FORMAT_COMMONJS;
     } else {
-      MODULE_DEBUG_DETECTOR("package.json type: unknown value '%s'", pkg->type);
+      MODULE_DEBUG_DETECTOR("package.json type: unknown value '%s'", type_value);
     }
   } else {
     MODULE_DEBUG_DETECTOR("package.json has no type field");
   }
 
-  if (pkg) jsrt_package_json_free(pkg);
+  free(scanned_type);
+  free(owned_type);
   return format;
 }
 

@@ -64,6 +64,26 @@ bool jsrt_pkg_type_cache_get(JSRT_PkgTypeCache* cache, const char* dir, char** t
 void jsrt_pkg_type_cache_put(JSRT_PkgTypeCache* cache, const char* dir, const char* type);
 
 /**
+ * Lightweight "type" field scan (no full JSON parse).
+ *
+ * Format detection only needs the top-level "type" string, but the generic
+ * jsrt_parse_package_json() builds the entire JSON object (including large
+ * exports/imports maps) just to read one field. This scanner walks the top
+ * level of the JSON text with a depth counter, skipping nested objects and
+ * arrays without allocating JSValues. On any malformed/unusual structure it
+ * returns false so the caller can fall back to the full parser.
+ *
+ * @param ctx        JavaScript context (used only for the raw-text cache)
+ * @param dir_path   Directory to start searching upward for package.json
+ * @param json_found Set to true if a package.json file was located
+ * @param out_type   Set to a malloc'd "module"/"commonjs"/other string, or NULL
+ *                   if the type field is absent/not a string. Caller must free.
+ * @return true if the lightweight scan produced a trustworthy result. When
+ *         false, the caller should fall back to jsrt_parse_package_json().
+ */
+bool jsrt_pkg_scan_type(JSContext* ctx, const char* dir_path, bool* json_found, char** out_type);
+
+/**
  * Check if package is ES module (type === "module")
  * @param pkg Package.json structure
  * @return true if ES module, false if CommonJS or unknown

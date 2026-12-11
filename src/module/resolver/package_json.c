@@ -303,6 +303,228 @@ JSRT_PackageJson* jsrt_parse_package_json(JSContext* ctx, const char* dir_path) 
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Lightweight top-level JSON string-field scanner.
+//
+// Reads one top-level string field (e.g. "type") without building a JS object.
+// The scanner walks the top object level, and for each value it skips the whole
+// value: strings are scanned with escape awareness, while nested objects and
+// arrays are skipped with a brace/bracket depth counter (and their inner
+// strings are still escape-scanned so a `}` inside a string cannot fool it).
+//
+// Returns true only when the input is a well-formed top-level object and the
+// scan reached a definitive answer. `found_value` distinguishes "key present
+// with a string value" from "no such key / key not a string". On any structural
+// surprise it returns false so callers fall back to the full JSON parser.
+// ---------------------------------------------------------------------------
+static bool skip_json_string(const char* s, size_t len, size_t* pos) {
+  // *pos points at the opening '"'. Advance past the closing '"'.
+  size_t i = *pos;
+  if (i >= len || s[i] != '"') return false;
+  i++;
+  while (i < len) {
+    char c = s[i];
+    if (c == '\\') {
+      i += 2;  // skip escaped char (incl. \" and \\)
+      continue;
+    }
+    if (c == '"') {
+      *pos = i + 1;
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+static void skip_json_ws(const char* s, size_t len, size_t* pos) {
+  while (*pos < len) {
+    char c = s[*pos];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') (*pos)++;
+    else break;
+  }
+}
+
+// Skip one JSON value starting at *pos. Handles strings, objects, arrays,
+// and primitive tokens (numbers/true/false/null) terminated by , } ] or ws.
+static bool skip_json_value(const char* s, size_t len, size_t* pos) {
+  skip_json_ws(s, len, pos);
+  if (*pos >= len) return false;
+  char c = s[*pos];
+  if (c == '"') return skip_json_string(s, len, pos);
+  if (c == '{' || c == '[') {
+    char open = c, close = (c == '{') ? '}' : ']';
+    int depth = 0;
+    size_t i = *pos;
+    while (i < len) {
+      char ch = s[i];
+      if (ch == '"') {
+        size_t tmp = i;
+        if (!skip_json_string(s, len, &tmp)) return false;
+        i = tmp;
+        continue;
+      }
+      if (ch == open) depth++;
+      else if (ch == close) {
+        depth--;
+        if (depth == 0) {
+          *pos = i + 1;
+          return true;
+        }
+      }
+      i++;
+    }
+    return false;
+  }
+  // primitive: advance until a structural delimiter
+  size_t i = *pos;
+  while (i < len) {
+    char ch = s[i];
+    if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') break;
+    i++;
+  }
+  *pos = i;
+  return true;
+}
+
+// Scan the top-level object for a string field with the given key.
+// Returns true with a definitive answer; sets *found and *out accordingly.
+static bool scan_top_string_field(const char* json, size_t len, const char* key,
+                                  bool* found, char** out) {
+  *found = false;
+  *out = NULL;
+  size_t pos = 0;
+  skip_json_ws(json, len, &pos);
+  if (pos >= len || json[pos] != '{') return false;  // not a top-level object
+  pos++;
+  size_t key_len = strlen(key);
+
+  for (;;) {
+    skip_json_ws(json, len, &pos);
+    if (pos >= len) return false;
+    if (json[pos] == '}') return true;  // ended object, key not found -> definitive
+    if (json[pos] != '"') return false; // unexpected token -> fall back
+    size_t ks = pos;
+    if (!skip_json_string(json, len, &pos)) return false;
+    // skip_json_string left pos just past the closing quote, which sits at
+    // pos-1. The key text spans [ks+1, pos-2] inclusive, so its length is
+    // (pos-1) - (ks+1) = pos - ks - 2. (type/main keys have no escapes.)
+    size_t key_text_len = (pos - 1) - (ks + 1);
+    bool key_match = (key_text_len == key_len) &&
+                     (memcmp(json + ks + 1, key, key_len) == 0);
+    skip_json_ws(json, len, &pos);
+    if (pos >= len || json[pos] != ':') return false;
+    pos++;
+    skip_json_ws(json, len, &pos);
+
+    if (key_match && pos < len && json[pos] == '"') {
+      // Extract this string value (decode simple escapes).
+      size_t vs = pos;
+      if (!skip_json_string(json, len, &pos)) return false;
+      // closing quote at pos-1; content spans [vs+1, pos-2], length pos-vs-2.
+      size_t vlen = (pos - 1) - (vs + 1);
+      char* val = (char*)malloc(vlen + 1);
+      if (!val) return false;
+      // For "type"/"main" values, escapes are extremely rare; copy bytes and
+      // handle the common backslash escapes for correctness.
+      size_t o = 0;
+      for (size_t i = vs + 1; i + 1 <= pos - 1 && o < vlen; i++) {
+        char ch = json[i];
+        if (ch == '\\' && i + 1 < pos - 1) {
+          char n = json[++i];
+          switch (n) {
+            case 'n': val[o++] = '\n'; break;
+            case 'r': val[o++] = '\r'; break;
+            case 't': val[o++] = '\t'; break;
+            case '"': val[o++] = '"'; break;
+            case '\\': val[o++] = '\\'; break;
+            case '/': val[o++] = '/'; break;
+            default: val[o++] = n; break;  // \uXXXX kept as 'uXXXX' proxy; type never uses it
+          }
+        } else {
+          val[o++] = ch;
+        }
+      }
+      val[o] = '\0';
+      *found = true;
+      *out = val;
+      return true;
+    }
+
+    // Skip this value (could be nested exports/imports object).
+    if (!skip_json_value(json, len, &pos)) return false;
+    skip_json_ws(json, len, &pos);
+    if (pos < len && json[pos] == ',') {
+      pos++;
+      continue;
+    }
+    if (pos < len && json[pos] == '}') return true;  // key absent -> definitive
+    return false;
+  }
+}
+
+bool jsrt_pkg_scan_type(JSContext* ctx, const char* dir_path, bool* json_found, char** out_type) {
+  *json_found = false;
+  *out_type = NULL;
+  if (!ctx || !dir_path) return false;
+
+  // Walk up the directory tree for the nearest package.json (same semantics
+  // as jsrt_parse_package_json), reusing the raw-text cache.
+  JSRT_PkgTypeCache* pkg_cache = jsrt_pkg_cache_from_ctx(ctx);
+  char* current_dir = strdup(dir_path);
+  if (!current_dir) return false;
+
+  bool ok = false;
+  while (current_dir && strlen(current_dir) > 1) {
+    char* json_path = jsrt_path_join(current_dir, "package.json");
+    if (!json_path) break;
+
+    struct stat st;
+    bool exists = (stat(json_path, &st) == 0 && S_ISREG(st.st_mode));
+    if (exists) {
+      const char* cached_raw = pkg_cache ? jsrt_pkg_cache_get_raw(pkg_cache, json_path) : NULL;
+      JSRT_ReadFileResult fr = {0};
+      const char* text = NULL;
+      if (cached_raw) {
+        text = cached_raw;
+      } else {
+        fr = JSRT_ReadFile(json_path);
+        if (fr.error != JSRT_READ_FILE_OK) {
+          JSRT_ReadFileResultFree(&fr);
+          free(json_path);
+          break;
+        }
+        text = fr.data;
+        if (pkg_cache) jsrt_pkg_cache_put_raw(pkg_cache, json_path, text);
+      }
+
+      *json_found = true;
+      bool type_found = false;
+      ok = scan_top_string_field(text, strlen(text), "type", &type_found, out_type);
+      (void)type_found;  // out_type is NULL when the key is absent
+
+      if (!cached_raw) JSRT_ReadFileResultFree(&fr);
+      free(json_path);
+      break;
+    }
+    free(json_path);
+
+    char* parent = jsrt_get_parent_directory(current_dir);
+    if (!parent || strcmp(parent, current_dir) == 0) {
+      free(parent);
+      break;
+    }
+    free(current_dir);
+    current_dir = parent;
+  }
+  free(current_dir);
+  // If no package.json was found after walking the tree, that is itself a
+  // definitive result (caller caches "no type"). Only structural parse
+  // failures of a found file are left as ok=false for full-parse fallback.
+  if (!*json_found) return true;
+  return ok;
+}
+
 void jsrt_package_json_free(JSRT_PackageJson* pkg) {
   if (!pkg)
     return;
