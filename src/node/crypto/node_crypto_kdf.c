@@ -219,7 +219,7 @@ JSValue js_crypto_pbkdf2(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     if (JS_IsFunction(ctx, set_timeout)) {
       // Create wrapper function that calls callback(error)
       const char* wrapper_code = "(callback, error) => callback(error)";
-      JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<pbkdf2>", 0);
+      JSValue wrapper = jsrt_cached_fn(ctx, "kdf_cb_err", wrapper_code, strlen(wrapper_code), "<pbkdf2>");
 
       if (JS_IsFunction(ctx, wrapper)) {
         JSValue bound_args[] = {callback, error};
@@ -248,7 +248,7 @@ JSValue js_crypto_pbkdf2(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   if (JS_IsFunction(ctx, set_timeout)) {
     // Create wrapper function that calls callback(null, result)
     const char* wrapper_code = "(callback, result) => callback(null, result)";
-    JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<pbkdf2>", 0);
+    JSValue wrapper = jsrt_cached_fn(ctx, "kdf_cb_ok", wrapper_code, strlen(wrapper_code), "<pbkdf2>");
 
     if (JS_IsFunction(ctx, wrapper)) {
       JSValue bound_args[] = {callback, result};
@@ -410,7 +410,7 @@ JSValue js_crypto_hkdf(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
     if (JS_IsFunction(ctx, set_timeout)) {
       // Create wrapper function that calls callback(error)
       const char* wrapper_code = "(callback, error) => callback(error)";
-      JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<hkdf>", 0);
+      JSValue wrapper = jsrt_cached_fn(ctx, "kdf_cb_err", wrapper_code, strlen(wrapper_code), "<hkdf>");
 
       if (JS_IsFunction(ctx, wrapper)) {
         JSValue bound_args[] = {callback, error};
@@ -439,7 +439,7 @@ JSValue js_crypto_hkdf(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
   if (JS_IsFunction(ctx, set_timeout)) {
     // Create wrapper function that calls callback(null, result)
     const char* wrapper_code = "(callback, result) => callback(null, result)";
-    JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<hkdf>", 0);
+    JSValue wrapper = jsrt_cached_fn(ctx, "kdf_cb_ok", wrapper_code, strlen(wrapper_code), "<hkdf>");
 
     if (JS_IsFunction(ctx, wrapper)) {
       JSValue bound_args[] = {callback, result};
@@ -655,7 +655,7 @@ JSValue js_crypto_scrypt(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     if (JS_IsFunction(ctx, set_timeout)) {
       // Create wrapper function that calls callback(error)
       const char* wrapper_code = "(callback, error) => callback(error)";
-      JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<scrypt>", 0);
+      JSValue wrapper = jsrt_cached_fn(ctx, "kdf_cb_err", wrapper_code, strlen(wrapper_code), "<scrypt>");
 
       if (JS_IsFunction(ctx, wrapper)) {
         JSValue bound_args[] = {callback, error};
@@ -684,7 +684,7 @@ JSValue js_crypto_scrypt(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   if (JS_IsFunction(ctx, set_timeout)) {
     // Create wrapper function that calls callback(null, result)
     const char* wrapper_code = "(callback, result) => callback(null, result)";
-    JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<scrypt>", 0);
+    JSValue wrapper = jsrt_cached_fn(ctx, "kdf_cb_ok", wrapper_code, strlen(wrapper_code), "<scrypt>");
 
     if (JS_IsFunction(ctx, wrapper)) {
       JSValue bound_args[] = {callback, result};

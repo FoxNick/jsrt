@@ -67,4 +67,32 @@ JSValue jsrt_typed_array_data(JSContext* ctx, JSValueConst value, jsrt_str_t* da
 /* ---- existing helper ---- */
 const char* JSRT_GetTypeofJSValue(JSContext* ctx, JSValue value);
 
+/* ------------------------------------------------------------------ */
+/* Cached compilation of embedded helper JS.                           */
+/*                                                                     */
+/* Many hot paths historically called JS_Eval() on a constant source   */
+/* string on *every invocation*, re-running the lexer+parser+compiler   */
+/* each time (e.g. util.inspect cost ~55us/call mostly for recompiling  */
+/* a 2KB formatter). These helpers compile the source once and cache    */
+/* the resulting function on a non-enumerable slot on globalThis, so    */
+/* subsequent calls only do a property lookup + JS_Call.                */
+/*                                                                     */
+/* The cache lives in the engine GC (global object), so it is freed     */
+/* automatically with the context — no manual free, no leak, safe       */
+/* across runtime re-creation and multiple contexts.                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * jsrt_cached_fn - compile `source` once (keyed by `cache_key`) and return
+ * the cached function. The returned value is a NEW reference owned by the
+ * caller (call JS_Call then JS_FreeValue). On compile failure returns
+ * JS_EXCEPTION.
+ *
+ * `cache_key` must be a unique stable C string per source (used as the
+ * hidden global property name, prefixed internally).
+ */
+JSValue jsrt_cached_fn(JSContext* ctx, const char* cache_key,
+                       const char* source, size_t source_len,
+                       const char* filename);
+
 #endif

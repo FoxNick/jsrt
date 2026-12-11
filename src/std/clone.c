@@ -805,12 +805,10 @@ static JSValue JSRT_CloneWrapper(JSContext* ctx, JSValue value, JSRT_CloneMap* m
 static JSValue JSRT_CloneValueInternal(JSContext* ctx, JSValue value, JSRT_CloneMap* map) {
   uint32_t tag = JS_VALUE_GET_NORM_TAG(value);
 
-  // Check for circular reference
-  JSValue existing = JSRT_CloneMapGet(map, ctx, value);
-  if (!JS_IsUndefined(existing)) {
-    return existing;
-  }
-
+  // Primitives can never participate in a cycle — duplicate them directly
+  // WITHOUT scanning the CloneMap. Previously every value (including the
+  // dozens of primitive fields in a wide object) paid an O(n) linked-list
+  // walk before reaching this switch.
   switch (tag) {
     case JS_TAG_NULL:
     case JS_TAG_UNDEFINED:
@@ -818,10 +816,15 @@ static JSValue JSRT_CloneValueInternal(JSContext* ctx, JSValue value, JSRT_Clone
     case JS_TAG_INT:
     case JS_TAG_FLOAT64:
     case JS_TAG_STRING:
-      // Primitive values can be directly duplicated
       return JS_DupValue(ctx, value);
 
     case JS_TAG_OBJECT: {
+      // Only objects can be cyclic — check the map here, not above.
+      JSValue existing = JSRT_CloneMapGet(map, ctx, value);
+      if (!JS_IsUndefined(existing)) {
+        return existing;
+      }
+
       // 1. Array (reliable class check via the public API)
       int is_array = JS_IsArray(ctx, value);
       if (is_array > 0) {
@@ -837,8 +840,12 @@ static JSValue JSRT_CloneValueInternal(JSContext* ctx, JSValue value, JSRT_Clone
         return JSRT_CloneError(ctx, value, map);
       }
 
-      // 3. TypedArray - detect by successfully retrieving its backing buffer.
-      {
+      // 3. TypedArray — guard with the engine's O(1) brand predicate first.
+      //    JS_GetTypedArrayBuffer() throws a TypeError for non-typed-arrays;
+      //    probing with every plain object paid exception construction+clear.
+      //    JS_GetTypedArrayType() >= 0 is the same class-id check the engine
+      //    uses internally, with no exception side effects.
+      if (JS_GetTypedArrayType(value) >= 0) {
         size_t byte_offset = 0;
         size_t byte_length = 0;
         size_t bytes_per_element = 0;
@@ -854,8 +861,9 @@ static JSValue JSRT_CloneValueInternal(JSContext* ctx, JSValue value, JSRT_Clone
         JSRT_ClearPendingException(ctx);
       }
 
-      // 4. ArrayBuffer - detect by successfully retrieving its raw data.
-      {
+      // 4. ArrayBuffer — guard with JS_IsArrayBuffer (matches SAB too), avoiding
+      //    the wrong-type TypeError that JS_GetArrayBuffer raises otherwise.
+      if (JS_IsArrayBuffer(value)) {
         size_t size = 0;
         uint8_t* data = JS_GetArrayBuffer(ctx, &size, value);
         if (data) {

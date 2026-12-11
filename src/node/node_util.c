@@ -5,6 +5,7 @@
 #include "node_modules.h"
 #include "node_inspect_js.h"
 #include "node_util_extra_js.h"
+#include "../util/jsutils.h"
 
 // Forward declarations
 static JSValue js_util_inspect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -247,8 +248,10 @@ static JSValue js_util_inspect(JSContext* ctx, JSValueConst this_val, int argc, 
 
   // [node-compat] Node-style compact inspect: { a: 1, b: [ 1, 2 ] } (single line,
   // unquoted identifier keys, single-quoted strings). Use embedded JS formatter.
-  JSValue fn = JS_Eval(ctx, JSRT_INSPECT_JS, strlen(JSRT_INSPECT_JS),
-                       "node:util.inspect", JS_EVAL_TYPE_GLOBAL);
+  // Compile once and cache: the previous code re-eval'd this 2KB source on every
+  // call, spending ~55us/call mostly in the lexer/parser instead of formatting.
+  JSValue fn = jsrt_cached_fn(ctx, "inspect", JSRT_INSPECT_JS,
+                              strlen(JSRT_INSPECT_JS), "node:util.inspect");
   if (JS_IsException(fn)) return fn;
   // Forward the options object (2nd arg) so depth / maxArrayLength work.
   int nargs = argc > 1 ? 2 : 1;
@@ -387,7 +390,7 @@ static JSValue js_util_promisify(JSContext* ctx, JSValueConst this_val, int argc
       "  };"
       "})";
 
-  JSValue wrapper_factory = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<util.promisify>", JS_EVAL_TYPE_GLOBAL);
+  JSValue wrapper_factory = jsrt_cached_fn(ctx, "util_promisify", wrapper_code, strlen(wrapper_code), "<util.promisify>");
   if (JS_IsException(wrapper_factory)) {
     return JS_EXCEPTION;
   }
@@ -425,7 +428,7 @@ static JSValue js_util_callbackify(JSContext* ctx, JSValueConst this_val, int ar
       "  };"
       "})";
 
-  JSValue wrapper_factory = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<util.callbackify>", JS_EVAL_TYPE_GLOBAL);
+  JSValue wrapper_factory = jsrt_cached_fn(ctx, "util_callbackify", wrapper_code, strlen(wrapper_code), "<util.callbackify>");
   if (JS_IsException(wrapper_factory)) {
     return JS_EXCEPTION;
   }
@@ -474,7 +477,7 @@ static JSValue js_util_deprecate(JSContext* ctx, JSValueConst this_val, int argc
            "  };"
            "})");
 
-  JSValue wrapper_factory = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<util.deprecate>", JS_EVAL_TYPE_GLOBAL);
+  JSValue wrapper_factory = jsrt_cached_fn(ctx, "util_deprecate", wrapper_code, strlen(wrapper_code), "<util.deprecate>");
   if (JS_IsException(wrapper_factory)) {
     if (message_owned) JS_FreeCString(ctx, message);
     if (argc > 2)
@@ -521,7 +524,7 @@ static JSValue js_util_debuglog(JSContext* ctx, JSValueConst this_val, int argc,
       "  return fn;"
       "})";
 
-  JSValue factory = JS_Eval(ctx, debug_code, strlen(debug_code), "<util.debuglog>", JS_EVAL_TYPE_GLOBAL);
+  JSValue factory = jsrt_cached_fn(ctx, "util_debuglog", debug_code, strlen(debug_code), "<util.debuglog>");
   if (JS_IsException(factory)) {
     JS_FreeCString(ctx, section);
     return JS_EXCEPTION;
@@ -1106,7 +1109,8 @@ static JSValue js_util_is_deep_strict_equal(JSContext* ctx, JSValueConst this_va
       "  return true;"
       "})";
 
-  JSValue equal_fn = JS_Eval(ctx, equal_code, strlen(equal_code), "<util.isDeepStrictEqual>", JS_EVAL_TYPE_GLOBAL);
+  JSValue equal_fn = jsrt_cached_fn(ctx, "isDeepStrictEqual", equal_code,
+                                    strlen(equal_code), "<util.isDeepStrictEqual>");
   if (JS_IsException(equal_fn)) {
     return JS_EXCEPTION;
   }

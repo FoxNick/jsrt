@@ -1,6 +1,7 @@
 #include "jsutils.h"
 
 #include <quickjs.h>
+#include <stdio.h>
 
 #include "macro.h"
 
@@ -188,6 +189,47 @@ JSValue jsrt_typed_array_data(JSContext* ctx, JSValueConst value, jsrt_str_t* da
   }
 
   return JS_EXCEPTION;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cached compilation of embedded helper JS                            */
+/* ------------------------------------------------------------------ */
+
+/* Non-enumerable, configurable, writable — hidden from Object.keys and
+ * from JSON/enumeration, so it cannot affect user-visible global shape.
+ * CONFIGURABLE lets a later full re-init overwrite the slot if needed. */
+#define JSRT_CACHED_FN_PROP_FLAGS (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)
+
+JSValue jsrt_cached_fn(JSContext* ctx, const char* cache_key,
+                       const char* source, size_t source_len,
+                       const char* filename) {
+  /* Cache slot name: prefixed to avoid collision with user globals. */
+  char prop[128];
+  size_t n = (size_t)snprintf(prop, sizeof(prop), "\x01jsrt.fn.%s", cache_key);
+  if (n >= sizeof(prop)) {
+    /* Extremely long key (never happens with our fixed keys): fall back
+     * to compiling every time rather than risk a truncated key. */
+    return JS_Eval(ctx, source, source_len, filename, JS_EVAL_TYPE_GLOBAL);
+  }
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue cached = JS_GetPropertyStr(ctx, global, prop);
+  if (JS_IsFunction(ctx, cached)) {
+    JS_FreeValue(ctx, global);
+    return cached; /* new reference from GetPropertyStr, caller owns it */
+  }
+  JS_FreeValue(ctx, cached); /* undefined or tampered value */
+
+  JSValue fn = JS_Eval(ctx, source, source_len, filename, JS_EVAL_TYPE_GLOBAL);
+  if (!JS_IsException(fn)) {
+    /* JS_DefinePropertyValueStr CONSUMES its `val` argument (calls
+     * JS_FreeValue internally). Duplicate so the cache slot gets its own
+     * reference and `fn` stays valid to return to the caller. */
+    JS_DefinePropertyValueStr(ctx, global, prop, JS_DupValue(ctx, fn),
+                              JSRT_CACHED_FN_PROP_FLAGS);
+  }
+  JS_FreeValue(ctx, global);
+  return fn;
 }
 
 /* ------------------------------------------------------------------ */

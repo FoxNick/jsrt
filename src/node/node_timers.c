@@ -2,6 +2,7 @@
 #include <string.h>
 #include "../runtime.h"
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 #include "node_modules.h"
 
 // Node.js immediate timer implementation
@@ -242,7 +243,8 @@ static JSValue js_timers_promise_set_timeout(JSContext* ctx, JSValueConst this_v
       "  });"
       "})";
 
-  JSValue factory = JS_Eval(ctx, code, strlen(code), "<timers/promises.setTimeout>", JS_EVAL_TYPE_GLOBAL);
+  JSValue factory = jsrt_cached_fn(ctx, "timers_promises_setTimeout", code,
+                                   strlen(code), "<timers/promises.setTimeout>");
   if (JS_IsException(factory)) {
     return factory;
   }
@@ -296,7 +298,8 @@ static JSValue js_timers_promise_set_interval(JSContext* ctx, JSValueConst this_
       "  };"
       "})";
 
-  JSValue factory = JS_Eval(ctx, code, strlen(code), "<timers/promises.setInterval>", JS_EVAL_TYPE_GLOBAL);
+  JSValue factory = jsrt_cached_fn(ctx, "timers_promises_setInterval", code,
+                                   strlen(code), "<timers/promises.setInterval>");
   if (JS_IsException(factory)) {
     return factory;
   }

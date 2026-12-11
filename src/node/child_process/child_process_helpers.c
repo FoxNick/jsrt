@@ -1,5 +1,6 @@
 #include <signal.h>
 #include "../../util/debug.h"
+#include "../../util/jsutils.h"
 #include "child_process_internal.h"
 
 // add_event_emitter_methods is defined in net module (src/node/net/net_callbacks.c)
@@ -155,17 +156,15 @@ void emit_event_async(JSContext* ctx, JSValue obj, const char* event, int argc, 
   JSValue setTimeout_func = JS_GetPropertyStr(ctx, global, "setTimeout");
 
   if (JS_IsFunction(ctx, setTimeout_func)) {
-    // Create a callback that emits the event
-    // Build callback code with proper argument handling
-    char* code = js_malloc(ctx, 512);
-    if (code) {
-      snprintf(code, 512,
-               "(function(obj, event, ...args) { "
-               "  obj.emit(event, ...args); "
-               "})");
-
-      JSValue callback = JS_Eval(ctx, code, strlen(code), "<emit_async>", JS_EVAL_TYPE_GLOBAL);
-      js_free(ctx, code);
+    // Create a callback that emits the event. The source is a constant;
+    // compile once and cache instead of malloc+snprintf+recompile per call.
+    {
+      static const char emit_async_code[] =
+          "(function(obj, event, ...args) { "
+          "  obj.emit(event, ...args); "
+          "})";
+      JSValue callback = jsrt_cached_fn(ctx, "emit_async", emit_async_code,
+                                        sizeof(emit_async_code) - 1, "<emit_async>");
 
       if (JS_IsFunction(ctx, callback)) {
         // Build arguments: [callback, 0, obj, event, ...argv]

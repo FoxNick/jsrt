@@ -1,4 +1,5 @@
 #include "events_internal.h"
+#include "../../util/jsutils.h"
 
 // Static listenerCount(emitter, eventName)
 // Returns the number of listeners for the given event on the given emitter.
@@ -47,7 +48,7 @@ static JSValue js_events_on(JSContext* ctx, JSValueConst this_val, int argc, JSV
       "  };\n"
       "}";
 
-  JSValue fn = JS_Eval(ctx, code, strlen(code), "<events.on>", JS_EVAL_TYPE_GLOBAL);
+  JSValue fn = jsrt_cached_fn(ctx, "events_on", code, strlen(code), "<events.on>");
   if (JS_IsException(fn)) {
     return fn;
   }

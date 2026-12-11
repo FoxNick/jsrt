@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 #include "../util/list.h"
 #include "performance.h"
 
@@ -588,7 +589,7 @@ static JSValue JSRT_EventTargetAddEventListener(JSContext* ctx, JSValueConst thi
         "(function(target,type,cb,sig){"
         "sig.addEventListener('abort',function(){target.removeEventListener(type,cb);});"
         "})";
-    JSValue wire_fn = JS_Eval(ctx, wire_src, strlen(wire_src), "<signal-wire>", JS_EVAL_TYPE_GLOBAL);
+    JSValue wire_fn = jsrt_cached_fn(ctx, "signal_wire", wire_src, strlen(wire_src), "<signal-wire>");
     if (JS_IsFunction(ctx, wire_fn)) {
       JSValue wire_args[4] = {JS_DupValue(ctx, this_val), JS_DupValue(ctx, argv[0]), JS_DupValue(ctx, argv[1]),
                               JS_DupValue(ctx, signal)};

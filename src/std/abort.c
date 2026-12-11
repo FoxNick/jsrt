@@ -8,6 +8,7 @@
 #include <uv.h>
 
 #include "../jsrt.h"
+#include "../util/jsutils.h"
 #include "../util/debug.h"
 #include "event.h"
 
@@ -375,7 +376,7 @@ static JSValue JSRT_AbortSignalAny(JSContext* ctx, JSValueConst this_val, int ar
 
     // JavaScript code ready
     JSValue closure_factory =
-        JS_Eval(ctx, js_listener_code, strlen(js_listener_code), "<AbortSignal.any>", JS_EVAL_TYPE_GLOBAL);
+        jsrt_cached_fn(ctx, "abort_signal_any_listener", js_listener_code, strlen(js_listener_code), "<AbortSignal.any>");
     if (JS_IsException(closure_factory)) {
       // Failed to create closure factory
       JS_FreeValue(ctx, item);

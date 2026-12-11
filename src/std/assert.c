@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../util/colorize.h"
+#include "../util/jsutils.h"
 #include "assert_message_js.h"
 
 // Forward declarations
@@ -65,8 +66,8 @@ static JSValue create_assertion_error(JSContext* ctx, const char* message, JSVal
 // create_assertion_error which copies it, then must JS_FreeValue it.
 static JSValue assert_generated_message(JSContext* ctx, const char* kind,
                                          JSValueConst actual, JSValueConst expected) {
-  JSValue fn = JS_Eval(ctx, JSRT_ASSERT_MESSAGE_JS, strlen(JSRT_ASSERT_MESSAGE_JS),
-                       "node:assert-message", JS_EVAL_TYPE_GLOBAL);
+  JSValue fn = jsrt_cached_fn(ctx, "assert_message", JSRT_ASSERT_MESSAGE_JS,
+                              strlen(JSRT_ASSERT_MESSAGE_JS), "node:assert-message");
   if (JS_IsException(fn)) return fn;
   JSValue kind_val = JS_NewString(ctx, kind);
   JSValue args[3] = { kind_val, JS_DupValue(ctx, actual), JS_DupValue(ctx, expected) };
@@ -913,7 +914,7 @@ static int validate_thrown_error(JSContext* ctx, JSValue error, JSValueConst exp
   // If expected is a constructor function, check instanceof
   if (JS_IsFunction(ctx, expected)) {
     // Check if error is instance of expected constructor
-    JSValue instanceof_result = JS_Eval(ctx, "null", 4, "<internal>", 0);
+    JSValue instanceof_result = JS_NULL; /* was JS_Eval("null") — pure waste */
 
     // Try to use instanceof - get the constructor name
     JSValue error_constructor = JS_GetPropertyStr(ctx, error, "constructor");
@@ -1301,7 +1302,7 @@ static JSValue jsrt_assert_rejects(JSContext* ctx, JSValueConst this_val, int ar
       "  );\n"
       "}";
 
-  JSValue executor_func = JS_Eval(ctx, executor_code, strlen(executor_code), "<rejects>", JS_EVAL_TYPE_GLOBAL);
+  JSValue executor_func = jsrt_cached_fn(ctx, "assert_rejects_executor", executor_code, strlen(executor_code), "<rejects>");
 
   if (JS_IsException(executor_func)) {
     JS_FreeValue(ctx, promise);
@@ -1349,7 +1350,7 @@ static JSValue jsrt_assert_rejects(JSContext* ctx, JSValueConst this_val, int ar
       "  );\n"
       "}";
 
-  JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<rejects-wrapper>", JS_EVAL_TYPE_GLOBAL);
+  JSValue wrapper = jsrt_cached_fn(ctx, "assert_rejects_wrapper", wrapper_code, strlen(wrapper_code), "<rejects-wrapper>");
 
   if (JS_IsException(wrapper)) {
     JS_FreeValue(ctx, promise);
@@ -1421,7 +1422,7 @@ static JSValue jsrt_assert_doesNotReject(JSContext* ctx, JSValueConst this_val, 
       "  );\n"
       "}";
 
-  JSValue wrapper = JS_Eval(ctx, wrapper_code, strlen(wrapper_code), "<doesNotReject-wrapper>", JS_EVAL_TYPE_GLOBAL);
+  JSValue wrapper = jsrt_cached_fn(ctx, "assert_doesnotreject_wrapper", wrapper_code, strlen(wrapper_code), "<doesNotReject-wrapper>");
 
   if (JS_IsException(wrapper)) {
     JS_FreeValue(ctx, promise);
@@ -1571,7 +1572,7 @@ JSValue JSRT_CreateAssertModule(JSContext* ctx) {
       "  if (a.strict) a.strict.partialDeepStrictEqual = a.partialDeepStrictEqual;\n"
       "  return a;\n"
       "})\n";
-    JSValue fn = JS_Eval(ctx, pds_js, strlen(pds_js) - 1, "<assert-partial>", JS_EVAL_TYPE_GLOBAL);
+    JSValue fn = jsrt_cached_fn(ctx, "assert_partial", pds_js, strlen(pds_js) - 1, "<assert-partial>");
     if (!JS_IsException(fn)) {
       JSValue arg = JS_DupValue(ctx, assert_func);
       JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
