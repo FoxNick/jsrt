@@ -4810,6 +4810,210 @@ static void test_terminate_from_pause_and_pending_terminate(void)
     JS_FreeRuntime(rt);
 }
 
+static void borrowed_leaf_interrupt_cb(JSContext *ctx, void *opaque)
+{
+    (void)ctx;
+    (*(int *)opaque)++;
+}
+
+/* Regression test (PR #27 Gate A-1): js_try_fast_borrowed_leaf must not starve
+ * debugger async interrupts (QJS_DebugSignalInterrupt) or QJS_DebugRequestTerminate
+ * when QJS_DebugSetDebugInterpEnabled(rt, 0) keeps native FRAME_STATE == 1. */
+static void test_borrowed_leaf_debugger_interrupt_and_terminate(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    CHECK(rt && ctx);
+
+    QJSDebugCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.struct_size = (uint32_t)sizeof(cbs);
+    CHECK(QJS_DebugAttach(rt, ctx, &cbs, NULL) == 0);
+    QJS_DebugSetDebugInterpEnabled(rt, 0);
+
+    int hits = 0;
+    CHECK(QJS_DebugSetInterruptCallback(rt, borrowed_leaf_interrupt_cb, &hits) == 0);
+
+    JSValue ev = eval_str(
+        ctx,
+        "globalThis.__clos_leaf = (() => { let k = 10; return (x) => x + k; })();\n"
+        "globalThis.__getter_obj = { _v: 42, get v() { return this._v; } };\n"
+        "globalThis.__getter_fn = Object.getOwnPropertyDescriptor(__getter_obj, 'v').get;\n",
+        "borrowed_leaf_dbg.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(ev));
+    JS_FreeValue(ctx, ev);
+
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue clos = JS_GetPropertyStr(ctx, g, "__clos_leaf");
+    JSValue gobj = JS_GetPropertyStr(ctx, g, "__getter_obj");
+    JSValue gfn = JS_GetPropertyStr(ctx, g, "__getter_fn");
+    JSValue arg = JS_NewInt32(ctx, 7);
+
+    QJS_DebugSignalInterrupt(rt);
+    for (int i = 0; i < 25000 && hits == 0; i++) {
+        JSValue r = JS_Call(ctx, clos, JS_UNDEFINED, 1, &arg);
+        CHECK(!JS_IsException(r));
+        JS_FreeValue(ctx, r);
+    }
+    CHECK(hits > 0);
+
+    int before_getter = hits;
+    QJS_DebugSignalInterrupt(rt);
+    for (int i = 0; i < 25000 && hits == before_getter; i++) {
+        JSValue r = JS_Call(ctx, gfn, gobj, 0, NULL);
+        CHECK(!JS_IsException(r));
+        JS_FreeValue(ctx, r);
+    }
+    CHECK(hits > before_getter);
+
+    int term_caught = 0;
+    QJS_DebugRequestTerminate(rt);
+    for (int i = 0; i < 25000; i++) {
+        JSValue r = JS_Call(ctx, clos, JS_UNDEFINED, 1, &arg);
+        if (JS_IsException(r)) {
+            term_caught = 1;
+            break;
+        }
+        JS_FreeValue(ctx, r);
+    }
+    CHECK(term_caught == 1);
+    JSHardUnwindDiag diag;
+    CHECK(JS_ConsumeHardUnwindException(ctx, &diag) == 1);
+
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, gfn);
+    JS_FreeValue(ctx, gobj);
+    JS_FreeValue(ctx, clos);
+    JS_FreeValue(ctx, g);
+    QJS_DebugDetach(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+typedef struct Audit1212GlobalSetVarCtx {
+    int pause_count;
+    int ro_rc;
+    int throw_rc;
+    int reentrant_rc;
+    int writable_rc;
+    int had_exc_after_ro;
+    int had_exc_after_throw;
+    int had_exc_after_reentrant;
+} Audit1212GlobalSetVarCtx;
+
+static QJSDebugResumeAction
+audit_1212_global_setvar_pause(JSContext *ctx, const QJSDebugPauseInfo *info, void *opaque)
+{
+    Audit1212GlobalSetVarCtx *st = (Audit1212GlobalSetVarCtx *)opaque;
+    QJSDebugScopeInfo scopes[16];
+    uint32_t cnt = 0, j;
+
+    st->pause_count++;
+    if (info->reason != QJS_DEBUG_PAUSE_DEBUGGER_STMT && info->reason != QJS_DEBUG_PAUSE_EXCEPTION)
+        return QJS_DEBUG_RESUME_CONTINUE;
+    if (QJS_DebugGetFrameScopes(ctx, 0, scopes, 16, &cnt) == 0) {
+        for (j = 0; j < cnt; j++) {
+            if (scopes[j].type == QJS_DEBUG_SCOPE_GLOBAL) {
+                JSValue nv = JS_NewInt32(ctx, 99);
+                st->ro_rc = QJS_DebugSetFrameVar(ctx, 0, (int)j, "RO_GLOBAL", nv);
+                st->had_exc_after_ro = JS_HasException(ctx);
+                st->throw_rc = QJS_DebugSetFrameVar(ctx, 0, (int)j, "THROW_GLOBAL", nv);
+                st->had_exc_after_throw = JS_HasException(ctx);
+                st->reentrant_rc = QJS_DebugSetFrameVar(ctx, 0, (int)j, "REENTRANT_GLOBAL", nv);
+                st->had_exc_after_reentrant = JS_HasException(ctx);
+                JS_FreeValue(ctx, nv);
+
+                if (info->reason == QJS_DEBUG_PAUSE_DEBUGGER_STMT) {
+                    JSValue wv = JS_NewInt32(ctx, 77);
+                    st->writable_rc = QJS_DebugSetFrameVar(ctx, 0, (int)j, "WRITABLE_GLOBAL", wv);
+                    JS_FreeValue(ctx, wv);
+                }
+            }
+            JS_FreeValue(ctx, scopes[j].object);
+        }
+    }
+    return QJS_DEBUG_RESUME_CONTINUE;
+}
+
+static void test_audit_2026_12_12_global_setvar_isolation(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    Audit1212GlobalSetVarCtx st;
+    QJSDebugCallbacks cbs;
+    JSValue r;
+    int32_t iv = 0;
+
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_pause = audit_1212_global_setvar_pause;
+    CHECK(QJS_DebugAttach(rt, ctx, &cbs, &st) == 0);
+
+    r = eval_str(ctx,
+                 "Object.defineProperty(globalThis, 'RO_GLOBAL', {\n"
+                 "  value: 1, writable: false, configurable: false\n"
+                 "});\n"
+                 "Object.defineProperty(globalThis, 'THROW_GLOBAL', {\n"
+                 "  set() { throw new Error('SETTER_BOOM'); }, configurable: true\n"
+                 "});\n"
+                 "Object.defineProperty(globalThis, 'REENTRANT_GLOBAL', {\n"
+                 "  set() { debugger; throw new Error('REENTRANT_BOOM'); }, configurable: true\n"
+                 "});\n"
+                 "globalThis.WRITABLE_GLOBAL = 10;\n",
+                 "audit_1212_setup.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(r));
+    JS_FreeValue(ctx, r);
+
+    /* Case 1: Normal debugger pause — failing global writes must NOT leak pending exceptions
+     * or allow re-entrant pauses inside setters. */
+    memset(&st, 0, sizeof(st));
+    st.writable_rc = -1;
+    r = eval_str(ctx,
+                 "function f1212() {\n"
+                 "  debugger;\n"
+                 "  return globalThis.WRITABLE_GLOBAL + globalThis.RO_GLOBAL;\n"
+                 "}\n"
+                 "f1212();\n",
+                 "audit_1212_normal.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(r));
+    CHECK(JS_ToInt32(ctx, &iv, r) == 0 && iv == 78);
+    JS_FreeValue(ctx, r);
+    CHECK(st.pause_count == 1);
+    CHECK(st.ro_rc == -1 && st.had_exc_after_ro == 0);
+    CHECK(st.throw_rc == -1 && st.had_exc_after_throw == 0);
+    CHECK(st.reentrant_rc == -1 && st.had_exc_after_reentrant == 0);
+    CHECK(st.writable_rc == 0);
+    CHECK(!JS_HasException(ctx));
+
+    /* Case 2: Exception pause — failing global writes must preserve original exception & message. */
+    memset(&st, 0, sizeof(st));
+    QJS_DebugSetPauseOnExceptions(rt, QJS_DEBUG_PAUSE_EXC_ALL);
+    r = eval_str(ctx,
+                 "globalThis.__caught_1212 = '';\n"
+                 "try {\n"
+                 "  throw new Error('ORIGINAL_ERROR_1212');\n"
+                 "} catch (e) {\n"
+                 "  globalThis.__caught_1212 = e && e.message ? e.message : String(e);\n"
+                 "}\n"
+                 "globalThis.__caught_1212;\n",
+                 "audit_1212_exc.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(r));
+    {
+        const char *msg = JS_ToCString(ctx, r);
+        CHECK(msg != NULL && strcmp(msg, "ORIGINAL_ERROR_1212") == 0);
+        JS_FreeCString(ctx, msg);
+    }
+    JS_FreeValue(ctx, r);
+    CHECK(st.pause_count == 1);
+    CHECK(st.ro_rc == -1);
+    CHECK(st.throw_rc == -1);
+    CHECK(st.reentrant_rc == -1);
+    CHECK(!JS_HasException(ctx));
+
+    QJS_DebugDetach(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--bench-latency") == 0) {
@@ -4831,6 +5035,8 @@ int main(int argc, char **argv)
     test_wave_f4_pending_await_heap_snapshot();
     test_heap_snapshot_four_class_ledger_and_abort();
     test_terminate_from_pause_and_pending_terminate();
+    test_borrowed_leaf_debugger_interrupt_and_terminate();
+    test_audit_2026_12_12_global_setvar_isolation();
     printf("DEBUGGER_CORE_PASS\n");
     return 0;
 }

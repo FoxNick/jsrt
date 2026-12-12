@@ -6444,6 +6444,341 @@ static void test_length_cache_and_plain_indexed_get(void)
     assert(st.live_allocs == 0 && st.live_bytes == 0);
 }
 
+static int borrowed_fusion_interrupt_cb(JSContext *ctx, void *opaque)
+{
+    int *counter = (int *)opaque;
+    (void)ctx;
+    if (counter && *counter > 0) {
+        (*counter)--;
+        return 0;
+    }
+    return 1;
+}
+
+static void test_borrowed_field_null_and_branch_fusion(void)
+{
+    F4TrackAlloc st = {0};
+    JSRuntime *rt = JS_NewRuntime2(&f4_track_mf, &st);
+    assert(rt != NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    assert(ctx != NULL);
+
+    JSValue dda = JS_NewObject(ctx);
+    assert(!JS_IsException(dda));
+    JS_SetIsHTMLDDA(ctx, dda);
+    JSValue global = JS_GetGlobalObject(ctx);
+    assert(JS_SetPropertyStr(ctx, global, "__dda", dda) >= 0);
+    JS_FreeValue(ctx, global);
+
+    const char *src = "const cases = [\n"
+                      "  [null,            1, 0, 1, 0, 0],\n"
+                      "  [undefined,       1, 0, 0, 1, 0],\n"
+                      "  [__dda,           1, 0, 0, 1, 0],\n"
+                      "  [{ k: 1 },        0, 1, 0, 1, 1],\n"
+                      "  [0,               0, 1, 0, 1, 0],\n"
+                      "  [1,               0, 1, 0, 1, 1],\n"
+                      "  [-1,              0, 1, 0, 1, 1],\n"
+                      "  [false,           0, 1, 0, 1, 0],\n"
+                      "  [true,            0, 1, 0, 1, 1],\n"
+                      "  [0.0,             0, 1, 0, 1, 0],\n"
+                      "  [-0.0,            0, 1, 0, 1, 0],\n"
+                      "  [NaN,             0, 1, 0, 1, 0],\n"
+                      "  [1.5,             0, 1, 0, 1, 1],\n"
+                      "  ['',              0, 1, 0, 1, 0],\n"
+                      "  ['abc',           0, 1, 0, 1, 1],\n"
+                      "  ['rope_' + 'val', 0, 1, 0, 1, 1],\n"
+                      "  [Symbol('s'),     0, 1, 0, 1, 1],\n"
+                      "  [0n,              0, 1, 0, 1, 0],\n"
+                      "  [1n,              0, 1, 0, 1, 1],\n"
+                      "];\n"
+                      "function fEq(o)   { if (o.v == null) return 1; return 0; }\n"
+                      "function fNeq(o)  { if (o.v != null) return 1; return 0; }\n"
+                      "function fSeq(o)  { if (o.v === null) return 1; return 0; }\n"
+                      "function fSneq(o) { if (o.v !== null) return 1; return 0; }\n"
+                      "function fBr(o)   { if (o.v) return 1; return 0; }\n"
+                      "function fTrueLoopNull(o) {\n"
+                      "  let n = 0;\n"
+                      "  do { n++; if (n > 2) break; } while (o.v == null);\n"
+                      "  return n === 3 ? 1 : 0;\n"
+                      "}\n"
+                      "function fTrueLoopSneq(o) {\n"
+                      "  let n = 0;\n"
+                      "  do { n++; if (n > 2) break; } while (o.v !== null);\n"
+                      "  return n === 3 ? 1 : 0;\n"
+                      "}\n"
+                      "function fTrueLoopBr(o) {\n"
+                      "  let n = 0;\n"
+                      "  do { n++; if (n > 2) break; } while (o.v);\n"
+                      "  return n === 3 ? 1 : 0;\n"
+                      "}\n"
+                      "function fChain(o) {\n"
+                      "  let r = 0;\n"
+                      "  if (o.a.v == null) r |= 1;\n"
+                      "  if (o.a.v !== null) r |= 2;\n"
+                      "  if (o.a.v) r |= 4;\n"
+                      "  return r;\n"
+                      "}\n"
+                      "const box = { v: null };\n"
+                      "const outer = { a: box };\n"
+                      "let ok = 1;\n"
+                      "for (let round = 0; round < 32; round++) {\n"
+                      "  for (let i = 0; i < cases.length; i++) {\n"
+                      "    const c = cases[i];\n"
+                      "    box.v = c[0];\n"
+                      "    if (fEq(box) !== c[1]) ok = 0;\n"
+                      "    if (fNeq(box) !== c[2]) ok = 0;\n"
+                      "    if (fSeq(box) !== c[3]) ok = 0;\n"
+                      "    if (fSneq(box) !== c[4]) ok = 0;\n"
+                      "    if (fBr(box) !== c[5]) ok = 0;\n"
+                      "    if (fTrueLoopNull(box) !== c[1]) ok = 0;\n"
+                      "    if (fTrueLoopSneq(box) !== c[4]) ok = 0;\n"
+                      "    if (fTrueLoopBr(box) !== c[5]) ok = 0;\n"
+                      "    const wantChain = c[1] | (c[4] << 1) | (c[5] << 2);\n"
+                      "    if (fChain(outer) !== wantChain) ok = 0;\n"
+                      "  }\n"
+                      "}\n"
+                      "ok;\n";
+    assert(eval_int32(ctx, src, "borrowed_field_null_br.js") == 1);
+
+    /* Verify backward fused null/truthy branches still honor interrupt handlers. */
+    int countdown = 3;
+    JS_SetInterruptHandler(rt, borrowed_fusion_interrupt_cb, &countdown);
+    JSValue r1 = JS_Eval(ctx,
+                         "(function(){ const b = { next: {} }; let c = 0; "
+                         "do { c++; } while (b.next != null); return c; })()",
+                         sizeof("(function(){ const b = { next: {} }; let c = 0; "
+                                "do { c++; } while (b.next != null); return c; })()") -
+                             1,
+                         "borrowed_null_interrupt.js", JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsException(r1));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    countdown = 3;
+    JSValue r2 = JS_Eval(ctx,
+                         "(function(){ const b = { flag: 1 }; let c = 0; "
+                         "do { c++; } while (b.flag); return c; })()",
+                         sizeof("(function(){ const b = { flag: 1 }; let c = 0; "
+                                "do { c++; } while (b.flag); return c; })()") -
+                             1,
+                         "borrowed_br_interrupt.js", JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsException(r2));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_SetInterruptHandler(rt, NULL, NULL);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(st.live_allocs == 0 && st.live_bytes == 0);
+}
+
+static void test_ic_binding_list_and_proto_eviction(void)
+{
+    F4TrackAlloc st;
+    memset(&st, 0, sizeof(st));
+    JSRuntime *rt = JS_NewRuntime2(&f4_track_mf, &st);
+    assert(rt != NULL);
+    JSContext *ctx1 = JS_NewContext(rt);
+    JSContext *ctx2 = JS_NewContext(rt);
+    assert(ctx1 != NULL && ctx2 != NULL);
+
+    /* 1. Multi-realm global binding cell isolation & repeated re-arm/invalidation */
+    const char *realm_src =
+        "globalThis.gA = 10; globalThis.gB = 20;\n"
+        "function readGlobals() { return gA + gB; }\n"
+        "let acc = 0;\n"
+        "for (let i = 0; i < 32; i++) acc += readGlobals();\n"
+        "if (acc !== 960) throw new Error('initial=' + acc);\n"
+        "for (let i = 0; i < 64; i++) {\n"
+        "  globalThis['dyn_' + i] = i;\n"
+        "  if (readGlobals() !== 30) throw new Error('mid=' + i);\n"
+        "}\n"
+        "Object.defineProperty(globalThis, 'gA', { get() { return 100; }, configurable: true });\n"
+        "if (readGlobals() !== 120) throw new Error('getter=' + readGlobals());\n"
+        "120;\n";
+    assert(eval_int32(ctx1, realm_src, "binding_realm1.js") == 120);
+    assert(eval_int32(ctx2, realm_src, "binding_realm2.js") == 120);
+
+    /* Mutate ctx1 globals again and verify ctx2 binding cells stay exact */
+    assert(eval_int32(ctx1, "globalThis.extra1 = 1; readGlobals();", "binding_realm1_mut.js") ==
+           120);
+    assert(eval_int32(ctx2, "gB = 5; readGlobals();", "binding_realm2_check.js") == 105);
+
+    /* 2. Hot-toggle binding_cell OFF -> allocate slab (bind_cap == 0) -> ON -> linear fallback */
+    QJSTurboOptions opts;
+    QJS_TurboOptionsInit(&opts);
+    opts.binding_cell = QJS_TURBO_OFF;
+    assert(JS_SetRuntimeTurboOptions(rt, &opts) == 0);
+    const char *toggle_src = "globalThis.tVal = 7;\n"
+                             "function readToggle(o) { return o.x + tVal; }\n"
+                             "const to = { x: 3 };\n"
+                             "if (readToggle(to) !== 10) throw new Error('off');\n"
+                             "10;\n";
+    assert(eval_int32(ctx1, toggle_src, "binding_toggle_off.js") == 10);
+    opts.binding_cell = QJS_TURBO_ON;
+    assert(JS_SetRuntimeTurboOptions(rt, &opts) == 0);
+    const char *toggle_on_src =
+        "if (readToggle(to) !== 10) throw new Error('on1');\n"
+        "if (readToggle(to) !== 10) throw new Error('on2');\n"
+        "Object.defineProperty(globalThis, 'tVal', { get() { return 50; }, configurable: true });\n"
+        "if (readToggle(to) !== 53) throw new Error('on_getter');\n"
+        "53;\n";
+    assert(eval_int32(ctx1, toggle_on_src, "binding_toggle_on.js") == 53);
+
+    /* 3. Cross-realm function surviving context teardown (js_property_ic_context_free) */
+    JSValue fn1 = JS_Eval(ctx1, "readGlobals", 11, "export_fn1.js", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(fn1));
+    JSValue g2 = JS_GetGlobalObject(ctx2);
+    assert(JS_SetPropertyStr(ctx2, g2, "foreignRead", fn1) >= 0);
+    JS_FreeValue(ctx2, g2);
+    JS_FreeContext(ctx1);
+    assert(eval_int32(ctx2, "foreignRead();", "call_after_ctx1_free.js") == 120);
+
+    /* 4. Prototype eviction: both >16 ways on one prototype (fallback path) and untouched protos */
+    const char *proto_src =
+        "function makeReaders(n) {\n"
+        "  const fns = [];\n"
+        "  for (let i = 0; i < n; i++) {\n"
+        "    fns.push(new Function('o', 'return o.p0 + o.p1 + ' + i + ';'));\n"
+        "  }\n"
+        "  return fns;\n"
+        "}\n"
+        "const readers = makeReaders(24);\n"
+        "let total = 0;\n"
+        "{\n"
+        "  const sharedProto = { p0: 1, p1: 2 };\n"
+        "  const inst = Object.create(sharedProto);\n"
+        "  for (let i = 0; i < readers.length; i++) total += readers[i](inst);\n"
+        "  /* Also create and drop many untouched prototypes (JS_TURBO_OBJ_IC_PROTO == 0) */\n"
+        "  for (let i = 0; i < 64; i++) {\n"
+        "    const u = { k: i };\n"
+        "    Object.create(u);\n"
+        "  }\n"
+        "}\n"
+        "total;\n";
+    assert(eval_int32(ctx2, proto_src, "proto_evict_24.js") == 24 * 3 + (23 * 24) / 2);
+    JS_RunGC(rt);
+    /* Verify readers still work cleanly on a fresh prototype after eviction */
+    assert(eval_int32(ctx2, "const np = { p0: 10, p1: 20 }; readers[0](Object.create(np));",
+                      "proto_evict_reuse.js") == 30);
+
+    JS_FreeContext(ctx2);
+    JS_FreeRuntime(rt);
+    assert(st.live_allocs == 0 && st.live_bytes == 0);
+}
+
+static int af_interrupt_immediate(JSContext *ctx, void *opaque)
+{
+    int *fired = (int *)opaque;
+    (void)ctx;
+    if (fired)
+        (*fired)++;
+    return 1;
+}
+
+static JSValue af_always_false_pred(JSContext *ctx, JSValueConst this_val, int argc,
+                                    JSValueConst *argv)
+{
+    (void)ctx;
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_FALSE;
+}
+
+static void test_array_find_interrupt_and_root_straightline(void)
+{
+    F4TrackAlloc st = {0};
+    JSRuntime *rt = JS_NewRuntime2(&f4_track_mf, &st);
+    assert(rt != NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    assert(ctx != NULL);
+
+    /* 1. js_array_find double-free regression: C predicate ensures js_poll_interrupts
+     * fires inside js_array_find after a previous iteration freed a refcount-1 val. */
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue pred = JS_NewCFunction(ctx, af_always_false_pred, "pred", 3);
+    assert(!JS_IsException(pred));
+    assert(JS_SetPropertyStr(ctx, global, "__af_pred", pred) >= 0);
+    JS_FreeValue(ctx, global);
+
+    const char *setup = "globalThis.__af_proxy = new Proxy({ length: 12000 }, {\n"
+                        "  get(t, p) { return p === 'length' ? 12000 : { k: String(p) }; }\n"
+                        "});\n"
+                        "1;\n";
+    assert(eval_int32(ctx, setup, "af_setup.js") == 1);
+
+    const char *methods[4] = {
+        "Array.prototype.find.call(__af_proxy, __af_pred);",
+        "Array.prototype.findIndex.call(__af_proxy, __af_pred);",
+        "Array.prototype.findLast.call(__af_proxy, __af_pred);",
+        "Array.prototype.findLastIndex.call(__af_proxy, __af_pred);",
+    };
+    for (int i = 0; i < 4; i++) {
+        int fired = 0;
+        JS_SetInterruptHandler(rt, af_interrupt_immediate, &fired);
+        JSValue r =
+            JS_Eval(ctx, methods[i], strlen(methods[i]), "af_interrupt.js", JS_EVAL_TYPE_GLOBAL);
+        JS_SetInterruptHandler(rt, NULL, NULL);
+        assert(JS_IsException(r));
+        assert(fired >= 1);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+
+    /* 2. Public JS_Call straightline closure filter + loopy closure parity. */
+    const char *sl_src =
+        "function makeStraight(base) {\n"
+        "  function helper(x) { return x + base; }\n"
+        "  return function(a, b) { return helper(a) + helper(b); };\n"
+        "}\n"
+        "function makeLoop(base) {\n"
+        "  return function(n) {\n"
+        "    let s = base;\n"
+        "    for (let i = 0; i < n; i++) s += i;\n"
+        "    return s;\n"
+        "  };\n"
+        "}\n"
+        "function makeThrowing(tag) {\n"
+        "  return function(x) { if (x < 0) throw new Error(tag); return x + 1; };\n"
+        "}\n"
+        "globalThis.__sl_fn = makeStraight(10);\n"
+        "globalThis.__loop_fn = makeLoop(5);\n"
+        "globalThis.__throw_fn = makeThrowing('boom');\n"
+        "1;\n";
+    assert(eval_int32(ctx, sl_src, "root_straightline.js") == 1);
+
+    global = JS_GetGlobalObject(ctx);
+    JSValue sl_fn = JS_GetPropertyStr(ctx, global, "__sl_fn");
+    JSValue loop_fn = JS_GetPropertyStr(ctx, global, "__loop_fn");
+    JSValue throw_fn = JS_GetPropertyStr(ctx, global, "__throw_fn");
+    JS_FreeValue(ctx, global);
+
+    for (int i = 0; i < 32; i++) {
+        JSValue args[2] = {JS_NewInt32(ctx, i), JS_NewInt32(ctx, i + 1)};
+        JSValue r = JS_Call(ctx, sl_fn, JS_UNDEFINED, 2, args);
+        assert(!JS_IsException(r));
+        int32_t v = 0;
+        assert(JS_ToInt32(ctx, &v, r) == 0 && v == 2 * i + 21);
+        JS_FreeValue(ctx, r);
+
+        JSValue larg[1] = {JS_NewInt32(ctx, 10)};
+        JSValue lr = JS_Call(ctx, loop_fn, JS_UNDEFINED, 1, larg);
+        assert(!JS_IsException(lr));
+        assert(JS_ToInt32(ctx, &v, lr) == 0 && v == 50);
+        JS_FreeValue(ctx, lr);
+    }
+
+    JSValue neg[1] = {JS_NewInt32(ctx, -1)};
+    JSValue tr = JS_Call(ctx, throw_fn, JS_UNDEFINED, 1, neg);
+    assert(JS_IsException(tr));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    JS_FreeValue(ctx, sl_fn);
+    JS_FreeValue(ctx, loop_fn);
+    JS_FreeValue(ctx, throw_fn);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(st.live_allocs == 0 && st.live_bytes == 0);
+}
+
 int main(void)
 {
 #ifdef QJS_DEBUGGER
@@ -6477,6 +6812,9 @@ int main(void)
     test_hard_unwind_module_evaluation();
     test_audit_regressions();
     test_length_cache_and_plain_indexed_get();
+    test_ic_binding_list_and_proto_eviction();
+    test_borrowed_field_null_and_branch_fusion();
+    test_array_find_interrupt_and_root_straightline();
     puts("TURBO_API_PASS");
     return 0;
 }
