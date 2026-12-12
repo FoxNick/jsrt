@@ -85,69 +85,6 @@ def generate(source, output, core, layout, enabled):
             '__attribute__((noipa,section(".text.qjs_frame"))) int JS_FrameInterpSlow(JSFrameRegisterState *state)\n{',
             "retain the original declared semantic entry section",
         )
-        # o[k] with a dynamic string key reaches this general slow entry from
-        # .Lslow with state->pc/sp already published. Intercept the object+string
-        # shape so the pure helper can resume fast dispatch without the full C
-        # opcode interpreter. All other opcodes are untouched; the shared
-        # boundary source stays sha-pinned and helper lives in the generated
-        # strings header in this same translation unit (forward-declared here).
-        # QJS_DISABLE_OBJ_STRING_KEY_FAST restores the old path. The whole
-        # injection is guarded by QJS_AARCH64_OBJ_STRING_KEY_FAST, which the
-        # core generator defines only when string workers are enabled.
-        objkey_dispatch = (
-            "#ifdef QJS_AARCH64_OBJ_STRING_KEY_FAST\n"
-            "int JS_AArch64TryObjStringKey(JSFrameRegisterState *state, JSValue *out);\n"
-            "#endif\n"
-            '__attribute__((noipa,section(".text.qjs_frame"))) int JS_FrameInterpSlow(JSFrameRegisterState *state)\n'
-            "{\n"
-            "#ifdef QJS_AARCH64_OBJ_STRING_KEY_FAST\n"
-            "    if (!state->exception_pending && state->frame) {\n"
-            "        unsigned objkey_op = *state->pc;\n"
-            "        if ((objkey_op == OP_get_array_el || objkey_op == OP_get_array_el2) &&\n"
-            "            JS_VALUE_GET_TAG(state->sp[-2]) == JS_TAG_OBJECT &&\n"
-            "            JS_VALUE_GET_TAG(state->sp[-1]) == JS_TAG_STRING) {\n"
-            "            JSValue objkey_out;\n"
-            "            if (JS_AArch64TryObjStringKey(state, &objkey_out)) {\n"
-            "                JSFrame *of = state->frame;\n"
-            "                JSValue *osp = state->sp;\n"
-            "                JSContext *octx = of->bytecode->realm;\n"
-            "                uint8_t *opc = state->pc + 1;\n"
-            "                state->rt->current_stack_frame = &of->sf;\n"
-            "                of->saved_sp = osp;\n"
-            "                of->sf.cur_sp = osp;\n"
-            "                of->sf.cur_pc = opc;\n"
-            "                js_frame_begin_c(state);\n"
-            "                if (objkey_op == OP_get_array_el) {\n"
-            "                    JSValue consumed = osp[-2];\n"
-            "                    osp[-2] = objkey_out;\n"
-            "                    osp[-1] = JS_UNDEFINED;\n"
-            "                    osp--;\n"
-            "                    state->sp = osp;\n"
-            "                    of->saved_sp = osp;\n"
-            "                    of->sf.cur_sp = osp;\n"
-            "                    of->sf.cur_pc = opc;\n"
-            "                    JS_FreeValue(octx, consumed);\n"
-            "                } else {\n"
-            "                    osp[-1] = objkey_out;\n"
-            "                    state->sp = osp;\n"
-            "                    of->saved_sp = osp;\n"
-            "                    of->sf.cur_sp = osp;\n"
-            "                    of->sf.cur_pc = opc;\n"
-            "                }\n"
-            "                state->pc = opc;\n"
-            "                js_frame_finish_c(state);\n"
-            "                return 0;\n"
-            "            }\n"
-            "        }\n"
-            "    }\n"
-            "#endif\n"
-        )
-        text = replace_one(
-            text,
-            '__attribute__((noipa,section(".text.qjs_frame"))) int JS_FrameInterpSlow(JSFrameRegisterState *state)\n{\n',
-            objkey_dispatch,
-            "aarch64 obj-string-key slow dispatch",
-        )
         text += '\n#include "interpreter-aarch64-values.h"\n'
         for typ, fields in [
             ("JSFrameLiteralSite", ("site", "bytecode", "old_shape", "new_shape", "atom", "slot")),

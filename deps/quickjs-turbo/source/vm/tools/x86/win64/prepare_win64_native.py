@@ -3616,13 +3616,6 @@ def _build_foundation_c(core_path, output_dir, layout, source):
     text += """
 #define JS_CallInternal JS_LegacyCallInternal
 
-/* Opt this foundation TU into the generator-injected native o[k] string-key
- * fast path. The macro gates the block injected into quickjs-interpreter-slow.h
- * above; without it the #ifdef strips the fast path entirely. stdatomic.h is
- * included here because that block uses atomic policy load/store. */
-#define QJS_WIN64_OBJ_STRING_KEY_FAST 1
-#include <stdatomic.h>
-
 /* Windows x86-64 source-level native ASM VM foundation: exact core types in this TU. */
 #include "interpreter-private-abi.h"
 #include "src/common/call/interpreter-bytecode-metadata.inc"
@@ -3754,75 +3747,6 @@ def main():
     )
     slow_path = native_dir / "quickjs-interpreter-slow.h"
     slow_mod.generate(source, slow_path, interpreter_text=expanded_loop)
-
-    # Win64 native fast path for o[k] with a dynamic string key. Kept in this
-    # generator (not the shared slow-C source, which is pinned by another
-    # target) and guarded by QJS_WIN64_OBJ_STRING_KEY_FAST, defined below in the
-    # foundation translation unit only when this generator injected it. The
-    # lookup helper js_try_get_property_string is pure and already compiled into
-    # the same unit by the 0004 core backport. On a hit the object+string shape
-    # resumes fast dispatch without the full C opcode interpreter; all other
-    # opcodes fall through untouched. QJS_DISABLE_OBJ_STRING_KEY_FAST restores
-    # the original path. The helper is inlined here so a miss never recurses
-    # back into JS_FrameInterpSlow.
-    slow_text = slow_path.read_text(encoding="utf-8")
-    slow_anchor = "FRAME_CODE int JS_FrameInterpSlow(JSFrameRegisterState *state)\n{"
-    objkey_dispatch = (
-        "static _Atomic unsigned char qjs_win64_obj_strkey_mode;\n"
-        "FRAME_CODE int JS_FrameInterpSlow(JSFrameRegisterState *state)\n"
-        "{\n"
-        "#ifdef QJS_WIN64_OBJ_STRING_KEY_FAST\n"
-        "    if (!state->exception_pending && state->frame) {\n"
-        "        unsigned char objkey_mode = atomic_load_explicit(&qjs_win64_obj_strkey_mode, memory_order_relaxed);\n"
-        "        if (!objkey_mode)\n"
-        '            objkey_mode = getenv("QJS_DISABLE_OBJ_STRING_KEY_FAST") ? 2 : 1,\n'
-        "                atomic_store_explicit(&qjs_win64_obj_strkey_mode, objkey_mode, memory_order_relaxed);\n"
-        "        unsigned objkey_op = *state->pc;\n"
-        "        if (objkey_mode == 1 &&\n"
-        "            (objkey_op == OP_get_array_el || objkey_op == OP_get_array_el2) &&\n"
-        "            JS_VALUE_GET_TAG(state->sp[-2]) == JS_TAG_OBJECT &&\n"
-        "            JS_VALUE_GET_TAG(state->sp[-1]) == JS_TAG_STRING) {\n"
-        "            JSValue objkey_out;\n"
-        "            if (js_try_get_property_string(state->frame->bytecode->realm,\n"
-        "                                           state->sp[-2], state->sp[-1], &objkey_out)) {\n"
-        "                JSFrame *of = state->frame;\n"
-        "                JSValue *osp = state->sp;\n"
-        "                JSContext *octx = of->bytecode->realm;\n"
-        "                uint8_t *opc = state->pc + 1;\n"
-        "                state->rt->current_stack_frame = &of->sf;\n"
-        "                of->saved_sp = osp;\n"
-        "                of->sf.cur_sp = osp;\n"
-        "                of->sf.cur_pc = opc;\n"
-        "                js_frame_begin_c(state);\n"
-        "                if (objkey_op == OP_get_array_el) {\n"
-        "                    JSValue consumed = osp[-2];\n"
-        "                    osp[-2] = objkey_out;\n"
-        "                    osp[-1] = JS_UNDEFINED;\n"
-        "                    osp--;\n"
-        "                    state->sp = osp;\n"
-        "                    of->saved_sp = osp;\n"
-        "                    of->sf.cur_sp = osp;\n"
-        "                    of->sf.cur_pc = opc;\n"
-        "                    JS_FreeValue(octx, consumed);\n"
-        "                } else {\n"
-        "                    osp[-1] = objkey_out;\n"
-        "                    state->sp = osp;\n"
-        "                    of->saved_sp = osp;\n"
-        "                    of->sf.cur_sp = osp;\n"
-        "                    of->sf.cur_pc = opc;\n"
-        "                }\n"
-        "                state->pc = opc;\n"
-        "                js_frame_finish_c(state);\n"
-        "                return 0;\n"
-        "            }\n"
-        "        }\n"
-        "    }\n"
-        "#endif\n"
-    )
-    slow_text = replace_once(
-        slow_text, slow_anchor, objkey_dispatch, "Win64 obj-string-key slow dispatch"
-    )
-    slow_path.write_text(slow_text, encoding="utf-8", newline="\n")
     ops_text = (source / "src/common/call/quickjs-interpreter-ops.inc").read_text(encoding="utf-8")
     ops_anchor = "        CASE(OP_instanceof):\n            sf->cur_pc = pc;"
     ops_text = replace_once(
