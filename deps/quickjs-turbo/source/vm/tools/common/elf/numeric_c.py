@@ -141,6 +141,11 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&js_free_rt),void (*)(JSR
 _Static_assert(__builtin_types_compatible_p(__typeof__(&JS_FreeValue),void (*)(JSContext *,JSValue)),"actual original generic release ABI");
 """
     path = output / "quickjs-linux-numeric.h"
+    # Android NDK clang (like macOS clang) rejects a declaration immediately
+    # after a goto label; gcc tolerates it. Emit a null statement after the
+    # bigint_done label so the generated numeric header is valid C for both
+    # gcc and clang. Same fix upstream macOS adapt_c.py applies.
+    local = local.replace("bigint_done:\n", "bigint_done:;\n")
     path.write_text(
         "#include <stdatomic.h>\n"
         + assertions
