@@ -12,119 +12,34 @@ extern char** environ;
 #endif
 
 /*
- * [JSRT-ENV-EXPAND] Android/独立部署时，外部 App 常把辅助二进制（php 等）与
- * jsrt 放在同一目录，并用 %APPFILES%/bin/php 之类的占位符指向它。这些占位符
- * （%VAR% 是 Windows 风格，shell 不会展开）原样传到 process.env 后，JS 层
- * 的 prepareBinary 会当成真实路径检查存在性而失败。
+ * [JSRT-ENV-TRIM] 外部 App 的终端初始化命令常写成 `export PHP_PATH = <path>`
+ * （等号两边带空格）。一些 App 的初始化命令解析器会把 key/value 连同空格
+ * 原样塞进进程环境，导致 key 变成 "PHP_PATH "（带尾空格）或 value 带前后
+ * 空格，于是 process.env.PHP_PATH 读不到、路径 spawn 失败。
  *
- * 这里在 process.env 读取时展开这类占位符：
- *   %APPFILES% / ${APPFILES} / $APPFILES  -> jsrt 二进制目录
- *   %APPDIR%   / ${APPDIR}   / $APPDIR    -> jsrt 二进制目录
- * 展开后若整条路径不存在，自动再试一层（占位符展开为 jsrt 目录的父目录），
- * 以兼容 "%APPFILES%/bin/php" 中 APPFILES 实际指向 bin 父目录的写法。
- * 只对包含路径分隔符的值做处理，普通环境变量完全不受影响。
+ * 这里在 process.env 的 get/set 层对 key 和 value 做通用空白 trim。不做任何
+ * 占位符/路径的硬编码展开：%APPFILES% 之类由 App 自己在 export 前展开成真实
+ * 路径，jsrt 只忠实读取环境并做空白容错。
  */
-static int jsrt_path_exists(const char* p) {
-  if (!p || !*p) return 0;
-  struct stat st;
-  return stat(p, &st) == 0;
+
+/* 去掉字符串首尾的 ASCII 空白，返回原缓冲区内的子串（不分配）。 */
+static const char* jsrt_trim(const char* s, size_t* out_len) {
+  if (!s) { *out_len = 0; return s; }
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+  size_t n = strlen(s);
+  while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r' || s[n-1] == '\n')) n--;
+  *out_len = n;
+  return s;
 }
 
-/* dirname 的轻量实现（写回 buf）。 */
-static void jsrt_dirname(const char* path, char* out, size_t outsz) {
-  const char* slash = NULL;
-  for (const char* p = path; *p; p++) {
-    if (*p == '/' || *p == '\\') slash = p;
-  }
-  if (!slash || slash == path) {
-    snprintf(out, outsz, ".");
-  } else {
-    size_t n = (size_t)(slash - path);
-    if (n >= outsz) n = outsz - 1;
-    memcpy(out, path, n);
-    out[n] = '\0';
-  }
+/* 同上，但只处理 s[0..len) 这段（用于 env 条目的 key 部分，不能以 strlen 计）。 */
+static const char* jsrt_trim_len(const char* s, size_t len, size_t* out_len) {
+  size_t i = 0, j = len;
+  while (i < j && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+  while (j > i && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\r' || s[j-1] == '\n')) j--;
+  *out_len = j - i;
+  return s + i;
 }
-
-/* 把 value 中的占位符替换为 repl，结果写入 out。返回是否发生了替换。 */
-static int expand_placeholder(const char* value, const char* repl, char* out, size_t outsz) {
-  static const char* TOKENS[] = {
-    "%APPFILES%", "${APPFILES}", "$APPFILES",
-    "%APPDIR%", "${APPDIR}", "$APPDIR", NULL
-  };
-  int replaced = 0;
-  const char* src = value;
-  size_t olen = 0;
-  while (*src) {
-    int matched = 0;
-    for (int i = 0; TOKENS[i]; i++) {
-      size_t tl = strlen(TOKENS[i]);
-      if (strncmp(src, TOKENS[i], tl) == 0) {
-        size_t rl = strlen(repl);
-        if (olen + rl >= outsz) rl = outsz - olen - 1;
-        memcpy(out + olen, repl, rl);
-        olen += rl;
-        src += tl;
-        matched = 1;
-        replaced = 1;
-        break;
-      }
-    }
-    if (!matched) {
-      if (olen + 1 >= outsz) break;
-      out[olen++] = *src++;
-    }
-  }
-  out[olen] = '\0';
-  return replaced;
-}
-
-/* 展开环境变量值中的 APPFILES/APPDIR 占位符。
- * 返回新分配的 JS 字符串；无占位符/未变化时返回 JS_UNDEFINED（调用方据此回退原值）。 */
-static JSValue jsrt_expand_env_value(JSContext* ctx, const char* value) {
-  if (!value || !*value) return JS_UNDEFINED;
-  int has_path = strchr(value, '/') != NULL || strchr(value, '\\') != NULL;
-  if (!has_path) return JS_UNDEFINED;
-
-  const char* exec_path = jsrt_process_get_exec_path_internal();
-  if (!exec_path || !*exec_path) return JS_UNDEFINED;
-
-  char exec_dir[4096];
-  char exec_parent[4096];
-  jsrt_dirname(exec_path, exec_dir, sizeof(exec_dir));
-  jsrt_dirname(exec_dir, exec_parent, sizeof(exec_parent));
-
-  char cand1[8192], cand2[8192];
-  int r1 = expand_placeholder(value, exec_dir, cand1, sizeof(cand1));
-  if (!r1) return JS_UNDEFINED;  /* 无已知占位符，原样返回 */
-
-  /* 首选：占位符 = jsrt 目录 */
-  if (jsrt_path_exists(cand1)) return JS_NewString(ctx, cand1);
-
-  /* 次选：占位符 = jsrt 父目录（兼容 %APPFILES%/bin/php 中 bin = jsrt 目录） */
-  expand_placeholder(value, exec_parent, cand2, sizeof(cand2));
-  if (jsrt_path_exists(cand2)) return JS_NewString(ctx, cand2);
-
-  /* 再次选：忽略中间目录层级，直接在 jsrt 目录找 basename
-   * （真机上 php 与 jsrt 同目录，%APPFILES%/bin/php 的 bin 只是路径装饰） */
-  {
-    const char* base = strrchr(value, '/');
-    if (!base) base = strrchr(value, '\\');
-    if (base) {
-      base++;  /* 跳过分隔符 */
-      char cand3[8192];
-      snprintf(cand3, sizeof(cand3), "%s/%s", exec_dir, base);
-      if (jsrt_path_exists(cand3)) {
-        JSRT_Debug("[env-expand] fallback to jsrt dir basename: %s", cand3);
-        return JS_NewString(ctx, cand3);
-      }
-    }
-  }
-
-  /* 都没命中：仍返回首选展开值，至少去掉了占位符 */
-  return JS_NewString(ctx, cand1);
-}
-
 /*
  * Node-compatible process.env.
  *
@@ -153,8 +68,12 @@ static JSValue env_keys(JSContext* ctx) {
     while (*cur) {
       char* eq = strchr(cur, '=');
       if (eq) {
-        JSValue k = JS_NewStringLen(ctx, cur, (size_t)(eq - cur));
-        JS_SetPropertyUint32(ctx, arr, idx++, k);
+        size_t klen = 0;
+        const char* kt = jsrt_trim_len(cur, (size_t)(eq - cur), &klen);
+        if (klen) {
+          JSValue k = JS_NewStringLen(ctx, kt, klen);
+          JS_SetPropertyUint32(ctx, arr, idx++, k);
+        }
       }
       cur += strlen(cur) + 1;
     }
@@ -164,51 +83,123 @@ static JSValue env_keys(JSContext* ctx) {
   if (environ) {
     for (char** e = environ; *e; e++) {
       const char* eq = strchr(*e, '=');
-      size_t klen = eq ? (size_t)(eq - *e) : strlen(*e);
-      JSValue k = JS_NewStringLen(ctx, *e, klen);
-      JS_SetPropertyUint32(ctx, arr, idx++, k);
+      size_t rawlen = eq ? (size_t)(eq - *e) : strlen(*e);
+      size_t klen = 0;
+      const char* kt = jsrt_trim_len(*e, rawlen, &klen);
+      if (klen) {
+        JSValue k = JS_NewStringLen(ctx, kt, klen);
+        JS_SetPropertyUint32(ctx, arr, idx++, k);
+      }
     }
   }
 #endif
   return arr;
 }
 
+/* 在进程环境里查 key（忽略 key 首尾空白）。某些 App 的初始化命令把
+ * `export PHP_PATH = value` 的等号空格也写进 key，得到 "PHP_PATH "。直接
+ * getenv("PHP_PATH") 会 miss，这里遍历环境做 trim 后的匹配。返回指向 value
+ * 的指针，Win32 下写入 out_buf。 */
+static const char* env_lookup_trimmed(const char* key, char* out_buf, size_t out_sz) {
+  size_t klen = 0;
+  const char* ktrim = jsrt_trim(key, &klen);
+  if (klen == 0) return NULL;
+#ifdef _WIN32
+  /* 先按精确 key 试（绝大多数情况），再按 trim 后的 key 试。 */
+  DWORD n = GetEnvironmentVariableA(ktrim, out_buf, (DWORD)out_sz);
+  if (n > 0 && n < out_sz) return out_buf;
+  LPCH env_strings = GetEnvironmentStrings();
+  if (env_strings) {
+    LPCH cur = env_strings;
+    while (*cur) {
+      char* eq = strchr(cur, '=');
+      if (eq) {
+        size_t eklen = 0;
+        const char* ek = jsrt_trim_len(cur, (size_t)(eq - cur), &eklen);
+        if (eklen == klen && strncmp(ek, ktrim, klen) == 0) {
+          const char* val = eq + 1;
+          size_t vlen = strlen(val);
+          if (vlen >= out_sz) vlen = out_sz - 1;
+          memcpy(out_buf, val, vlen);
+          out_buf[vlen] = '\0';
+          FreeEnvironmentStrings(env_strings);
+          return out_buf;
+        }
+      }
+      cur += strlen(cur) + 1;
+    }
+    FreeEnvironmentStrings(env_strings);
+  }
+  return NULL;
+#else
+  /* 精确匹配 */
+  const char* v = getenv(ktrim);
+  if (v) return v;
+  /* trim 后匹配：遍历 environ，对 key 做 trim 比较 */
+  if (environ) {
+    for (char** e = environ; *e; e++) {
+      const char* eq = strchr(*e, '=');
+      if (!eq) continue;
+      size_t eklen = 0;
+      const char* ek = jsrt_trim_len(*e, (size_t)(eq - *e), &eklen);
+      if (eklen == klen && strncmp(ek, ktrim, klen) == 0) {
+        return eq + 1;
+      }
+    }
+  }
+  return NULL;
+#endif
+}
+
 /* Read a single env var; undefined when unset. */
 static JSValue env_get(JSContext* ctx, const char* key) {
 #ifdef _WIN32
   char buf[32768];
-  DWORD n = GetEnvironmentVariableA(key, buf, sizeof(buf));
-  if (n == 0) return JS_UNDEFINED;
-  {
-    JSValue expanded = jsrt_expand_env_value(ctx, buf);
-    if (!JS_IsUndefined(expanded)) return expanded;
-  }
-  return JS_NewStringLen(ctx, buf, n);
-#else
-  const char* v = getenv(key);
+  const char* v = env_lookup_trimmed(key, buf, sizeof(buf));
   if (!v) return JS_UNDEFINED;
-  {
-    JSValue expanded = jsrt_expand_env_value(ctx, v);
-    if (!JS_IsUndefined(expanded)) return expanded;
-  }
-  return JS_NewString(ctx, v);
+#else
+  const char* v = env_lookup_trimmed(key, NULL, 0);
+  if (!v) return JS_UNDEFINED;
 #endif
+  /* value 首尾空白也 trim（export K= value 的空格） */
+  size_t vlen = 0;
+  const char* vt = jsrt_trim(v, &vlen);
+  return JS_NewStringLen(ctx, vt, vlen);
 }
 
 static void env_set(JSContext* ctx, const char* key, const char* val) {
   (void)ctx;
+  size_t klen = 0, vlen = 0;
+  const char* k = jsrt_trim(key, &klen);
+  const char* v = jsrt_trim(val, &vlen);
+  char* kbuf = (char*)js_malloc(ctx, klen + 1);
+  char* vbuf = (char*)js_malloc(ctx, vlen + 1);
+  if (!kbuf || !vbuf) {
+    if (kbuf) js_free(ctx, kbuf);
+    if (vbuf) js_free(ctx, vbuf);
+    return;
+  }
+  memcpy(kbuf, k, klen); kbuf[klen] = '\0';
+  memcpy(vbuf, v, vlen); vbuf[vlen] = '\0';
 #ifdef _WIN32
-  _putenv_s(key, val);
+  _putenv_s(kbuf, vbuf);
 #else
-  setenv(key, val, 1);
+  setenv(kbuf, vbuf, 1);
 #endif
+  js_free(ctx, kbuf);
+  js_free(ctx, vbuf);
 }
 
 static void env_del(const char* key) {
+  size_t klen = 0;
+  const char* k = jsrt_trim(key, &klen);
+  char kbuf[4096];
+  if (klen == 0 || klen >= sizeof(kbuf)) return;
+  memcpy(kbuf, k, klen); kbuf[klen] = '\0';
 #ifdef _WIN32
-  _putenv_s(key, "");
+  _putenv_s(kbuf, "");
 #else
-  unsetenv(key);
+  unsetenv(kbuf);
 #endif
 }
 
