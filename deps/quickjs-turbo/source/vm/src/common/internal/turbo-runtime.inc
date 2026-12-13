@@ -25,7 +25,8 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         !qjs_turbo_valid_tristate_rt(opts->property_ic) ||
         !qjs_turbo_valid_tristate_rt(opts->frame_backend) ||
         !qjs_turbo_valid_tristate_rt(opts->hybrid_gc) ||
-        !qjs_turbo_valid_tristate_rt(opts->binding_cell))
+        !qjs_turbo_valid_tristate_rt(opts->binding_cell) ||
+        opts->property_ic_warmup < QJS_TURBO_DEFAULT)
         return -1;
 
     if (opts->own_bytecode_tail != QJS_TURBO_DEFAULT)
@@ -95,8 +96,25 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
 JS_EXTERN size_t JS_PurgePropertyIC(JSRuntime *rt)
 {
 #ifdef QJS_PROPERTY_IC
-    js_len_cache_clear(rt);
-    return js_property_ic_purge(rt);
+    size_t freed = js_property_ic_purge(rt);
+    if (rt && !rt->current_stack_frame) {
+        /* js_property_ic_purge() only calls js_property_ic_free_mega() when
+         * property_ic_mega_cache is allocated; reclaim lazy fast_cache_slots[]
+         * even when mega cache was not allocated on this cycle. */
+        bool has_fast_cache = false;
+        for (size_t i = 0; i < sizeof(rt->fast_cache_slots) / sizeof(rt->fast_cache_slots[0]);
+             i++) {
+            if (rt->fast_cache_slots[i]) {
+                has_fast_cache = true;
+                break;
+            }
+        }
+        if (has_fast_cache)
+            js_property_ic_free_mega(rt);
+    } else {
+        js_len_cache_clear(rt);
+    }
+    return freed;
 #else
     (void)rt;
     return 0;

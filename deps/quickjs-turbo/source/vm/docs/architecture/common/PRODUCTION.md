@@ -30,6 +30,7 @@ JS_SetInterruptHandler(rt, my_timeout_cb, &deadline);
 | **Backend** | `-DQJS_FRAME_BACKEND=AUTO` (with `-S vm`) | Automatically selects native zero-JIT AOT assembly (`LINUX_X86_64`, `LINUX_AARCH64`, `WIN_X86_64`, `MACOS_ARM64`, `MACOS_X86_64`, `ANDROID_ARM64`, `WASM32_TURBO`) or safe `PORTABLE` fallback. |
 | **Debugger / CDP** | `-DQJS_DEBUGGER=OFF` (default) | Mandatory for untrusted production workloads: zero debugger overhead, byte-identical core (`OFF_CORE_SHA256`), no TCP/CDP surface. Enable `-DQJS_DEBUGGER=ON` only in staging/dev builds or host-bridged debug sessions. |
 | **Memory Protection** | Zero JIT, `0 RWX`, NX stack, PIE/PIC | Native backends ship with full DWARF CFI / Win64 SEH unwind tables and Linux CET-IBT (`endbr64`). |
+| **Linux Distro & `.so` Portability** | `manylinux_2_28` (`glibc <= 2.28`), `-fPIC`, standalone `musl` SDKs | Linux static SDKs are built with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` and CI-verified via `dlopen()` `.so` linking (`0 TEXTREL`, `0 STATIC_TLS`) and `vm/ci/verify_elf_sdk.py`. |
 | **Windows Static CRT** | `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` | Links cleanly against `KERNEL32.dll` only (CI-enforced PE import gate). |
 | **Offline / Python-Free Builds** | `-DQJS_USE_PREGEN_ASM=ON -DQJS_PREGEN_DIR=<sdk>/share/quickjs-turbo/pregen` | Every Release SDK ships pre-generated native/WASM sources so airgapped CI needs zero Python. |
 | **Non-CMake Consumers** | `pkg-config --cflags --libs quickjs-turbo` | Installed at `<prefix>/<libdir>/pkgconfig/quickjs-turbo.pc` alongside `quickjs-turboConfig.cmake` (static SDKs include platform link libs directly in `Libs:`; `--static` also works). Builds with `-DQJS_DEBUGGER=ON` also emit `-DQJS_DEBUGGER` / `-lpthread` and install `quickjs-turbo-cdp.pc`. |
@@ -60,7 +61,7 @@ If an unforeseen edge case appears in production, you can disable individual Tur
 
 ## 5. Versioning, ABI & Bytecode Compatibility
 
-- **Release scheme**: `v<upstream>-turbo.<N>` (e.g., `v0.17.0-turbo.12`). `<upstream>` pins the exact byte-identical QuickJS-NG release (`vm/cmake/QuickJSUpstreamPin.cmake`); `<N>` increments for Turbo releases on that upstream pin.
+- **Release scheme**: `v<upstream>-turbo.<N>` (e.g., `v0.17.0-turbo.13`). `<upstream>` pins the exact byte-identical QuickJS-NG release (`vm/cmake/QuickJSUpstreamPin.cmake`); `<N>` increments for Turbo releases on that upstream pin.
 - **C ABI**: 100% drop-in compatible with unmodified upstream `quickjs.h`; Turbo tuning APIs are additive in `quickjs-turbo.h`.
 - **Bytecode trust boundary**: Tracks QuickJS-NG v29 bytecode (`JS_WriteObject` / `JS_ReadObject`). **Only load precompiled bytecode produced by a trusted, integrity-verified writer matching the same engine build** — never deserialize untrusted or externally supplied bytecode directly. `JS_SetMemoryLimit`, `JS_SetMaxStackSize`, and `JS_SetInterruptHandler` bound runtime resource consumption only; they do **not** verify bytecode origin, authenticity, or integrity (matching upstream QuickJS-NG guidance). Bytecode decoding is additionally fuzzed under ASan+UBSan (`fuzz-continuous.yml`) as defense-in-depth.
 
@@ -75,6 +76,6 @@ Every GitHub Release publishes `SHA256SUMS.txt` and SLSA Build Provenance attest
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # 2. Verify GitHub SLSA Build Provenance (requires GitHub CLI `gh`)
-gh attestation verify quickjs-turbo-v0.17.0-turbo.12-linux-x86_64-sdk.tar.gz \
+gh attestation verify quickjs-turbo-v0.17.0-turbo.13-linux-x86_64-sdk.tar.gz \
   --repo rowanellis-113/quickjs-turbo
 ```

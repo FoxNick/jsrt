@@ -40,12 +40,62 @@ static int32_t eval_int32(JSContext *ctx, const char *code, const char *filename
     return out;
 }
 
+#if !defined(__wasi__)
+static void test_set_env_var(const char *name, const char *value)
+{
+#if defined(_WIN32)
+    assert(_putenv_s(name, value ? value : "") == 0);
+#else
+    assert((value ? setenv(name, value, 1) : unsetenv(name)) == 0);
+#endif
+}
+#endif
+
 static void test_process_info_and_defaults(void)
 {
     QJSTurboInfo info = {0};
     assert(QJS_GetTurboInfo(NULL, &info) == 0);
     assert(info.struct_size == sizeof(QJSTurboInfo));
     assert(info.backend_name != NULL && info.backend_name[0] != '\0');
+
+#if !defined(__wasi__)
+    /* QJT-1213-01: QJS_PROPERTY_IC_WARMUP must reject negative/non-numeric
+     * inputs (falling back to 0) instead of wrapping via strtoul to 2047. */
+    if (info.property_ic_compiled) {
+        const char *prev_env = getenv("QJS_PROPERTY_IC_WARMUP");
+        char saved[64];
+        int had_prev = 0;
+        if (prev_env) {
+            snprintf(saved, sizeof(saved), "%s", prev_env);
+            had_prev = 1;
+        }
+        const struct {
+            const char *val;
+            uint32_t expected;
+        } cases[] = {
+            {NULL, 0u},
+            {"", 0u},
+            {"-1", 0u},
+            {"-5", 0u},
+            {" -1", 0u},
+            {"+10", 0u},
+            {"abc", 0u},
+            {"10x", 0u},
+            {"0", 0u},
+            {"100", 100u},
+            {"2047", QJS_TURBO_PROPERTY_IC_WARMUP_MAX},
+            {"5000", QJS_TURBO_PROPERTY_IC_WARMUP_MAX},
+            {"999999999999999999999999999999", QJS_TURBO_PROPERTY_IC_WARMUP_MAX},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            test_set_env_var("QJS_PROPERTY_IC_WARMUP", cases[i].val);
+            QJSTurboInfo env_info = {0};
+            assert(QJS_GetTurboInfo(NULL, &env_info) == 0);
+            assert(env_info.property_ic_warmup == cases[i].expected);
+        }
+        test_set_env_var("QJS_PROPERTY_IC_WARMUP", had_prev ? saved : NULL);
+    }
+#endif
 
     QJSTurboOptions opts;
     QJS_TurboOptionsInit(&opts);
@@ -58,9 +108,37 @@ static void test_process_info_and_defaults(void)
     QJSTurboOptions bad = opts;
     bad.struct_size = 4;
     assert(QJS_SetTurboDefaults(&bad) != 0);
+
+    /* QJT-1213-03: Reject property_ic_warmup < QJS_TURBO_DEFAULT (-1) in both
+     * QJS_SetTurboDefaults and JS_SetRuntimeTurboOptions without mutating state. */
+    bad = opts;
+    bad.property_ic_warmup = -2;
+    assert(QJS_SetTurboDefaults(&bad) == -1);
+    bad.property_ic_warmup = INT32_MIN;
+    assert(QJS_SetTurboDefaults(&bad) == -1);
+    {
+        JSRuntime *rt = JS_NewRuntime();
+        assert(rt != NULL);
+        QJSTurboOptions ok_rt;
+        QJS_TurboOptionsInit(&ok_rt);
+        ok_rt.property_ic_warmup = 77;
+        assert(JS_SetRuntimeTurboOptions(rt, &ok_rt) == 0);
+        bad = opts;
+        bad.property_ic_warmup = -2;
+        assert(JS_SetRuntimeTurboOptions(rt, &bad) == -1);
+        bad.property_ic_warmup = INT32_MIN;
+        assert(JS_SetRuntimeTurboOptions(rt, &bad) == -1);
+        QJSTurboInfo rt_info = {0};
+        assert(QJS_GetTurboInfo(rt, &rt_info) == 0);
+        if (rt_info.property_ic_compiled)
+            assert(rt_info.property_ic_warmup == 77u);
+        JS_FreeRuntime(rt);
+    }
+
     QJSTurboOptions got;
     QJS_GetTurboDefaults(&got);
     assert(got.struct_size == sizeof(QJSTurboOptions));
+    assert(got.property_ic_warmup == QJS_TURBO_DEFAULT);
     assert(QJS_GetTurboInfo(NULL, NULL) != 0);
 
     printf("TURBO_INFO backend=%s id=%d pic_compiled=%d tail_on=%d pregen=%d\n", info.backend_name,
@@ -6771,9 +6849,176 @@ static void test_array_find_interrupt_and_root_straightline(void)
     assert(JS_IsException(tr));
     JS_FreeValue(ctx, JS_GetException(ctx));
 
+    /* 3. Zero-closure straightline mutator, template/method helper call tree,
+     * self-recursive guard, and read-only leaf IC warm-up parity. */
+    const char *sl_ext_src =
+        "globalThis.__presses = 0;\n"
+        "globalThis.__press_mutator = () => globalThis.__presses++;\n"
+        "const __PHOTOS = { a: 'imgA', b: 'imgB' };\n"
+        "function __photoUrl(name, size = 'medium') {\n"
+        "  return `https://example.test/${__PHOTOS[name]}?s=${size}`;\n"
+        "}\n"
+        "function __compact(n) {\n"
+        "  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);\n"
+        "}\n"
+        "function __fibRec(n) {\n"
+        "  return n < 2 ? n : __fibRec(n - 1) + __fibRec(n - 2);\n"
+        "}\n"
+        "const __fibClosure = (() => {\n"
+        "  const f = (n) => (n < 2 ? n : f(n - 1) + f(n - 2));\n"
+        "  return f;\n"
+        "})();\n"
+        "globalThis.__row_thunk = (() => {\n"
+        "  let cur = { id: 0, name: 'a', views: 1500 };\n"
+        "  return (id, views) => {\n"
+        "    cur.id = id;\n"
+        "    cur.views = views;\n"
+        "    return `${__photoUrl(cur.name, 'small')}|${__compact(cur.views)}`;\n"
+        "  };\n"
+        "})();\n"
+        "globalThis.__read_field_leaf = (o) => o.x;\n"
+        "globalThis.__loop_mutator = (n) => {\n"
+        "  const f = globalThis.__press_mutator;\n"
+        "  let last = 0;\n"
+        "  for (let i = 0; i < n; i++) last = f();\n"
+        "  return last;\n"
+        "};\n"
+        "globalThis.__fib_check = () => __fibRec(12) + __fibClosure(12);\n"
+        "globalThis.__leaf_obj = { x: 77 };\n"
+        "1;\n";
+    assert(eval_int32(ctx, sl_ext_src, "root_straightline_ext.js") == 1);
+
+    global = JS_GetGlobalObject(ctx);
+    JSValue press_fn = JS_GetPropertyStr(ctx, global, "__press_mutator");
+    JSValue row_thunk = JS_GetPropertyStr(ctx, global, "__row_thunk");
+    JSValue leaf_fn = JS_GetPropertyStr(ctx, global, "__read_field_leaf");
+    JSValue leaf_obj = JS_GetPropertyStr(ctx, global, "__leaf_obj");
+    JSValue loop_mut = JS_GetPropertyStr(ctx, global, "__loop_mutator");
+    JSValue fib_check = JS_GetPropertyStr(ctx, global, "__fib_check");
+    JS_FreeValue(ctx, global);
+
+    for (int i = 0; i < 32; i++) {
+        JSValue pr = JS_Call(ctx, press_fn, JS_UNDEFINED, 0, NULL);
+        assert(!JS_IsException(pr));
+        int32_t pv = -1;
+        assert(JS_ToInt32(ctx, &pv, pr) == 0 && pv == i);
+        JS_FreeValue(ctx, pr);
+
+        JSValue rargs[2] = {JS_NewInt32(ctx, i), JS_NewInt32(ctx, (i & 1) ? 2500 : 420)};
+        JSValue rr = JS_Call(ctx, row_thunk, JS_UNDEFINED, 2, rargs);
+        assert(!JS_IsException(rr));
+        const char *rs = JS_ToCString(ctx, rr);
+        assert(rs != NULL);
+        const char *want = (i & 1) ? "https://example.test/imgA?s=small|2.5k"
+                                   : "https://example.test/imgA?s=small|420";
+        assert(strcmp(rs, want) == 0);
+        JS_FreeCString(ctx, rs);
+        JS_FreeValue(ctx, rr);
+
+        JSValue lr = JS_Call(ctx, leaf_fn, JS_UNDEFINED, 1, &leaf_obj);
+        assert(!JS_IsException(lr));
+        int32_t lv = 0;
+        assert(JS_ToInt32(ctx, &lv, lr) == 0 && lv == 77);
+        JS_FreeValue(ctx, lr);
+    }
+
+    /* Non-poisoning check: calling mutator from a native JS loop after C root calls. */
+    JSValue lcnt = JS_NewInt32(ctx, 100);
+    JSValue lres = JS_Call(ctx, loop_mut, JS_UNDEFINED, 1, &lcnt);
+    assert(!JS_IsException(lres));
+    int32_t last_press = 0;
+    assert(JS_ToInt32(ctx, &last_press, lres) == 0 && last_press == 131);
+    JS_FreeValue(ctx, lres);
+
+    /* Self-recursive functions stay correct across both global and closure bindings. */
+    JSValue fres = JS_Call(ctx, fib_check, JS_UNDEFINED, 0, NULL);
+    assert(!JS_IsException(fres));
+    int32_t fval = 0;
+    assert(JS_ToInt32(ctx, &fval, fres) == 0 && fval == 288);
+    JS_FreeValue(ctx, fres);
+
+    JS_FreeValue(ctx, press_fn);
+    JS_FreeValue(ctx, row_thunk);
+    JS_FreeValue(ctx, leaf_fn);
+    JS_FreeValue(ctx, leaf_obj);
+    JS_FreeValue(ctx, loop_mut);
+    JS_FreeValue(ctx, fib_check);
+
+    /* 4. Small-heap startup growth (< 1 MiB) still reclaims cycles cleanly under Hybrid GC. */
+    const char *small_gc_src = "(() => {\n"
+                               "  function makeCycle() {\n"
+                               "    const a = { tag: 'small-cycle' };\n"
+                               "    const b = { peer: a };\n"
+                               "    a.peer = b;\n"
+                               "    return new WeakRef(a);\n"
+                               "  }\n"
+                               "  const wr = makeCycle();\n"
+                               "  for (let i = 0; i < 4000; i++) {\n"
+                               "    const x = { i, s: 'k' + i };\n"
+                               "    const y = { x };\n"
+                               "    x.y = y;\n"
+                               "  }\n"
+                               "  return wr.deref() === undefined ? 1 : 0;\n"
+                               "})();\n";
+    assert(eval_int32(ctx, small_gc_src, "small_heap_hybrid_gc.js") == 1);
+
     JS_FreeValue(ctx, sl_fn);
     JS_FreeValue(ctx, loop_fn);
     JS_FreeValue(ctx, throw_fn);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(st.live_allocs == 0 && st.live_bytes == 0);
+}
+
+static void test_purge_reclaims_rt_fast_cache_slots(void)
+{
+    F4TrackAlloc st = {0};
+    JSRuntime *rt = JS_NewRuntime2(&f4_track_mf, &st);
+    assert(rt != NULL);
+    QJSTurboOptions opts;
+    QJS_TurboOptionsInit(&opts);
+    opts.property_ic_warmup = 1000; /* Prevent IC slab / mega-cache allocation. */
+    assert(JS_SetRuntimeTurboOptions(rt, &opts) == 0);
+    JSContext *ctx = JS_NewContext(rt);
+    assert(ctx != NULL);
+
+    QJSTurboInfo info = {0};
+    assert(QJS_GetTurboInfo(rt, &info) == 0);
+
+    /* Populate lazy fast_cache_slots[] (string-key / string-atom / ctor / instanceof)
+     * while property_ic_slab_count == 0 and property_ic_mega_cache == NULL. */
+    const char *setup = "globalThis.__fc_probe = function(n) {\n"
+                        "  const o = { a: 1, b: 2 };\n"
+                        "  const k = 'k_' + n;\n"
+                        "  o[k] = n + 3;\n"
+                        "  const d = new Date(1700000000000 + n);\n"
+                        "  return (d instanceof Date) ? o[k] : -1;\n"
+                        "};\n"
+                        "__fc_probe(0);\n";
+    assert(eval_int32(ctx, setup, "fast_cache_purge_setup.js") == 3);
+
+    JS_RunGC(rt);
+    assert(QJS_GetTurboInfo(rt, &info) == 0);
+    assert(info.property_ic_slab_count == 0 && info.property_ic_bytes == 0);
+    size_t before_purge = st.live_bytes;
+
+    (void)JS_PurgePropertyIC(rt);
+    JS_RunGC(rt);
+    size_t after_purge = st.live_bytes;
+    if (info.property_ic_compiled && info.property_ic_enabled)
+        assert(before_purge > after_purge && (before_purge - after_purge) >= 4096u);
+    assert(JS_PurgePropertyIC(rt) == 0);
+
+    /* Re-run and re-purge: idle live bytes must return to exact after_purge baseline. */
+    for (int i = 0; i < 4; i++)
+        assert(eval_int32(ctx, "__fc_probe(0);", "fast_cache_purge_step.js") == 3);
+
+    JS_RunGC(rt);
+    (void)JS_PurgePropertyIC(rt);
+    JS_RunGC(rt);
+    assert(st.live_bytes == after_purge);
+    assert(JS_PurgePropertyIC(rt) == 0);
+
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     assert(st.live_allocs == 0 && st.live_bytes == 0);
@@ -6815,6 +7060,7 @@ int main(void)
     test_ic_binding_list_and_proto_eviction();
     test_borrowed_field_null_and_branch_fusion();
     test_array_find_interrupt_and_root_straightline();
+    test_purge_reclaims_rt_fast_cache_slots();
     puts("TURBO_API_PASS");
     return 0;
 }
