@@ -46,6 +46,7 @@ typedef struct {
   JSRTDomNode* body;
   JSValue document_obj;
   JSRTDomOrphan* orphans;   /* detached nodes kept alive until runtime teardown */
+  char* cookie;             /* document.cookie (simple in-memory store) */
 } JSRTDomState;
 
 JSRTDomState* JSRT_DomGetState(JSRT_Runtime* rt);

@@ -14,6 +14,7 @@ static JSValue jsrt_dom_document_write(JSContext* ctx, JSValueConst this_val, in
 static JSValue jsrt_dom_set_id(JSContext* ctx, JSValueConst this_val, JSValueConst val);
 static JSValue jsrt_dom_set_className(JSContext* ctx, JSValueConst this_val, JSValueConst val);
 void JSRT_DomRegisterExtraMethods(JSContext* ctx, JSValue proto);
+void JSRT_DomRegisterExtraGlobals(JSContext* ctx, JSRT_Runtime* rt);
 static JSValue jsrt_dom_createComment(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // DOMException name-to-code mapping according to Web IDL spec
@@ -337,6 +338,7 @@ void JSRT_DomFreeState(JSRT_Runtime* rt) {
   if (!rt || !rt->dom_state) return;
   JSRTDomState* st = (JSRTDomState*)rt->dom_state;
   if (rt->ctx && !JS_IsUndefined(st->document_obj)) JS_FreeValue(rt->ctx, st->document_obj);
+  free(st->cookie);
   /* free orphaned (detached) nodes first */
   JSRTDomOrphan* o = st->orphans;
   while (o) {
@@ -1403,6 +1405,8 @@ void JSRT_SetupDomBindings(JSRT_Runtime* rt) {
   JS_SetPropertyStr(ctx, g, "self", JS_DupValue(ctx, g));
   JS_FreeValue(ctx, g);
 
+  JSRT_DomRegisterExtraGlobals(ctx, rt);
+
   /* Inject pure-JS headless page loader (jsrt.loadPage / jsrt.getMediaUrls). */
   {
     JSValue loader = JS_Eval(ctx, JSRT_BROWSER_LOADER_JS, strlen(JSRT_BROWSER_LOADER_JS),
@@ -1547,4 +1551,49 @@ static JSValue jsrt_dom_createComment(JSContext* ctx, JSValueConst this_val, int
   JSRTDomNode* node = JSRT_DomNew(JS_GetRuntime(ctx), JSRT_DOM_NODE_COMMENT, NULL, text);
   JS_FreeCString(ctx, text);
   return node ? jsrt_dom_wrap(ctx, node) : JS_EXCEPTION;
+}
+
+/* document.cookie (simple in-memory string store) */
+static JSValue jsrt_dom_get_cookie(JSContext* ctx, JSValueConst this_val) {
+  (void)this_val;
+  JSRT_Runtime* jrt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  JSRTDomState* st = jrt ? JSRT_DomGetState(jrt) : NULL;
+  return JS_NewString(ctx, (st && st->cookie) ? st->cookie : "");
+}
+static JSValue jsrt_dom_set_cookie(JSContext* ctx, JSValueConst this_val, JSValueConst val) {
+  (void)this_val;
+  JSRT_Runtime* jrt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  if (!jrt) return JS_UNDEFINED;
+  if (!jrt->dom_state) jrt->dom_state = calloc(1, sizeof(JSRTDomState));
+  JSRTDomState* st = (JSRTDomState*)jrt->dom_state;
+  const char* s = JS_ToCString(ctx, val);
+  if (!s) return JS_EXCEPTION;
+  /* naive: keep last cookie string (enough for scripts that write/read own cookie) */
+  free(st->cookie);
+  st->cookie = jsrt_dom_strdup(s);
+  JS_FreeCString(ctx, s);
+  return JS_UNDEFINED;
+}
+
+/* Image constructor: new Image() -> HTMLImageElement-like object (a DOM element). */
+static JSValue jsrt_dom_Image_ctor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  (void)new_target;
+  JSRTDomNode* node = JSRT_DomNew(JS_GetRuntime(ctx), JSRT_DOM_NODE_ELEMENT, "img", NULL);
+  if (!node) return JS_EXCEPTION;
+  if (argc > 0 && JS_IsNumber(argv[0])) {
+    char buf[32]; snprintf(buf, sizeof(buf), "%d", (int)JS_ToInt32(ctx, NULL, argv[0]));
+    JSRT_DomSetAttr(JS_GetRuntime(ctx), node, "width", buf);
+  }
+  if (argc > 1 && JS_IsNumber(argv[1])) {
+    char buf[32]; snprintf(buf, sizeof(buf), "%d", (int)JS_ToInt32(ctx, NULL, argv[1]));
+    JSRT_DomSetAttr(JS_GetRuntime(ctx), node, "height", buf);
+  }
+  return jsrt_dom_wrap(ctx, node);
+}
+
+void JSRT_DomRegisterExtraGlobals(JSContext* ctx, JSRT_Runtime* rt) {
+  JSValue proto = JS_GetClassProto(ctx, JSRT_DomNodeClassID);
+  dom_proto_getset(ctx, proto, "cookie", jsrt_dom_get_cookie, jsrt_dom_set_cookie);
+  JS_SetPropertyStr(ctx, rt->global, "Image",
+                    JS_NewCFunction2(ctx, jsrt_dom_Image_ctor, "Image", 0, JS_CFUNC_constructor, 0));
 }
