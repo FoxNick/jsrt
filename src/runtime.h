@@ -47,6 +47,9 @@ typedef struct {
 
   // Module hook registry (for module.registerHooks())
   JSRTHookRegistry* hook_registry;
+
+  // Lightweight DOM state (opaque JSRTDomState*, owned per-runtime)
+  void* dom_state;
 } JSRT_Runtime;
 
 JSRT_Runtime* JSRT_RuntimeNew();

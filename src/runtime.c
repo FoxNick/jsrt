@@ -10,6 +10,7 @@
 #include <uv.h>
 
 #include "crypto/crypto.h"
+#include "std/dom.h"
 #include "http/fetch.h"
 #include "module/core/module_context.h"
 #include "module/core/module_loader.h"
@@ -327,6 +328,8 @@ JSRT_Runtime* JSRT_RuntimeNew() {
 }
 
 void JSRT_RuntimeFree(JSRT_Runtime* rt) {
+  // Free DOM state while JS objects/runtime still alive (finalizers may run).
+  JSRT_DomFreeState(rt);
   // Free JavaScript objects first to trigger finalizers while loop is still alive
   JSRT_RuntimeFreeDisposeValues(rt);
   JSRT_RuntimeFreeExceptionValues(rt);
