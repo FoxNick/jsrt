@@ -5,6 +5,7 @@
 
 // ServerResponse class functions
 JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv);
+JSValue js_http_response_init_generic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_http_response_write_head(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_http_response_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_http_response_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

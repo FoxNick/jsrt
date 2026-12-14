@@ -729,6 +729,116 @@ JSValue JSRT_InitNodeHttps(JSContext* ctx) {
   JS_SetPropertyStr(ctx, globalAgent, "protocol", JS_NewString(ctx, "https:"));
   JS_SetPropertyStr(ctx, https_obj, "globalAgent", globalAgent);
 
+  // Override https.request/get with a fetch-backed implementation.
+  // The legacy native request here was a stub that never performed I/O;
+  // Node's real https.request is what axios (http adapter) relies on.
+  // jsrt's native fetch() is fully implemented (libuv + BoringSSL), so route
+  // through it and adapt the Response into the ClientRequest/IncomingMessage
+  // shape axios expects (incl. async-iterable response body).
+  const char* fetch_glue =
+      "(function(mod){\n"
+      "  'use strict';\n"
+      "  var F = (typeof fetch === 'function') ? fetch : globalThis.fetch;\n"
+      "  function makeRequest(url, opts, cb){\n"
+      "    if (typeof url === 'object' && url !== null){\n"
+      "      opts = url; url = opts.href || opts.url;\n"
+      "      if (!url){ var proto=opts.protocol||'https:', host=opts.hostname||opts.host||'localhost', po=opts.port||(proto==='https:'?443:80), pa=opts.path||'/';\n"
+      "        url = proto+'//'+host+(po?(':'+po):'')+pa; }\n"
+      "    }\n"
+      "    if (typeof opts === 'function'){ cb = opts; opts = {}; }\n"
+      "    opts = opts || {};\n"
+      "    if (!url) throw new TypeError('https.request requires a URL');\n"
+      "    var headers = Object.assign({}, opts.headers||{});\n"
+      "    var method = (opts.method||'GET').toUpperCase();\n"
+      "    var listeners = {};\n"
+      "    var destroyed = false;\n"
+      "    var req = {\n"
+      "      method: method, headers: headers,\n"
+      "      on: function(ev,fn){ (listeners[ev]=listeners[ev]||[]).push(fn); return this; },\n"
+      "      once: function(ev,fn){ return this.on(ev,fn); },\n"
+      "      off: function(ev,fn){ if(listeners[ev]) listeners[ev]=listeners[ev].filter(function(f){return f!==fn;}); return this; },\n"
+      "      removeListener: function(ev,fn){ return this.off(ev,fn); },\n"
+      "      setHeader: function(k,v){ headers[k]=v; return this; },\n"
+      "      getHeader: function(k){ return headers[k]; },\n"
+      "      removeHeader: function(k){ delete headers[k]; },\n"
+      "      setTimeout: function(){ return this; },\n"
+      "      setNoDelay: function(){ return this; },\n"
+      "      setSocketKeepAlive: function(){ return this; },\n"
+      "      write: function(){ return true; },\n"
+      "      abort: function(){ destroyed=true; return this; },\n"
+      "      destroy: function(err){ destroyed=true; if(err) emit('error',err); return this; },\n"
+      "      end: function(body){\n"
+      "        if (destroyed) return this;\n"
+      "        var init = { method: method, headers: headers };\n"
+      "        if (body !== undefined && body !== null) init.body = body;\n"
+      "        if (opts.signal) init.signal = opts.signal;\n"
+      "        F(url, init).then(function(resp){\n"
+      "          var h = {};\n"
+      "          if (resp.headers && resp.headers.forEach) resp.headers.forEach(function(v,k){ h[k]=v; });\n"
+      "          var chunks = [];\n"
+      "          var resListeners = {};\n"
+      "          var reading = false;\n"
+      "          var res = {\n"
+      "            statusCode: resp.status, statusMessage: resp.statusText||'', headers: h,\n"
+      "            on: function(ev,fn){ (resListeners[ev]=resListeners[ev]||[]).push(fn); if(ev==='data'&&reading&&chunks.length){ for(var i=0;i<chunks.length;i++) fn(chunks[i]); chunks=[]; } return this; },\n"
+      "            once: function(ev,fn){ return this.on(ev,fn); },\n"
+      "            off: function(){ return this; }, removeListener: function(){ return this; },\n"
+      "            setEncoding: function(){ return this; }, resume: function(){ pump(); return this; },\n"
+      "            pipe: function(){ pump(); return this; },\n"
+      "            [Symbol.asyncIterator]: function(){\n"
+      "              return { next: function(){ return pumpNext().then(function(c){ return c===null?{done:true}:{done:false,value:c}; }); } };\n"
+      "            }\n"
+      "          };\n"
+      "          function emitRes(ev,arg){ (resListeners[ev]||[]).forEach(function(f){ try{f(arg);}catch(e){} }); }\n"
+      "          var queue=[], doneReading=false, waiting=null;\n"
+      "          function pumpNext(){\n"
+      "            if (queue.length) return Promise.resolve(queue.shift());\n"
+      "            if (doneReading) return Promise.resolve(null);\n"
+      "            return new Promise(function(resolve){ waiting=resolve; });\n"
+      "          }\n"
+      "          function pump(){\n"
+      "            if (reading) return; reading=true;\n"
+      "            var body = resp.body;\n"
+      "            if (body && typeof body.getReader === 'function'){\n"
+      "              var reader = body.getReader();\n"
+      "              (function read(){\n"
+      "                reader.read().then(function(r){\n"
+      "                  if (r.done){ doneReading=true; emitRes('end'); if(waiting){waiting(null);waiting=null;} return; }\n"
+      "                  var buf = (typeof Buffer!=='undefined' && Buffer.from) ? Buffer.from(r.value) : r.value;\n"
+      "                  emitRes('data', buf);\n"
+      "                  if (waiting){ waiting(buf); waiting=null; } else queue.push(buf);\n"
+      "                  read();\n"
+      "                }).catch(function(e){ emitRes('error',e); if(waiting){waiting(null);waiting=null;} });\n"
+      "              })();\n"
+      "            } else {\n"
+      "              resp.text().then(function(t){\n"
+      "                var buf = (typeof Buffer!=='undefined' && Buffer.from) ? Buffer.from(t,'utf8') : t;\n"
+      "                emitRes('data', buf); if(waiting){waiting(buf);waiting=null;} else queue.push(buf);\n"
+      "                doneReading=true; emitRes('end'); if(waiting){waiting(null);waiting=null;}\n"
+      "              }).catch(function(e){ emitRes('error',e); });\n"
+      "            }\n"
+      "          }\n"
+      "          if (cb) { try{cb(res);}catch(e){} }\n"
+      "          pump();\n"
+      "        }).catch(function(e){ emit('error', e); });\n"
+      "        return this;\n"
+      "      }\n"
+      "    };\n"
+      "    function emit(ev,arg){ (listeners[ev]||[]).forEach(function(f){ try{f(arg);}catch(e){} }); }\n"
+      "    return req;\n"
+      "  }\n"
+      "  mod.request = makeRequest;\n"
+      "  mod.get = function(u,o,cb){ return makeRequest(u,o,cb).end(); };\n"
+      "  return mod;\n"
+      "})";
+  JSValue glue_factory = JS_Eval(ctx, fetch_glue, strlen(fetch_glue), "<jsrt:https-fetch-glue>", JS_EVAL_TYPE_GLOBAL);
+  if (!JS_IsException(glue_factory)) {
+    JSValue r = JS_Call(ctx, glue_factory, JS_UNDEFINED, 1, &https_obj);
+    JS_FreeValue(ctx, r);
+  } else {
+    JS_FreeValue(ctx, glue_factory);
+  }
+
   return https_obj;
 }
 

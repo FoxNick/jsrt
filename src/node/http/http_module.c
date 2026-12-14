@@ -575,8 +575,11 @@ JSValue JSRT_InitNodeHttp(JSContext* ctx) {
   JSValue server_ctor = JS_NewCFunction2(ctx, js_http_server_constructor, "Server", 0, JS_CFUNC_constructor, 0);
   JSValue response_ctor =
       JS_NewCFunction2(ctx, js_http_response_constructor, "ServerResponse", 0, JS_CFUNC_constructor, 0);
+  // Node.js registers these as legacy callable constructors: `IncomingMessage.call(obj)`
+  // is legal and used by mock/legacy-inheritance patterns. JS_CFUNC_constructor would
+  // throw "must be called with new", so use constructor_or_func for requests.
   JSValue request_ctor =
-      JS_NewCFunction2(ctx, js_http_request_constructor, "IncomingMessage", 0, JS_CFUNC_constructor, 0);
+      JS_NewCFunction2(ctx, js_http_request_constructor, "IncomingMessage", 0, JS_CFUNC_constructor_or_func, 0);
 
   // Create constructors for client
   JSValue client_request_ctor =
@@ -610,6 +613,53 @@ JSValue JSRT_InitNodeHttp(JSContext* ctx) {
   JS_SetPropertyStr(ctx, response_proto, "constructor", JS_DupValue(ctx, response_ctor));
   JS_SetPropertyStr(ctx, request_proto, "constructor", JS_DupValue(ctx, request_ctor));
   JS_SetPropertyStr(ctx, client_request_proto, "constructor", JS_DupValue(ctx, client_request_ctor));
+
+  // Wrap ServerResponse in a JS function so `ServerResponse.call(obj)` works like
+  // Node's legacy callable constructor (ES5 inheritance / light-my-request mocks).
+  // A bare JS_CFUNC_constructor throws "must be called with new" when .call()'d.
+  {
+    JSValue init_fn = JS_NewCFunction(ctx, js_http_response_init_generic, "__jsrt_initServerResponse", 0);
+    const char* wrapper_src =
+        "(function(nativeCtor, init) {\n"
+        "  'use strict';\n"
+        "  function ServerResponse(req) {\n"
+        "    if (new.target) {\n"
+        "      return Reflect.construct(nativeCtor, [req], new.target);\n"
+        "    }\n"
+        "    if (this !== undefined && this !== globalThis) {\n"
+        "      init.call(this, req);\n"
+        "      return this;\n"
+        "    }\n"
+        "    return Reflect.construct(nativeCtor, [req]);\n"
+        "  }\n"
+        "  ServerResponse.prototype = nativeCtor.prototype;\n"
+        "  Object.defineProperty(ServerResponse.prototype, 'constructor', {\n"
+        "    value: ServerResponse, writable: true, configurable: true\n"
+        "  });\n"
+        "  Object.setPrototypeOf(ServerResponse, nativeCtor);\n"
+        "  ServerResponse.__native = nativeCtor;\n"
+        "  return ServerResponse;\n"
+        "})";
+    JSValue factory = JS_Eval(ctx, wrapper_src, strlen(wrapper_src),
+                              "<jsrt:server-response-wrapper>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(factory)) {
+      JS_FreeValue(ctx, init_fn);
+      JS_FreeValue(ctx, factory);
+    } else {
+      JSValue args[2] = {JS_DupValue(ctx, response_ctor), JS_DupValue(ctx, init_fn)};
+      JSValue wrapper = JS_Call(ctx, factory, JS_UNDEFINED, 2, args);
+      JS_FreeValue(ctx, args[0]);
+      JS_FreeValue(ctx, args[1]);
+      JS_FreeValue(ctx, factory);
+      if (!JS_IsException(wrapper)) {
+        JS_FreeValue(ctx, response_ctor);
+        response_ctor = wrapper;
+      } else {
+        JS_FreeValue(ctx, wrapper);
+      }
+    }
+    JS_FreeValue(ctx, init_fn);
+  }
 
   // Export constructors
   JS_SetPropertyStr(ctx, http_module, "Server", server_ctor);

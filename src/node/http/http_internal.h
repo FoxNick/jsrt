@@ -664,6 +664,7 @@ void js_http_request_finalizer(JSRuntime* rt, JSValue val);
 
 /** @brief Constructor for ServerResponse objects */
 JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv);
+JSValue js_http_response_init_generic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 /**
  * @brief Writes response status line and headers

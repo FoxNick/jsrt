@@ -79,7 +79,7 @@ JSValue js_process_get_versions(JSContext* ctx, JSValueConst this_val, int argc,
 #endif
 
   // Add Node.js compatibility version
-  JS_SetPropertyStr(ctx, versions_obj, "node", JS_NewString(ctx, "18.0.0"));
+  JS_SetPropertyStr(ctx, versions_obj, "node", JS_NewString(ctx, "20.19.0"));
 
   // Add V8 compatibility version (for compatibility)
   JS_SetPropertyStr(ctx, versions_obj, "v8", JS_NewString(ctx, "10.2.154.26"));

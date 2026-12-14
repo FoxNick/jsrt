@@ -10,9 +10,48 @@
 // Forward declaration
 static JSValue js_http_response_headers_sent(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+// Fetch JSHttpResponse state from . Native ServerResponse objects carry it
+// in the class Opaque slot; legacy-inheritance mock objects (ServerResponse.call(obj),
+// e.g. light-my-request) are plain JS objects of a different class_id, so the Opaque
+// lookup fails. For those we stash the pointer in a hidden numeric property instead.
+static JSAtom jsrt_res_ptr_atom = JS_ATOM_NULL;
+static JSHttpResponse* js_get_response(JSContext* ctx, JSValueConst this_val) {
+  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  if (res) return res;
+  if (jsrt_res_ptr_atom == JS_ATOM_NULL) jsrt_res_ptr_atom = JS_NewAtom(ctx, "__jsrtResPtr");
+  JSValue pv = JS_GetProperty(ctx, this_val, jsrt_res_ptr_atom);
+  if (JS_IsNumber(pv)) {
+    int64_t ip = 0;
+    if (JS_ToInt64(ctx, &ip, pv) == 0 && ip) res = (JSHttpResponse*)(intptr_t)ip;
+  }
+  JS_FreeValue(ctx, pv);
+  return res;
+}
+
+// Node's ServerResponse.assignSocket(socket): attach a socket for writing.
+// light-my-request calls this on mock responses; without it ES5-inheritance
+// mocks fail with "assignSocket is not a function".
+JSValue js_http_response_assign_socket(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSHttpResponse* res = js_get_response(ctx, this_val);
+  if (!res) return JS_ThrowTypeError(ctx, "assignSocket called on non-ServerResponse");
+  if (argc < 1 || !JS_IsObject(argv[0])) {
+    return JS_ThrowTypeError(ctx, "assignSocket requires a socket object");
+  }
+  if (!JS_IsUndefined(res->socket)) JS_FreeValue(ctx, res->socket);
+  res->socket = JS_DupValue(ctx, argv[0]);
+  return JS_DupValue(ctx, this_val);
+}
+
+// Node aliases: response.socket === response.connection. light-my-request
+// mocks call `this.connection.once(...)` after assignSocket().
+JSValue js_http_response_get_socket(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSHttpResponse* res = js_get_response(ctx, this_val);
+  return res && !JS_IsUndefined(res->socket) ? JS_DupValue(ctx, res->socket) : JS_NULL;
+}
+
 // Response writeHead method
 JSValue js_http_response_write_head(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || res->headers_sent) {
     return JS_ThrowTypeError(ctx, "Headers already sent");
   }
@@ -163,7 +202,7 @@ static void http_response_flush_buffer(JSHttpResponse* res) {
 
 // Response write method
 JSValue js_http_response_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -345,7 +384,7 @@ JSValue js_http_response_write(JSContext* ctx, JSValueConst this_val, int argc, 
 
 // Response end method
 JSValue js_http_response_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -435,7 +474,7 @@ JSValue js_http_response_end(JSContext* ctx, JSValueConst this_val, int argc, JS
 
 // Response setHeader method
 JSValue js_http_response_set_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || res->headers_sent) {
     return JS_ThrowTypeError(ctx, "Headers already sent");
   }
@@ -470,7 +509,7 @@ JSValue js_http_response_set_header(JSContext* ctx, JSValueConst this_val, int a
 
 // Response getHeader method
 JSValue js_http_response_get_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -504,7 +543,7 @@ JSValue js_http_response_get_header(JSContext* ctx, JSValueConst this_val, int a
 
 // Response removeHeader method
 JSValue js_http_response_remove_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || res->headers_sent) {
     return JS_ThrowTypeError(ctx, "Headers already sent");
   }
@@ -538,7 +577,7 @@ JSValue js_http_response_remove_header(JSContext* ctx, JSValueConst this_val, in
 
 // Response getHeaders method
 JSValue js_http_response_get_headers(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -549,7 +588,7 @@ JSValue js_http_response_get_headers(JSContext* ctx, JSValueConst this_val, int 
 
 // Response hasHeader method
 JSValue js_http_response_has_header(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_FALSE;
   }
@@ -588,7 +627,7 @@ JSValue js_http_response_has_header(JSContext* ctx, JSValueConst this_val, int a
 
 // Response writeContinue method - sends 100 Continue
 JSValue js_http_response_write_continue(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -611,7 +650,7 @@ JSValue js_http_response_write_continue(JSContext* ctx, JSValueConst this_val, i
 
 // Response writeProcessing method - sends 102 Processing (Phase 5.4.4)
 JSValue js_http_response_write_processing(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -634,7 +673,7 @@ JSValue js_http_response_write_processing(JSContext* ctx, JSValueConst this_val,
 
 // Phase 5.4.5: Generic method for sending informational (1xx) responses
 JSValue js_http_response_write_early_hints(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -694,11 +733,12 @@ JSValue js_http_response_write_early_hints(JSContext* ctx, JSValueConst this_val
 }
 
 // ServerResponse constructor
-JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
-  JSValue obj = JS_NewObjectClass(ctx, js_http_response_class_id);
-  if (JS_IsException(obj)) {
-    return obj;
-  }
+// Initialize an existing object as a ServerResponse. Shared by the native
+// constructor (new ServerResponse()) and the JS wrapper (ServerResponse.call(this)
+// ES5-inheritance pattern used by light-my-request / undici).
+static JSValue js_http_response_init_on(JSContext* ctx, JSValueConst obj) {
+  // Already initialized -> no-op (avoid double-init leaking Opaque).
+  if (JS_GetOpaque(obj, js_http_response_class_id) != NULL) return JS_DupValue(ctx, obj);
 
   JSHttpResponse* res = calloc(1, sizeof(JSHttpResponse));
   if (!res) {
@@ -713,6 +753,7 @@ JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, in
   res->status_code = 0;
   res->use_chunked = false;
   res->headers = JS_NewObject(ctx);
+  res->socket = JS_UNDEFINED;
 
   // Phase 4.2: Initialize Writable stream data
   res->stream = calloc(1, sizeof(JSStreamData));
@@ -748,6 +789,12 @@ JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, in
 
   JS_SetOpaque(obj, res);
 
+  // Also stash the state pointer as a hidden property so legacy-inheritance mock
+  // objects (plain JS objects with a different class_id) can retrieve it via
+  // js_get_response(). Native ServerResponse objects still use the Opaque slot.
+  if (jsrt_res_ptr_atom == JS_ATOM_NULL) jsrt_res_ptr_atom = JS_NewAtom(ctx, "__jsrtResPtr");
+  JS_SetProperty(ctx, obj, jsrt_res_ptr_atom, JS_NewInt64(ctx, (int64_t)(intptr_t)res));
+
   // Add response methods
   JS_SetPropertyStr(ctx, obj, "writeHead", JS_NewCFunction(ctx, js_http_response_write_head, "writeHead", 3));
   JS_SetPropertyStr(ctx, obj, "write", JS_NewCFunction(ctx, js_http_response_write, "write", 1));
@@ -770,6 +817,17 @@ JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, in
   JS_SetPropertyStr(ctx, obj, "cork", JS_NewCFunction(ctx, js_http_response_cork, "cork", 0));
   JS_SetPropertyStr(ctx, obj, "uncork", JS_NewCFunction(ctx, js_http_response_uncork, "uncork", 0));
   JS_SetPropertyStr(ctx, obj, "destroy", JS_NewCFunction(ctx, js_http_response_destroy, "destroy", 1));
+  JS_SetPropertyStr(ctx, obj, "assignSocket", JS_NewCFunction(ctx, js_http_response_assign_socket, "assignSocket", 1));
+  JSAtom socket_atom = JS_NewAtom(ctx, "socket");
+  JS_DefinePropertyGetSet(ctx, obj, socket_atom,
+                          JS_NewCFunction(ctx, js_http_response_get_socket, "get socket", 0),
+                          JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+  JS_FreeAtom(ctx, socket_atom);
+  JSAtom conn_atom = JS_NewAtom(ctx, "connection");
+  JS_DefinePropertyGetSet(ctx, obj, conn_atom,
+                          JS_NewCFunction(ctx, js_http_response_get_socket, "get connection", 0),
+                          JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+  JS_FreeAtom(ctx, conn_atom);
 
   // Add properties
   JS_SetPropertyStr(ctx, obj, "statusCode", JS_NewInt32(ctx, 200));
@@ -818,6 +876,26 @@ JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, in
   return obj;
 }
 
+// Native constructor: create a fresh ServerResponse object then initialize it.
+JSValue js_http_response_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  JSValue obj = JS_NewObjectClass(ctx, js_http_response_class_id);
+  if (JS_IsException(obj)) return obj;
+  JSValue r = js_http_response_init_on(ctx, obj);
+  if (JS_IsException(r)) { JS_FreeValue(ctx, obj); return r; }
+  JS_FreeValue(ctx, r);  // init_on returns a dup of obj
+  return obj;
+}
+
+// Generic init exposed to the JS wrapper: initializes the given `this` object.
+// This is what makes `ServerResponse.call(thisObj)` work like Node's legacy
+// callable constructor (light-my-request / undici mock response pattern).
+JSValue js_http_response_init_generic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (!JS_IsObject(this_val)) {
+    return JS_ThrowTypeError(ctx, "ServerResponse init requires an object as this");
+  }
+  return js_http_response_init_on(ctx, this_val);
+}
+
 // ServerResponse finalizer
 void js_http_response_finalizer(JSRuntime* rt, JSValue val) {
   JSHttpResponse* res = JS_GetOpaque(val, js_http_response_class_id);
@@ -851,7 +929,7 @@ void js_http_response_finalizer(JSRuntime* rt, JSValue val) {
 
 // cork() - Buffer writes
 JSValue js_http_response_cork(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -864,7 +942,7 @@ JSValue js_http_response_cork(JSContext* ctx, JSValueConst this_val, int argc, J
 
 // uncork() - Flush buffered writes
 JSValue js_http_response_uncork(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }
@@ -898,7 +976,7 @@ JSValue js_http_response_uncork(JSContext* ctx, JSValueConst this_val, int argc,
 
 // Property getters for Writable stream properties
 JSValue js_http_response_writable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_FALSE;
   }
@@ -907,7 +985,7 @@ JSValue js_http_response_writable(JSContext* ctx, JSValueConst this_val, int arg
 }
 
 JSValue js_http_response_writable_ended(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_FALSE;
   }
@@ -915,7 +993,7 @@ JSValue js_http_response_writable_ended(JSContext* ctx, JSValueConst this_val, i
 }
 
 JSValue js_http_response_writable_finished(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_FALSE;
   }
@@ -923,7 +1001,7 @@ JSValue js_http_response_writable_finished(JSContext* ctx, JSValueConst this_val
 }
 
 JSValue js_http_response_writable_high_water_mark(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_NewInt32(ctx, 0);
   }
@@ -931,7 +1009,7 @@ JSValue js_http_response_writable_high_water_mark(JSContext* ctx, JSValueConst t
 }
 
 JSValue js_http_response_destroyed(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_FALSE;
   }
@@ -940,7 +1018,7 @@ JSValue js_http_response_destroyed(JSContext* ctx, JSValueConst this_val, int ar
 
 // Getter for headersSent property (dynamic)
 static JSValue js_http_response_headers_sent(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res) {
     return JS_FALSE;
   }
@@ -948,7 +1026,7 @@ static JSValue js_http_response_headers_sent(JSContext* ctx, JSValueConst this_v
 }
 
 JSValue js_http_response_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
+  JSHttpResponse* res = js_get_response(ctx, this_val);
   if (!res || !res->stream) {
     return JS_ThrowTypeError(ctx, "Invalid response object");
   }

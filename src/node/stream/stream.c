@@ -740,6 +740,57 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
 
   transform_wrapper = transform_wrapper_local;
 
+  // Create Readable JS wrapper that properly handles:
+  // 1. new Readable() - creates new object with Readable.prototype
+  // 2. Readable.call(this) - initializes on existing object (ES5 util.inherits
+  //    pattern, e.g. undici/follow-redirects), which standard Node.js supports
+  //    but a native JS_CFUNC_constructor rejects with "must be called with new".
+  // 3. Readable() without new - creates new object
+  JSValue readable_init_fn = JS_NewCFunction(ctx, js_stream_init_generic, "__jsrt_readable_init", 0);
+  const char* readable_wrapper_src =
+      "(function(nativeCtor, init) {\n"
+      "  'use strict';\n"
+      "  function Readable(options) {\n"
+      "    if (new.target) {\n"
+      "      init.call(this, options);\n"
+      "      return this;\n"
+      "    } else if (this !== undefined && this !== globalThis) {\n"
+      "      init.call(this, options);\n"
+      "      return this;\n"
+      "    } else {\n"
+      "      const obj = Object.create(Readable.prototype);\n"
+      "      init.call(obj, options);\n"
+      "      return obj;\n"
+      "    }\n"
+      "  }\n"
+      "  Readable.prototype = nativeCtor.prototype;\n"
+      "  Object.defineProperty(Readable.prototype, 'constructor', {\n"
+      "    value: Readable, writable: true, configurable: true\n"
+      "  });\n"
+      "  Object.setPrototypeOf(Readable, nativeCtor);\n"
+      "  Readable.__native = nativeCtor;\n"
+      "  return Readable;\n"
+      "})";
+  JSValue readable_wrapper_factory = JS_Eval(ctx, readable_wrapper_src, strlen(readable_wrapper_src),
+                                              "<jsrt:stream-readable-wrapper>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(readable_wrapper_factory)) {
+    JS_FreeValue(ctx, readable_init_fn);
+    JS_FreeValue(ctx, readable_wrapper_factory);
+  } else {
+    JSValue readable_wrapper_args[2] = {JS_DupValue(ctx, readable_ctor), JS_DupValue(ctx, readable_init_fn)};
+    JSValue readable_wrapper_local = JS_Call(ctx, readable_wrapper_factory, JS_UNDEFINED, 2, readable_wrapper_args);
+    JS_FreeValue(ctx, readable_wrapper_args[0]);
+    JS_FreeValue(ctx, readable_wrapper_args[1]);
+    JS_FreeValue(ctx, readable_wrapper_factory);
+    if (!JS_IsException(readable_wrapper_local)) {
+      JS_FreeValue(ctx, readable_ctor);
+      readable_ctor = readable_wrapper_local;
+    } else {
+      JS_FreeValue(ctx, readable_wrapper_local);
+    }
+  }
+  JS_FreeValue(ctx, readable_init_fn);
+
   // Create Writable JS wrapper that properly handles:
   // 1. new Writable() - creates new object with Writable.prototype
   // 2. Writable.call(this) - initializes on existing object (follow-redirects pattern)

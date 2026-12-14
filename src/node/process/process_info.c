@@ -83,7 +83,7 @@ static JSValue js_process_versions_get(JSContext* ctx, JSValueConst this_val, in
   JS_SetPropertyStr(ctx, versions, "quickjs", JS_NewString(ctx, "2024-01-13"));
 
   // Add Node.js compatible version for compatibility
-  JS_SetPropertyStr(ctx, versions, "node", JS_NewString(ctx, "20.0.0"));
+  JS_SetPropertyStr(ctx, versions, "node", JS_NewString(ctx, "20.19.0"));
 
   // Add V8 version for compatibility
   JS_SetPropertyStr(ctx, versions, "v8", JS_NewString(ctx, "11.3.244.8"));
