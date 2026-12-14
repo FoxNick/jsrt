@@ -74,6 +74,11 @@ static void safe_putint(int v) {
 static void segfault_handler(int sig, siginfo_t* info, void* ucontext) {
   safe_puts("\n=== FATAL "); safe_puts(sig_name(sig));
   safe_puts(" (signal "); safe_putint(sig); safe_puts(") ===\n");
+  /* ASLR anchor: runtime address of a known symbol. Subtract its link-time
+   * offset (nm <jsrt> | grep segfault_handler) to get the load base, then
+   * addr2line every frame below with: llvm-addr2line -e <jsrt> <frame - base>.
+   * This makes device backtraces exactly symbolizable regardless of PIE base. */
+  safe_puts("ASLR_ANCHOR segfault_handler="); safe_putptr((void*)&segfault_handler); safe_puts("\n");
   /* si_addr is the exact faulting address: a small/ASCII value means a wild
    * pointer dereference, ~0 means null+offset, a stack address means overflow. */
   if (info) {
