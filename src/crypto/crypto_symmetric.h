@@ -25,7 +25,7 @@
 #define JSRT_AES_CTR_IV_SIZE 16  // 128 bits (counter block)
 
 // Symmetric encryption algorithm types
-typedef enum { JSRT_SYMMETRIC_AES_CBC = 0, JSRT_SYMMETRIC_AES_GCM, JSRT_SYMMETRIC_AES_CTR } jsrt_symmetric_algorithm_t;
+typedef enum { JSRT_SYMMETRIC_AES_CBC = 0, JSRT_SYMMETRIC_AES_GCM, JSRT_SYMMETRIC_AES_CTR, JSRT_SYMMETRIC_AES_ECB } jsrt_symmetric_algorithm_t;
 
 // Symmetric encryption parameters
 typedef struct {
@@ -91,6 +91,9 @@ typedef struct {
   const void* (*EVP_aes_128_ctr)(void);
   const void* (*EVP_aes_192_ctr)(void);
   const void* (*EVP_aes_256_ctr)(void);
+  const void* (*EVP_aes_128_ecb)(void);
+  const void* (*EVP_aes_192_ecb)(void);
+  const void* (*EVP_aes_256_ecb)(void);
 
   // Context management
   void* (*EVP_CIPHER_CTX_new)(void);
@@ -110,6 +113,9 @@ typedef struct {
 
   // GCM specific functions
   int (*EVP_CIPHER_CTX_ctrl)(void* ctx, int type, int arg, void* ptr);
+
+  // Padding control (cipher.setAutoPadding)
+  int (*EVP_CIPHER_CTX_set_padding)(void* ctx, int padding);
 
   // Random number generation
   int (*RAND_bytes)(unsigned char* buf, int num);

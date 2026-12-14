@@ -33,6 +33,9 @@ static bool load_symmetric_functions(void) {
   openssl_symmetric_funcs.EVP_aes_128_ctr = JSRT_DLSYM(openssl_handle, "EVP_aes_128_ctr");
   openssl_symmetric_funcs.EVP_aes_192_ctr = JSRT_DLSYM(openssl_handle, "EVP_aes_192_ctr");
   openssl_symmetric_funcs.EVP_aes_256_ctr = JSRT_DLSYM(openssl_handle, "EVP_aes_256_ctr");
+  openssl_symmetric_funcs.EVP_aes_128_ecb = JSRT_DLSYM(openssl_handle, "EVP_aes_128_ecb");
+  openssl_symmetric_funcs.EVP_aes_192_ecb = JSRT_DLSYM(openssl_handle, "EVP_aes_192_ecb");
+  openssl_symmetric_funcs.EVP_aes_256_ecb = JSRT_DLSYM(openssl_handle, "EVP_aes_256_ecb");
 
   // Load context management functions
   openssl_symmetric_funcs.EVP_CIPHER_CTX_new = JSRT_DLSYM(openssl_handle, "EVP_CIPHER_CTX_new");
@@ -50,6 +53,7 @@ static bool load_symmetric_functions(void) {
 
   // Load GCM specific functions
   openssl_symmetric_funcs.EVP_CIPHER_CTX_ctrl = JSRT_DLSYM(openssl_handle, "EVP_CIPHER_CTX_ctrl");
+  openssl_symmetric_funcs.EVP_CIPHER_CTX_set_padding = JSRT_DLSYM(openssl_handle, "EVP_CIPHER_CTX_set_padding");
 
   // Load random function for key generation
   openssl_symmetric_funcs.RAND_bytes = JSRT_DLSYM(openssl_handle, "RAND_bytes");

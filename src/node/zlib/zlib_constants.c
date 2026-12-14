@@ -69,33 +69,56 @@ void zlib_export_constants(JSContext* ctx, JSValue exports) {
   JS_SetPropertyStr(ctx, exports, "constants", constants);
 }
 
+// Node-compatible byte source for zlib.crc32 / zlib.adler32:
+// data may be a string (UTF-8) or a Buffer / TypedArray / DataView /
+// ArrayBuffer.  A string's C string must stay alive until hashing is done,
+// so the caller frees it via the returned `owned_cstr`.
+// Returns 0 on success, -1 on type error (with a TypeError pending).
+static int zlib_hash_input(JSContext* ctx, JSValueConst value,
+                           const uint8_t** data, size_t* len,
+                           const char** owned_cstr) {
+  *owned_cstr = NULL;
+  if (JS_IsString(value)) {
+    size_t slen = 0;
+    const char* s = JS_ToCStringLen(ctx, &slen, value);
+    if (!s) return -1;
+    *data = (const uint8_t*)s;
+    *len = slen;
+    *owned_cstr = s;
+    return 0;
+  }
+  jsrt_str_t view;
+  if (JS_IsException(jsrt_typed_array_data(ctx, value, &view))) {
+    return -1;
+  }
+  *data = view.start;
+  *len = view.length;
+  return 0;
+}
+
 // Implement crc32 utility
 static JSValue js_zlib_crc32(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "crc32 requires at least 1 argument");
   }
 
-  // Get buffer data (TypedArray / DataView / ArrayBuffer). jsrt_typed_array_data
-  // honours byteOffset so subarray views are hashed correctly (the previous
-  // JS_GetTypedArrayBuffer(... NULL, NULL, NULL) lookup ignored byteOffset).
-  jsrt_str_t data_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
-    return JS_ThrowTypeError(ctx, "argument must be a Buffer, TypedArray, DataView, or ArrayBuffer");
+  const uint8_t* data = NULL;
+  size_t data_len = 0;
+  const char* owned = NULL;
+  if (zlib_hash_input(ctx, argv[0], &data, &data_len, &owned) < 0) {
+    return JS_ThrowTypeError(ctx, "argument must be a string, Buffer, TypedArray, DataView, or ArrayBuffer");
   }
-  const uint8_t* data = data_view.start;
-  size_t data_len = data_view.length;
 
-  // Get initial value if provided
   uint32_t initial = 0;
   if (argc > 1 && !JS_IsUndefined(argv[1])) {
     if (JS_ToUint32(ctx, &initial, argv[1]) < 0) {
+      if (owned) JS_FreeCString(ctx, owned);
       return JS_EXCEPTION;
     }
   }
 
-  // Calculate CRC32
   uint32_t result = crc32(initial, data, data_len);
-
+  if (owned) JS_FreeCString(ctx, owned);
   return JS_NewUint32(ctx, result);
 }
 
@@ -105,26 +128,25 @@ static JSValue js_zlib_adler32(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_ThrowTypeError(ctx, "adler32 requires at least 1 argument");
   }
 
-  // Get buffer data (TypedArray / DataView / ArrayBuffer). jsrt_typed_array_data
-  // honours byteOffset so subarray views are hashed correctly (the previous
-  // JS_GetTypedArrayBuffer(... NULL, NULL, NULL) lookup ignored byteOffset).
-  jsrt_str_t data_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
-    return JS_ThrowTypeError(ctx, "argument must be a Buffer, TypedArray, DataView, or ArrayBuffer");
+  const uint8_t* data = NULL;
+  size_t data_len = 0;
+  const char* owned = NULL;
+  if (zlib_hash_input(ctx, argv[0], &data, &data_len, &owned) < 0) {
+    return JS_ThrowTypeError(ctx, "argument must be a string, Buffer, TypedArray, DataView, or ArrayBuffer");
   }
-  const uint8_t* data = data_view.start;
-  size_t data_len = data_view.length;
 
   // Get initial value if provided
   uint32_t initial = 1;  // adler32 starts with 1
   if (argc > 1 && !JS_IsUndefined(argv[1])) {
     if (JS_ToUint32(ctx, &initial, argv[1]) < 0) {
+      if (owned) JS_FreeCString(ctx, owned);
       return JS_EXCEPTION;
     }
   }
 
   // Calculate Adler-32
   uint32_t result = adler32(initial, data, data_len);
+  if (owned) JS_FreeCString(ctx, owned);
 
   return JS_NewUint32(ctx, result);
 }

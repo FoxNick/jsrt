@@ -125,25 +125,43 @@ JSValue js_http_server_listen(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_ThrowTypeError(ctx, "net.Server.listen is not a function");
   }
 
-  // Forward 'listening' event from net server to HTTP server
-  // In Node.js, http.Server extends net.Server so events are shared.
-  // In jsrt they are separate objects, so we need to forward the event.
+  // Forward 'listening' from the net server to the HTTP server.
+  // Node.js fires 'listening' asynchronously (next tick), so listeners
+  // registered right after listen() must still receive it.  jsrt's net server
+  // emits 'listening' on its next-tick timer; hook net's once('listening') so
+  // the HTTP server re-emits at the same (async) time.  A synchronous forward
+  // here would fire before callers attach their once('listening') handlers,
+  // leaving promises waiting on the event pending forever (fastify & co.).
   JSValue net_listening = JS_GetPropertyStr(ctx, server->net_server, "listening");
   bool is_listening = JS_ToBool(ctx, net_listening);
   JS_FreeValue(ctx, net_listening);
 
   if (is_listening) {
-    // Set listening property on HTTP server
+    // Set listening property on HTTP server right away (matches Node, which
+    // sets it synchronously) but defer the event emission to the net server's
+    // async 'listening' event.
     JS_SetPropertyStr(ctx, this_val, "listening", JS_TRUE);
+  }
 
-    // Emit 'listening' event on the HTTP server
-    JSValue emit = JS_GetPropertyStr(ctx, this_val, "emit");
-    if (JS_IsFunction(ctx, emit)) {
-      JSValue args[] = {JS_NewString(ctx, "listening")};
-      JS_Call(ctx, emit, this_val, 1, args);
-      JS_FreeValue(ctx, args[0]);
+  // Register a one-shot forwarder on the net server's async 'listening' event.
+  // Implemented in JS to reuse the EventEmitter machinery cleanly.
+  {
+    const char* fwd_src =
+      "(function(httpSrv, netSrv) {"
+      "  netSrv.once('listening', function(){ httpSrv.emit('listening'); });"
+      "})";
+    JSValue fwd = JS_Eval(ctx, fwd_src, strlen(fwd_src), "<http-listening-fwd>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fwd)) {
+      JSValue a[2] = {JS_DupValue(ctx, this_val), JS_DupValue(ctx, server->net_server)};
+      JSValue r = JS_Call(ctx, fwd, JS_UNDEFINED, 2, a);
+      if (JS_IsException(r)) { JSValue ex = JS_GetException(ctx); JS_FreeValue(ctx, ex); }
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, a[0]);
+      JS_FreeValue(ctx, a[1]);
+    } else {
+      JSValue ex = JS_GetException(ctx); JS_FreeValue(ctx, ex);
     }
-    JS_FreeValue(ctx, emit);
+    JS_FreeValue(ctx, fwd);
   }
 
   // Return the HTTP server object for chaining (like Node.js does)

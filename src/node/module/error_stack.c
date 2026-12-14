@@ -560,14 +560,18 @@ static JSValue jsrt_error_wrapper(JSContext* ctx, JSValueConst new_target, int a
     return JS_ThrowTypeError(ctx, "Original Error constructor not found");
   }
 
-  // Call original Error constructor
+  // Call the original Error constructor, forwarding new.target.  When a
+  // subclass does `super()` (e.g. `class DataError extends Error`), new_target
+  // is the derived constructor; constructing with the base Error as new.target
+  // loses the derived prototype and makes `x instanceof DataError` false.
+  // JS_CallConstructor2 preserves new.target so the prototype chain is correct
+  // (standard Node behaviour).  When called as a plain function Error(msg),
+  // new_target is undefined and we fall back to the normal constructor call.
   JSValue error_obj;
   if (JS_IsUndefined(new_target)) {
-    // Called as function: Error(msg)
     error_obj = JS_CallConstructor(ctx, original_error, argc, argv);
   } else {
-    // Called as constructor: new Error(msg)
-    error_obj = JS_CallConstructor(ctx, original_error, argc, argv);
+    error_obj = JS_CallConstructor2(ctx, original_error, new_target, argc, argv);
   }
 
   JS_FreeValue(ctx, original_error);

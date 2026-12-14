@@ -130,39 +130,13 @@ static void jsrt_setup_error_stack_fix(JSRT_Runtime* rt) {
       // where getcwd() may fail in sandboxed environments
       "let __jsrt_cwd='';"
       "try{__jsrt_cwd=(typeof process!=='undefined'&&typeof process.cwd==='function')?process.cwd()+'/':'';}catch(e){}"
-      // Wrap Error constructor to fix stack traces
-      "const OrigError=Error;"
-      "globalThis.Error=function Error(...args){"
-      "const err=new OrigError(...args);"
-      "if(err.stack){"
-      "let s=err.stack;"
-      // Always remove wrapper frame from stack trace
-      "s=s.split('\\n').filter(l=>!l.includes('<error_stack_fix_cjs>')).join('\\n');"
-      // Adjust line numbers for CommonJS modules (before path conversion)
-      "if(globalThis.__jsrt_cjs_modules&&globalThis.__jsrt_cjs_modules.size>0){"
-      "for(const f of globalThis.__jsrt_cjs_modules){"
-      "if(s.includes(f)){"
-      "const e=f.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&');"
-      "const r=new RegExp('('+e+'):(\\\\d+):','g');"
-      "s=s.replace(r,(m,f,l)=>{"
-      "const adjusted=parseInt(l)-2;"
-      "return f+':'+(adjusted>0?adjusted:1)+':';"
-      "});"
-      "}"
-      "}"
-      "}"
-      // Convert absolute paths to relative paths for consistency with ESM
-      "if(__jsrt_cwd){"
-      "s=s.replace(new RegExp(__jsrt_cwd.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&'),'g'),'');"
-      "}"
-      "err.stack=s;"
-      "}"
-      "return err;"
-      "};"
-      "Error.prototype=OrigError.prototype;"
-      "Error.prototype.constructor=Error;"
-      // Copy static properties
-      "Object.setPrototypeOf(Error,OrigError);";
+      ;
+      // NOTE: we deliberately do NOT wrap/replace the global Error constructor.
+      // A JS wrapper that returns an Error object breaks the standard
+      // derived prototype chain (x instanceof X becomes false),
+      // which real Node libraries rely on (e.g. JsonDB distinguishing DataError
+      // via instanceof).  Stack line-number fixing is deferred
+      // to the error-reporting path instead of mutating the constructor.
 
   JSValue result = JS_Eval(ctx, error_stack_fix, strlen(error_stack_fix), "<error_stack_fix_cjs>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(result)) {

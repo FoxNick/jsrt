@@ -491,28 +491,41 @@ void on_socket_timeout(uv_timer_t* timer) {
 // Async callback timer for listen() callback
 void on_listen_callback_timer(uv_timer_t* timer) {
   JSNetServer* server = (JSNetServer*)timer->data;
-  if (!server || JS_IsUndefined(server->listen_callback)) {
-    return;
-  }
+  if (!server) return;
 
   JSContext* ctx = server->ctx;
-  JSValue callback = server->listen_callback;
 
-  // Set flag to prevent finalizer from freeing callback
+  // Set flag to prevent finalizer from freeing resources during callback
   server->in_callback = true;
 
-  // Call the callback asynchronously
-  JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 0, NULL);
-  if (JS_IsException(result)) {
-    // Handle exception but don't crash
-    JSValue exception = JS_GetException(ctx);
-    JS_FreeValue(ctx, exception);
+  // Node.js emits 'listening' asynchronously (next tick). Emit it here rather
+  // than synchronously in listen(), so listeners registered right after
+  // listen() still receive it (standard Node pattern used by fastify & co.).
+  if (server->listening) {
+    JSValue emit = JS_GetPropertyStr(ctx, server->server_obj, "emit");
+    if (JS_IsFunction(ctx, emit)) {
+      JSValue args[] = {JS_NewString(ctx, "listening")};
+      JSValue r = JS_Call(ctx, emit, server->server_obj, 1, args);
+      if (JS_IsException(r)) { JSValue ex = JS_GetException(ctx); JS_FreeValue(ctx, ex); }
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, args[0]);
+    }
+    JS_FreeValue(ctx, emit);
   }
-  JS_FreeValue(ctx, result);
 
-  // Clean up callback and timer
-  JS_FreeValue(ctx, server->listen_callback);
-  server->listen_callback = JS_UNDEFINED;
+  // Call the listen callback if one was provided
+  if (!JS_IsUndefined(server->listen_callback)) {
+    JSValue callback = server->listen_callback;
+    JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 0, NULL);
+    if (JS_IsException(result)) {
+      JSValue exception = JS_GetException(ctx);
+      JS_FreeValue(ctx, exception);
+    }
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, server->listen_callback);
+    server->listen_callback = JS_UNDEFINED;
+  }
+
   if (server->timer_initialized && server->callback_timer) {
     uv_timer_stop(server->callback_timer);
   }

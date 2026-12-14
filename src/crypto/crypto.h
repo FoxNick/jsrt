@@ -129,9 +129,13 @@ static inline void* jsrt_static_openssl_dlsym(const char* name) {
   if (strcmp(name, "EVP_aes_128_ctr") == 0) return (void*)EVP_aes_128_ctr;
   if (strcmp(name, "EVP_aes_192_ctr") == 0) return (void*)EVP_aes_192_ctr;
   if (strcmp(name, "EVP_aes_256_ctr") == 0) return (void*)EVP_aes_256_ctr;
+  if (strcmp(name, "EVP_aes_128_ecb") == 0) return (void*)EVP_aes_128_ecb;
+  if (strcmp(name, "EVP_aes_192_ecb") == 0) return (void*)EVP_aes_192_ecb;
+  if (strcmp(name, "EVP_aes_256_ecb") == 0) return (void*)EVP_aes_256_ecb;
   if (strcmp(name, "EVP_CIPHER_CTX_new") == 0) return (void*)EVP_CIPHER_CTX_new;
   if (strcmp(name, "EVP_CIPHER_CTX_free") == 0) return (void*)EVP_CIPHER_CTX_free;
   if (strcmp(name, "EVP_CIPHER_CTX_ctrl") == 0) return (void*)EVP_CIPHER_CTX_ctrl;
+  if (strcmp(name, "EVP_CIPHER_CTX_set_padding") == 0) return (void*)EVP_CIPHER_CTX_set_padding;
   if (strcmp(name, "EVP_EncryptInit_ex") == 0) return (void*)EVP_EncryptInit_ex;
   if (strcmp(name, "EVP_EncryptUpdate") == 0) return (void*)EVP_EncryptUpdate;
   if (strcmp(name, "EVP_EncryptFinal_ex") == 0) return (void*)EVP_EncryptFinal_ex;

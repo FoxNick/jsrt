@@ -37,6 +37,18 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     }
     JS_FreeValue(ctx, cb_val);
 
+    // Node.js listen(options[, callback]): the callback may be passed as a
+    // separate positional argument after the options object (e.g. fastify
+    // calls ns.listen({port, host}, cb)). Honour it when options.cb is absent.
+    if (JS_IsUndefined(callback)) {
+      for (int i = 1; i < argc; i++) {
+        if (JS_IsFunction(ctx, argv[i])) {
+          callback = JS_DupValue(ctx, argv[i]);
+          break;
+        }
+      }
+    }
+
     // Also check for path (Unix socket) - for now just ignore
     // Also check for backlog
   } else {
@@ -125,37 +137,27 @@ JSValue js_server_listen(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   // Set listening property on JavaScript object
   JS_SetPropertyStr(ctx, server->server_obj, "listening", JS_TRUE);
 
-  // Emit 'listening' event
-  JSValue emit = JS_GetPropertyStr(ctx, server->server_obj, "emit");
-  if (JS_IsFunction(ctx, emit)) {
-    JSValue args[] = {JS_NewString(ctx, "listening")};
-    JS_Call(ctx, emit, server->server_obj, 1, args);
-    JS_FreeValue(ctx, args[0]);
-  }
-  JS_FreeValue(ctx, emit);
+  // Node.js fires the 'listening' event and the listen callback ASYNCHRONOUSLY
+  // (on the next tick), after listen() has returned.  Previously jsrt emitted
+  // 'listening' synchronously here, so the common Node pattern of calling
+  // listen() first and registering once('listening') afterwards never saw the
+  // event -> promises waiting on 'listening' stayed pending forever.  Move the
+  // emit into the existing next-tick timer callback.  The timer must be created
+  // even when there is no listen callback, so 'listening' is always delivered.
+  server->listen_callback = callback;  // JS_UNDEFINED when absent; takes ownership
 
-  // Schedule callback for async execution if provided
-  // (callback was already extracted above from either object options or positional args)
-  if (!JS_IsUndefined(callback)) {
-    // Store callback for async execution
-    server->listen_callback = callback;  // Takes ownership of the DupValue'd callback
-
-    // Allocate and initialize timer for next tick callback execution
-    server->callback_timer = (uv_timer_t*)malloc(sizeof(uv_timer_t));
-    if (!server->callback_timer) {
-      JS_FreeValue(ctx, server->listen_callback);
-      server->listen_callback = JS_UNDEFINED;
-      return JS_ThrowOutOfMemory(ctx);
-    }
-    uv_timer_init(rt->uv_loop, server->callback_timer);
-    server->callback_timer->data = server;
-    server->timer_initialized = true;
-
-    // Start timer with 0 delay for next tick execution
-    uv_timer_start(server->callback_timer, on_listen_callback_timer, 0, 0);
-  } else {
+  server->callback_timer = (uv_timer_t*)malloc(sizeof(uv_timer_t));
+  if (!server->callback_timer) {
+    if (!JS_IsUndefined(server->listen_callback)) JS_FreeValue(ctx, server->listen_callback);
     server->listen_callback = JS_UNDEFINED;
+    return JS_ThrowOutOfMemory(ctx);
   }
+  uv_timer_init(rt->uv_loop, server->callback_timer);
+  server->callback_timer->data = server;
+  server->timer_initialized = true;
+
+  // Start timer with 0 delay for next-tick 'listening' emit + callback
+  uv_timer_start(server->callback_timer, on_listen_callback_timer, 0, 0);
 
   return JS_DupValue(ctx, this_val);
 }

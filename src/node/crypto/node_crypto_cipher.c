@@ -693,6 +693,29 @@ static JSValue js_node_cipher_set_aad(JSContext* ctx, JSValueConst this_val, int
   return JS_DupValue(ctx, this_val);
 }
 
+// Cipher.setAutoPadding(autoPadding) - Node.js crypto standard API
+static JSValue js_node_cipher_set_auto_padding(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSNodeCipher* cipher = JS_GetOpaque2(ctx, this_val, js_node_cipher_class_id);
+  if (!cipher) {
+    return JS_EXCEPTION;
+  }
+  if (cipher->finalized) {
+    return JS_ThrowTypeError(ctx, "Cipher already finalized");
+  }
+  int pad = 1;
+  if (argc >= 1 && !JS_IsUndefined(argv[0])) {
+    pad = JS_ToBool(ctx, argv[0]);
+  }
+  if (!cipher->openssl_funcs || !cipher->openssl_funcs->EVP_CIPHER_CTX_set_padding) {
+    return JS_ThrowTypeError(ctx, "setAutoPadding not available");
+  }
+  int result = cipher->openssl_funcs->EVP_CIPHER_CTX_set_padding(cipher->evp_ctx, pad);
+  if (result != 1) {
+    return JS_ThrowInternalError(ctx, "Failed to set auto padding");
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
 // Cipher.getAuthTag() - GCM encryption only
 static JSValue js_node_cipher_get_auth_tag(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeCipher* cipher = JS_GetOpaque2(ctx, this_val, js_node_cipher_class_id);
@@ -814,6 +837,17 @@ static const void* get_openssl_cipher_for_node(openssl_symmetric_funcs_t* funcs,
           return funcs->EVP_aes_256_ctr ? funcs->EVP_aes_256_ctr() : NULL;
       }
       break;
+
+    case JSRT_SYMMETRIC_AES_ECB:
+      switch (key_length) {
+        case JSRT_AES_128_KEY_SIZE:
+          return funcs->EVP_aes_128_ecb ? funcs->EVP_aes_128_ecb() : NULL;
+        case JSRT_AES_192_KEY_SIZE:
+          return funcs->EVP_aes_192_ecb ? funcs->EVP_aes_192_ecb() : NULL;
+        case JSRT_AES_256_KEY_SIZE:
+          return funcs->EVP_aes_256_ecb ? funcs->EVP_aes_256_ecb() : NULL;
+      }
+      break;
   }
 
   return NULL;
@@ -836,6 +870,8 @@ JSValue js_crypto_create_cipheriv(JSContext* ctx, JSValueConst this_val, int arg
     alg = JSRT_SYMMETRIC_AES_GCM;
   } else if (strstr(algorithm, "ctr")) {
     alg = JSRT_SYMMETRIC_AES_CTR;
+  } else if (strstr(algorithm, "ecb")) {
+    alg = JSRT_SYMMETRIC_AES_ECB;
   } else if (strstr(algorithm, "cbc")) {
     alg = JSRT_SYMMETRIC_AES_CBC;
   } else {
@@ -861,8 +897,12 @@ JSValue js_crypto_create_cipheriv(JSContext* ctx, JSValueConst this_val, int arg
   }
 
   // Get IV (String / TypedArray / DataView / ArrayBuffer).
-  jsrt_bytes_t iv_bytes;
-  if (jsrt_to_bytes(ctx, &iv_bytes, argv[2]) != 0) {
+  // ECB mode takes no IV: Node.js accepts null/undefined there.
+  jsrt_bytes_t iv_bytes = {0};
+  if (alg == JSRT_SYMMETRIC_AES_ECB &&
+      (JS_IsNull(argv[2]) || JS_IsUndefined(argv[2]))) {
+    /* no IV for ECB */
+  } else if (jsrt_to_bytes(ctx, &iv_bytes, argv[2]) != 0) {
     jsrt_bytes_free(ctx, &key_bytes);
     return JS_ThrowTypeError(ctx, "Invalid IV: must be a Buffer, TypedArray, DataView, or string");
   }
@@ -933,7 +973,7 @@ JSValue js_crypto_create_cipheriv(JSContext* ctx, JSValueConst this_val, int arg
 
   // Copy key and IV for reference
   cipher_obj->key_data = js_malloc(ctx, key_len);
-  cipher_obj->iv_data = js_malloc(ctx, iv_len);
+  cipher_obj->iv_data = js_malloc(ctx, iv_len ? iv_len : 1);  /* ECB has no IV; avoid malloc(0) returning NULL */
   if (!cipher_obj->key_data || !cipher_obj->iv_data) {
     if (cipher_obj->key_data)
       js_free(ctx, cipher_obj->key_data);
@@ -969,6 +1009,7 @@ JSValue js_crypto_create_cipheriv(JSContext* ctx, JSValueConst this_val, int arg
 
   // Add methods
   JS_SetPropertyStr(ctx, obj, "update", JS_NewCFunction(ctx, js_node_cipher_update, "update", 3));
+  JS_SetPropertyStr(ctx, obj, "setAutoPadding", JS_NewCFunction(ctx, js_node_cipher_set_auto_padding, "setAutoPadding", 1));
   JS_SetPropertyStr(ctx, obj, "final", JS_NewCFunction(ctx, js_node_cipher_final, "final", 1));
 
   if (alg == JSRT_SYMMETRIC_AES_GCM) {
@@ -996,6 +1037,8 @@ JSValue js_crypto_create_decipheriv(JSContext* ctx, JSValueConst this_val, int a
     alg = JSRT_SYMMETRIC_AES_GCM;
   } else if (strstr(algorithm, "ctr")) {
     alg = JSRT_SYMMETRIC_AES_CTR;
+  } else if (strstr(algorithm, "ecb")) {
+    alg = JSRT_SYMMETRIC_AES_ECB;
   } else if (strstr(algorithm, "cbc")) {
     alg = JSRT_SYMMETRIC_AES_CBC;
   } else {
@@ -1021,8 +1064,12 @@ JSValue js_crypto_create_decipheriv(JSContext* ctx, JSValueConst this_val, int a
   }
 
   // Get IV (String / TypedArray / DataView / ArrayBuffer).
-  jsrt_bytes_t iv_bytes;
-  if (jsrt_to_bytes(ctx, &iv_bytes, argv[2]) != 0) {
+  // ECB mode takes no IV: Node.js accepts null/undefined there.
+  jsrt_bytes_t iv_bytes = {0};
+  if (alg == JSRT_SYMMETRIC_AES_ECB &&
+      (JS_IsNull(argv[2]) || JS_IsUndefined(argv[2]))) {
+    /* no IV for ECB */
+  } else if (jsrt_to_bytes(ctx, &iv_bytes, argv[2]) != 0) {
     jsrt_bytes_free(ctx, &key_bytes);
     return JS_ThrowTypeError(ctx, "Invalid IV: must be a Buffer, TypedArray, DataView, or string");
   }
@@ -1093,7 +1140,7 @@ JSValue js_crypto_create_decipheriv(JSContext* ctx, JSValueConst this_val, int a
 
   // Copy key and IV for reference
   cipher_obj->key_data = js_malloc(ctx, key_len);
-  cipher_obj->iv_data = js_malloc(ctx, iv_len);
+  cipher_obj->iv_data = js_malloc(ctx, iv_len ? iv_len : 1);  /* ECB has no IV; avoid malloc(0) returning NULL */
   if (!cipher_obj->key_data || !cipher_obj->iv_data) {
     if (cipher_obj->key_data)
       js_free(ctx, cipher_obj->key_data);
@@ -1129,6 +1176,7 @@ JSValue js_crypto_create_decipheriv(JSContext* ctx, JSValueConst this_val, int a
 
   // Add methods
   JS_SetPropertyStr(ctx, obj, "update", JS_NewCFunction(ctx, js_node_cipher_update, "update", 3));
+  JS_SetPropertyStr(ctx, obj, "setAutoPadding", JS_NewCFunction(ctx, js_node_cipher_set_auto_padding, "setAutoPadding", 1));
   JS_SetPropertyStr(ctx, obj, "final", JS_NewCFunction(ctx, js_node_cipher_final, "final", 1));
 
   if (alg == JSRT_SYMMETRIC_AES_GCM) {
