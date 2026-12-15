@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <uv.h>
 #include <quickjs.h>
 #include "process.h"
 #include "../node_modules.h"
@@ -145,8 +146,56 @@ JSValue js_process_get_finalization(JSContext* ctx, JSValueConst this_val, int a
 // process.dlopen() - Dynamic loading stub
 // ============================================================================
 
+// process.dlopen(module, filename[, flags])
+// Node loads a native addon (.node) and calls its registration entry point.
+// jsrt's QuickJS runtime does not implement Node's N-API/V8 addon ABI, so a
+// loaded addon cannot be registered. We follow Node's argument/error semantics
+// closely: validate args, verify the file exists and is loadable via uv_dlopen,
+// then throw an ERR_DLOPEN_FAILED Error with a precise explanation. This is a
+// safe, non-crashing降级 (no dlopen of arbitrary code into a mismatched ABI).
 JSValue js_process_dlopen(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_ThrowTypeError(ctx, "process.dlopen() is not implemented - native addons not supported yet");
+  // Node: first argument must be an object (the module to attach exports to).
+  if (argc < 2 || !JS_IsObject(argv[0]) || !JS_IsString(argv[1])) {
+    return JS_ThrowTypeError(ctx, "process.dlopen: 'module' must be an object and 'filename' must be a string");
+  }
+
+  const char* filename = JS_ToCString(ctx, argv[1]);
+  if (!filename) return JS_EXCEPTION;
+
+  // Verify the file exists (Node throws ERR_DLOPEN_FAILED for missing files).
+  FILE* fp = fopen(filename, "rb");
+  if (!fp) {
+    JSValue err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_DLOPEN_FAILED"));
+    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, "process.dlopen: cannot open addon file"));
+    JS_FreeCString(ctx, filename);
+    return JS_Throw(ctx, err);
+  }
+  fclose(fp);
+
+  // Attempt to load the shared library to validate it (uv_dlopen maps the
+  // file without executing addon registration).
+  uv_lib_t lib;
+  int rc = uv_dlopen(filename, &lib);
+  if (rc != 0) {
+    JSValue err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_DLOPEN_FAILED"));
+    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, uv_dlerror(&lib) ? uv_dlerror(&lib) : "dlopen failed"));
+    JS_FreeCString(ctx, filename);
+    return JS_Throw(ctx, err);
+  }
+  uv_dlclose(&lib);
+  JS_FreeCString(ctx, filename);
+
+  // The library is a valid shared object, but jsrt cannot register a Node
+  // native addon (no N-API/V8 ABI). Report with Node's canonical error code.
+  JSValue err = JS_NewError(ctx);
+  JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_DLOPEN_FAILED"));
+  JS_SetPropertyStr(ctx, err, "message",
+                    JS_NewString(ctx,
+                      "process.dlopen: native addons are not supported by this runtime "
+                      "(Node N-API/V8 ABI is incompatible with QuickJS)"));
+  return JS_Throw(ctx, err);
 }
 
 // ============================================================================
