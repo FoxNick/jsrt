@@ -936,6 +936,30 @@ else()
     list(APPEND JSRT_LINK_LIBS uv_a)
 endif()
 
+# nghttp2 static library for node:http2 (multiplexing client). Built from
+# source per-platform into deps/nghttp2/lib/<abi>/libnghttp2.a.
+set(NGHTTP2_LIB_DIR "")
+if(ANDROID)
+    if(ANDROID_ABI STREQUAL "x86_64")
+        set(NGHTTP2_LIB_DIR "x86_64-android")
+    else()
+        set(NGHTTP2_LIB_DIR "arm64")
+    endif()
+elseif(WIN32)
+    set(NGHTTP2_LIB_DIR "win64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    set(NGHTTP2_LIB_DIR "linux-aarch64")
+else()
+    set(NGHTTP2_LIB_DIR "x86_64")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/deps/nghttp2/lib/${NGHTTP2_LIB_DIR}/libnghttp2.a")
+    list(APPEND JSRT_LINK_LIBS "${CMAKE_SOURCE_DIR}/deps/nghttp2/lib/${NGHTTP2_LIB_DIR}/libnghttp2.a")
+    include_directories("${CMAKE_SOURCE_DIR}/deps/nghttp2/include")
+    message(STATUS "node:http2: linking nghttp2 (${NGHTTP2_LIB_DIR})")
+else()
+    message(WARNING "node:http2: nghttp2 static lib not found at lib/${NGHTTP2_LIB_DIR}; http2.connect will be unavailable")
+endif()
+
 list(APPEND JSRT_LINK_LIBS
     llhttp
     wasm3

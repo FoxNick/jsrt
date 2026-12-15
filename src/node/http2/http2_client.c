@@ -1,0 +1,342 @@
+/*
+ * http2_client.c - Node-compatible http2.connect() with real multiplexing
+ * via libnghttp2 over a libuv TCP connection (h2c prior-knowledge).
+ *
+ * The nghttp2 session handles framing/HPACK/multiplexing; libuv moves bytes.
+ * Multiple request() calls create concurrent streams on one connection.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+#include <uv.h>
+#include <nghttp2/nghttp2.h>
+
+#include <quickjs.h>
+#include "../../runtime.h"
+#include "../../util/debug.h"
+#include "http2_internal.h"
+
+/* hidden-property pointer helpers (Int64 holds the pointer value) */
+static uintptr_t ptr_get(JSContext* ctx, JSValue obj, const char* key) {
+  JSValue v = JS_GetPropertyStr(ctx, obj, key);
+  int64_t i = 0;
+  if (!JS_IsUndefined(v)) JS_ToInt64(ctx, &i, v);
+  JS_FreeValue(ctx, v);
+  return (uintptr_t)i;
+}
+static void ptr_set(JSContext* ctx, JSValue obj, const char* key, uintptr_t p) {
+  JS_SetPropertyStr(ctx, obj, key, JS_NewInt64(ctx, (int64_t)p));
+}
+static uint32_t arr_len(JSContext* ctx, JSValue arr) {
+  JSValue v = JS_GetPropertyStr(ctx, arr, "length");
+  uint32_t n = 0; JS_ToUint32(ctx, &n, v); JS_FreeValue(ctx, v); return n;
+}
+static void emit(JSContext* ctx, JSValue obj, const char* name, int argc, JSValueConst* argv) {
+  JSValue listeners = JS_GetPropertyStr(ctx, obj, "_listeners");
+  JSValue arr = JS_GetPropertyStr(ctx, listeners, name);
+  if (JS_IsArray(ctx, arr)) {
+    uint32_t n = arr_len(ctx, arr);
+    for (uint32_t i = 0; i < n; i++) {
+      JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+      if (JS_IsFunction(ctx, fn)) {
+        JSValue r = JS_Call(ctx, fn, obj, argc, argv);
+        JS_FreeValue(ctx, r);
+      }
+      JS_FreeValue(ctx, fn);
+    }
+  }
+  JS_FreeValue(ctx, arr); JS_FreeValue(ctx, listeners);
+}
+
+typedef struct H2Stream {
+  int32_t id;
+  JSContext* ctx;
+  JSValue obj;
+  struct H2Session* sess;
+  nghttp2_nv* nvs;
+  size_t nv_count;
+  struct H2Stream* next;
+} H2Stream;
+
+typedef struct H2Session {
+  JSContext* ctx;
+  JSValue obj;
+  uv_tcp_t tcp;
+  bool destroyed;
+  nghttp2_session* session;
+  H2Stream* streams;
+} H2Session;
+
+static JSValue h2_session_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+/* Find a stream by id from the session (callbacks may pass session_user_data). */
+static H2Stream* sess_find_stream(H2Session* sess, int32_t id) {
+  if (!sess) return NULL;
+  for (H2Stream* st = sess->streams; st; st = st->next)
+    if (st->id == id) return st;
+  return NULL;
+}
+
+/* write request with owned buffer */
+typedef struct { uv_write_t req; char* buf; } H2Write;
+static void h2_write_done(uv_write_t* r, int status) {
+  (void)status;
+  H2Write* w = (H2Write*)r;
+  free(w->buf); free(w);
+}
+
+static ssize_t cb_send(nghttp2_session* s, const uint8_t* data, size_t len, int flags, void* ud) {
+  (void)s; (void)flags;
+  H2Session* sess = (H2Session*)ud;
+  if (!sess || sess->destroyed) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  char* buf = (char*)malloc(len ? len : 1);
+  if (!buf) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  memcpy(buf, data, len);
+  H2Write* w = (H2Write*)malloc(sizeof(H2Write));
+  if (!w) { free(buf); return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; }
+  w->buf = buf;
+  uv_buf_t uvbuf = uv_buf_init(buf, (unsigned int)len);
+  int r = uv_write(&w->req, (uv_stream_t*)&sess->tcp, &uvbuf, 1, h2_write_done);
+  if (r < 0) { free(buf); free(w); return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; }
+  return (ssize_t)len;
+}
+
+static int cb_on_header(nghttp2_session* s, const nghttp2_frame* frame, const uint8_t* name,
+                        size_t namelen, const uint8_t* value, size_t valuelen,
+                        uint8_t flags, void* ud) {
+  (void)s; (void)flags;
+  H2Stream* st = sess_find_stream((H2Session*)ud, frame->hd.stream_id);
+  if (!st) return 0;
+  JSContext* ctx = st->ctx;
+  JSValue hdrs = JS_GetPropertyStr(ctx, st->obj, "headers");
+  char* kbuf = (char*)malloc(namelen + 1);
+  if (kbuf) { memcpy(kbuf, name, namelen); kbuf[namelen] = 0;
+    JS_SetPropertyStr(ctx, hdrs, kbuf, JS_NewStringLen(ctx, (const char*)value, valuelen));
+    free(kbuf); }
+  JS_FreeValue(ctx, hdrs);
+  return 0;
+}
+
+static int cb_on_data(nghttp2_session* s, uint8_t flags, int32_t stream_id,
+                      const uint8_t* data, size_t len, void* ud) {
+  (void)s; (void)flags;
+  H2Stream* st = sess_find_stream((H2Session*)ud, stream_id);
+  if (!st) return 0;
+  JSValue buf = JS_NewArrayBufferCopy(st->ctx, data, len);
+  emit(st->ctx, st->obj, "data", 1, &buf);
+  JS_FreeValue(st->ctx, buf);
+  return 0;
+}
+
+static int cb_on_stream_close(nghttp2_session* s, int32_t id, uint32_t err, void* ud) {
+  (void)s; (void)err;
+  H2Session* sess = (H2Session*)ud;
+  H2Stream** pp = &sess->streams;
+  while (*pp) {
+    if ((*pp)->id == id) {
+      H2Stream* st = *pp; *pp = st->next;
+      emit(st->ctx, st->obj, "end", 0, NULL);
+      JS_SetPropertyStr(st->ctx, st->obj, "_h2st", JS_UNDEFINED);  /* detach JS->C */
+      JS_FreeValue(st->ctx, st->obj);  /* release the C-side duplicate ref */
+      st->sess = NULL;
+      return 0;
+    }
+    pp = &(*pp)->next;
+  }
+  return 0;
+}
+
+/* request body data provider: sends queued chunks then EOF */
+static ssize_t cb_read_data(nghttp2_session* s, int32_t id, uint8_t* buf, size_t len,
+                            uint32_t* flags, nghttp2_data_source* src, void* ud) {
+  (void)s; (void)id; (void)ud;
+  H2Stream* st = (H2Stream*)src->ptr;
+  if (!st) { *flags |= NGHTTP2_DATA_FLAG_EOF; return 0; }
+  JSContext* ctx = st->ctx;
+  JSValue chunks = JS_GetPropertyStr(ctx, st->obj, "_chunks");
+  JSValue arr = JS_GetPropertyStr(ctx, chunks, "data");
+  uint32_t n = arr_len(ctx, arr);
+  if (n == 0) {
+    *flags |= NGHTTP2_DATA_FLAG_EOF;
+    JS_FreeValue(ctx, arr); JS_FreeValue(ctx, chunks);
+    return 0;
+  }
+  JSValue first = JS_GetPropertyUint32(ctx, arr, 0);
+  size_t bytes = 0;
+  const uint8_t* p = JS_GetArrayBuffer(ctx, &bytes, first);
+  if (p) {
+    size_t out = bytes < len ? bytes : len;
+    memcpy(buf, p, out);
+    JSValue splice = JS_GetPropertyStr(ctx, arr, "splice");
+    JSValue a[2] = {JS_NewInt32(ctx, 0), JS_NewInt32(ctx, 1)};
+    JSValue r = JS_Call(ctx, splice, arr, 2, a);
+    JS_FreeValue(ctx, r); JS_FreeValue(ctx, a[0]); JS_FreeValue(ctx, a[1]); JS_FreeValue(ctx, splice);
+    JS_FreeValue(ctx, first); JS_FreeValue(ctx, arr); JS_FreeValue(ctx, chunks);
+    return (ssize_t)out;
+  }
+  /* string chunk */
+  const char* cs = JS_ToCString(ctx, first);
+  size_t out = 0;
+  if (cs) { out = strlen(cs) < len ? strlen(cs) : len; memcpy(buf, cs, out); JS_FreeCString(ctx, cs);
+    JSValue splice = JS_GetPropertyStr(ctx, arr, "splice");
+    JSValue a[2] = {JS_NewInt32(ctx, 0), JS_NewInt32(ctx, 1)};
+    JSValue r = JS_Call(ctx, splice, arr, 2, a);
+    JS_FreeValue(ctx, r); JS_FreeValue(ctx, a[0]); JS_FreeValue(ctx, a[1]); JS_FreeValue(ctx, splice);
+  }
+  JS_FreeValue(ctx, first); JS_FreeValue(ctx, arr); JS_FreeValue(ctx, chunks);
+  return (ssize_t)out;
+}
+
+static JSValue h2_stream_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  H2Stream* st = (H2Stream*)ptr_get(ctx, this_val, "_h2st");
+  if (!st || argc < 1) return JS_UNDEFINED;
+  JSValue chunks = JS_GetPropertyStr(ctx, this_val, "_chunks");
+  JSValue arr = JS_GetPropertyStr(ctx, chunks, "data");
+  JS_SetPropertyUint32(ctx, arr, arr_len(ctx, arr), JS_DupValue(ctx, argv[0]));
+  JS_FreeValue(ctx, arr); JS_FreeValue(ctx, chunks);
+  nghttp2_session_resume_data(st->sess->session, st->id);
+  return JS_NewBool(ctx, true);
+}
+static JSValue h2_stream_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)argc; (void)argv; (void)ctx; (void)this_val;
+  return JS_UNDEFINED;  /* data provider drains queued chunks and signals EOF */
+}
+
+static JSValue h2_session_request(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  H2Session* sess = (H2Session*)ptr_get(ctx, this_val, "_h2sess");
+  if (!sess || !sess->session) return JS_ThrowTypeError(ctx, "http2 session not connected");
+  if (argc < 1 || !JS_IsObject(argv[0])) return JS_ThrowTypeError(ctx, "request requires a headers object");
+
+  H2Stream* st = (H2Stream*)calloc(1, sizeof(H2Stream));
+  st->ctx = ctx; st->sess = sess;
+  JSValue public_obj = JS_NewObject(ctx);
+  st->obj = JS_DupValue(ctx, public_obj);  /* C-side strong ref, freed on stream close */
+  JSValue chunks = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, chunks, "data", JS_NewArray(ctx));
+  JS_SetPropertyStr(ctx, st->obj, "_chunks", chunks);
+  JS_SetPropertyStr(ctx, st->obj, "write", JS_NewCFunction(ctx, h2_stream_write, "write", 1));
+  JS_SetPropertyStr(ctx, st->obj, "end", JS_NewCFunction(ctx, h2_stream_end, "end", 0));
+  JS_SetPropertyStr(ctx, st->obj, "on", JS_NewCFunction(ctx, h2_session_on, "on", 2));
+  JS_SetPropertyStr(ctx, st->obj, "once", JS_NewCFunction(ctx, h2_session_on, "once", 2));
+  JS_SetPropertyStr(ctx, st->obj, "_listeners", JS_NewObject(ctx));
+  JS_SetPropertyStr(ctx, st->obj, "headers", JS_NewObject(ctx));
+  ptr_set(ctx, st->obj, "_h2st", (uintptr_t)st);
+
+  /* enumerate header keys via JS_GetOwnPropertyNames (JSPropertyEnum array) */
+  JSPropertyEnum* ptab = NULL;
+  uint32_t nk = 0;
+  JS_GetOwnPropertyNames(ctx, &ptab, &nk, argv[0], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY);
+  st->nv_count = nk;
+  st->nvs = (nghttp2_nv*)calloc(nk ? nk : 1, sizeof(nghttp2_nv));
+  for (uint32_t i = 0; i < nk; i++) {
+    JSAtom atom = ptab[i].atom;
+    JSValue v = JS_GetProperty(ctx, argv[0], atom);
+    const char* vs = JS_ToCString(ctx, v);
+    const char* ks = JS_AtomToCString(ctx, atom);
+    if (ks && vs) {
+      st->nvs[i].name = (uint8_t*)strdup(ks); st->nvs[i].namelen = strlen(ks);
+      st->nvs[i].value = (uint8_t*)strdup(vs); st->nvs[i].valuelen = strlen(vs);
+    }
+    if (ks) JS_FreeCString(ctx, ks); if (vs) JS_FreeCString(ctx, vs);
+    JS_FreeValue(ctx, v);
+  }
+  if (ptab) js_free(ctx, ptab);
+
+  nghttp2_data_provider dp; dp.source.ptr = st; dp.read_callback = cb_read_data;
+  int32_t id = nghttp2_submit_request(sess->session, NULL, st->nvs, st->nv_count, &dp, st);
+  st->id = id;
+  st->next = sess->streams; sess->streams = st;
+  nghttp2_session_send(sess->session);
+  return public_obj;  /* JS owns this ref; st->obj is the C-side duplicate */
+}
+
+static JSValue h2_session_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_DupValue(ctx, this_val);
+  const char* ev = JS_ToCString(ctx, argv[0]);
+  if (!ev) return JS_DupValue(ctx, this_val);
+  JSValue listeners = JS_GetPropertyStr(ctx, this_val, "_listeners");
+  JSValue arr = JS_GetPropertyStr(ctx, listeners, ev);
+  if (!JS_IsArray(ctx, arr)) { arr = JS_NewArray(ctx); JS_SetPropertyStr(ctx, listeners, ev, JS_DupValue(ctx, arr)); }
+  JS_SetPropertyUint32(ctx, arr, arr_len(ctx, arr), JS_DupValue(ctx, argv[1]));
+  JS_FreeValue(ctx, arr); JS_FreeValue(ctx, listeners); JS_FreeCString(ctx, ev);
+  return JS_DupValue(ctx, this_val);
+}
+
+static JSValue h2_session_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)argc; (void)argv;
+  H2Session* sess = (H2Session*)ptr_get(ctx, this_val, "_h2sess");
+  if (sess && !sess->destroyed) { sess->destroyed = true; uv_close((uv_handle_t*)&sess->tcp, NULL); }
+  return JS_UNDEFINED;
+}
+
+static void h2_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
+  H2Session* sess = (H2Session*)stream->data;
+  if (nread > 0 && sess && sess->session) {
+    ssize_t r = nghttp2_session_mem_recv(sess->session, (const uint8_t*)buf->base, (size_t)nread);
+    if (r > 0) nghttp2_session_send(sess->session);
+  }
+  if (buf->base) free(buf->base);
+  if (nread < 0 && sess) sess->destroyed = true;
+}
+static void h2_alloc(uv_handle_t* h, size_t s, uv_buf_t* b) { (void)h; b->base = malloc(s); b->len = s; }
+
+static void h2_on_connect(uv_connect_t* req, int status) {
+  H2Session* sess = (H2Session*)req->data;
+  free(req);
+  if (status < 0 || !sess) { if (sess) emit(sess->ctx, sess->obj, "error", 0, NULL); return; }
+
+  nghttp2_session_callbacks* cbs;
+  nghttp2_session_callbacks_new(&cbs);
+  nghttp2_session_callbacks_set_send_callback(cbs, cb_send);
+  nghttp2_session_callbacks_set_on_header_callback(cbs, cb_on_header);
+  nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, (nghttp2_on_data_chunk_recv_callback)cb_on_data);
+  nghttp2_session_callbacks_set_on_stream_close_callback(cbs, cb_on_stream_close);
+  nghttp2_session_client_new(&sess->session, cbs, sess);
+  nghttp2_session_callbacks_del(cbs);
+
+  /* h2c prior knowledge: nghttp2 emits the 24-byte client preface on the
+   * first nghttp2_session_send() (observed: 24-byte preface frame). */
+  nghttp2_session_send(sess->session);
+  uv_read_start((uv_stream_t*)&sess->tcp, h2_alloc, h2_read);
+  emit(sess->ctx, sess->obj, "connect", 0, NULL);
+}
+
+JSValue jsrt_http2_connect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "http2.connect requires authority");
+  const char* url = JS_ToCString(ctx, argv[0]);
+  if (!url) return JS_EXCEPTION;
+  const char* p = url;
+  if (strncmp(p, "https://", 8) == 0) p += 8;
+  else if (strncmp(p, "http://", 7) == 0) p += 7;
+  char host[256] = "localhost"; int port = 80;
+  const char* slash = strchr(p, '/'); size_t hlen = slash ? (size_t)(slash - p) : strlen(p);
+  if (hlen >= sizeof(host)) hlen = sizeof(host) - 1;
+  memcpy(host, p, hlen); host[hlen] = 0;
+  char* colon = strrchr(host, ':');
+  if (colon) { port = atoi(colon + 1); *colon = 0; }
+  JS_FreeCString(ctx, url);
+
+  JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
+  if (!rt || !rt->uv_loop) return JS_ThrowTypeError(ctx, "event loop unavailable");
+  H2Session* sess = (H2Session*)calloc(1, sizeof(H2Session));
+  sess->ctx = ctx;
+  sess->obj = JS_NewObject(ctx);
+  ptr_set(ctx, sess->obj, "_h2sess", (uintptr_t)sess);
+  JS_SetPropertyStr(ctx, sess->obj, "request", JS_NewCFunction(ctx, h2_session_request, "request", 1));
+  JS_SetPropertyStr(ctx, sess->obj, "close", JS_NewCFunction(ctx, h2_session_close, "close", 0));
+  JS_SetPropertyStr(ctx, sess->obj, "encrypted", JS_FALSE);
+  /* EventEmitter methods on the session (listeners stored in _listeners). */
+  JS_SetPropertyStr(ctx, sess->obj, "_listeners", JS_NewObject(ctx));
+  JS_SetPropertyStr(ctx, sess->obj, "on", JS_NewCFunction(ctx, h2_session_on, "on", 2));
+  JS_SetPropertyStr(ctx, sess->obj, "once", JS_NewCFunction(ctx, h2_session_on, "once", 2));
+
+  uv_tcp_init(rt->uv_loop, &sess->tcp);
+  sess->tcp.data = sess;
+  struct sockaddr_in addr; uv_ip4_addr(host, port, &addr);
+  uv_connect_t* req = (uv_connect_t*)malloc(sizeof(uv_connect_t));
+  req->data = sess;
+  uv_tcp_connect(req, &sess->tcp, (const struct sockaddr*)&addr, h2_on_connect);
+  return sess->obj;
+}
+
