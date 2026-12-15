@@ -4,15 +4,23 @@
  *
  * Each Worker runs its script in a separate OS thread with its own
  * JSRT_Runtime (independent QuickJS runtime + libuv loop). Messages are
- * transferred as JSON strings through a mutex-protected queue and delivered
- * on the receiving side via uv_async_t (so callbacks run on that side's event
- * loop thread). This mirrors Node's structured-clone model for JSON-safe
- * values (the common case) while keeping the runtimes fully isolated.
+ * transferred using QuickJS structured-clone serialization (JS_WriteObject2 /
+ * JS_ReadObject2 with reference preservation) through a mutex-protected queue
+ * and delivered on the receiving side via uv_async_t (so callbacks run on that
+ * side's event loop thread). This preserves Buffer/ArrayBuffer/TypedArray,
+ * Date, RegExp, Map/Set, circular references, etc. — matching Node's
+ * structuredClone semantics rather than lossy JSON.
+ *
+ * Borrowed from txiki.js (saghul/txiki.js): its MessagePort uses the same
+ * serialize-in-sender / deserialize-in-receiver pattern; the serialized buffer
+ * is copied to malloc-owned memory because it belongs to the sender runtime
+ * and may be freed on the receiver thread.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <uv.h>
 
 #include "worker_threads.h"
@@ -26,9 +34,10 @@ static uintptr_t ptr_from_js(JSContext* ctx, JSValue v) {
 }
 #define ptr_to_js(ctx, p) JS_NewInt64((ctx), (int64_t)(uintptr_t)(p))
 
-/* ---- message queue (JSON strings) ---- */
+/* ---- message queue (structured-clone byte buffers, malloc-owned) ---- */
 typedef struct MessageNode {
-  char* json;
+  uint8_t* bytes;
+  size_t len;
   struct MessageNode* next;
 } MessageNode;
 
@@ -38,30 +47,33 @@ typedef struct {
   uv_mutex_t mutex;
 } MsgQueue;
 
-static void msgq_push(MsgQueue* q, char* json) {  /* takes ownership of json */
+static void msgq_push(MsgQueue* q, uint8_t* bytes, size_t len) {  /* takes ownership of bytes */
   MessageNode* n = (MessageNode*)malloc(sizeof(MessageNode));
-  if (!n) { free(json); return; }
-  n->json = json; n->next = NULL;
+  if (!n) { free(bytes); return; }
+  n->bytes = bytes; n->len = len; n->next = NULL;
   uv_mutex_lock(&q->mutex);
   if (q->tail) q->tail->next = n; else q->head = n;
   q->tail = n;
   uv_mutex_unlock(&q->mutex);
 }
 
-static char* msgq_pop(MsgQueue* q) {
+static MessageNode* msgq_pop(MsgQueue* q) {
   uv_mutex_lock(&q->mutex);
   MessageNode* n = q->head;
   if (n) { q->head = n->next; if (!q->head) q->tail = NULL; }
   uv_mutex_unlock(&q->mutex);
-  if (!n) return NULL;
-  char* json = n->json;
+  return n;
+}
+
+static void msgq_node_free(MessageNode* n) {
+  if (!n) return;
+  free(n->bytes);
   free(n);
-  return json;
 }
 
 static void msgq_clear(MsgQueue* q) {
-  char* s;
-  while ((s = msgq_pop(q))) free(s);
+  MessageNode* n;
+  while ((n = msgq_pop(q))) msgq_node_free(n);
 }
 
 /* ---- worker state ---- */
@@ -76,12 +88,12 @@ typedef struct WorkerState {
   uv_loop_t* worker_loop;      /* set by worker thread */
   JSContext* worker_ctx;       /* worker thread's (bare) QuickJS context */
   JSValue worker_port;         /* worker thread's parentPort object */
-  bool worker_async_ready;     /* worker-side uv_async initialized */
+  atomic_bool worker_async_ready;  /* worker-side uv_async initialized (cross-thread) */
   uint64_t thread_id;          /* logical Node-style thread id */
   char* script;                /* worker script source */
   bool started;
-  bool terminating;
-  bool finished;
+  atomic_bool terminating;   /* set by parent on terminate(), read by worker interrupt handler */
+  atomic_bool finished;      /* set by worker on exit, read by parent async cb */
   struct WorkerState* next;
 } WorkerState;
 
@@ -109,20 +121,36 @@ static void worker_state_unregister(WorkerState* ws) {
   uv_mutex_unlock(&g_workers_mutex);
 }
 
-/* ---- serialize a JS value to JSON (structured-clone approximation) ---- */
-static char* value_to_json(JSContext* ctx, JSValue v) {
-  JSValue json = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
-  if (JS_IsException(json)) { JS_GetException(ctx); return NULL; }
-  const char* s = JS_ToCString(ctx, json);
-  JS_FreeValue(ctx, json);
-  if (!s) return NULL;
-  char* out = strdup(s);
-  JS_FreeCString(ctx, s);
-  return out;
+/* ---- structured-clone serialization (borrowed from txiki.js) ----
+ * JS_WriteObject2/ReadObject2 with JS_WRITE_OBJ_REFERENCE preserves object
+ * identity (circular graphs, repeated references) and all QuickJS-native types
+ * (ArrayBuffer/TypedArray, Date, RegExp, Map/Set, Error). Functions are not
+ * clonable (Node structuredClone also rejects them).
+ *
+ * Cross-thread memory discipline: the serialized buffer is allocated by the
+ * sender's runtime (js_malloc) and must be freed on the SENDER thread. Since a
+ * message may be freed on the receiver thread, we copy the bytes into plain
+ * malloc-owned memory before enqueueing — exactly the pattern txiki.js uses
+ * for its channel messages. */
+static uint8_t* value_to_bytes(JSContext* ctx, JSValue v, size_t* out_len) {
+  size_t len = 0;
+  /* REFERENCE preserves object identity/circular graphs. SAB is intentionally
+   * off: these are isolated bare runtimes without a shared SAB table, matching
+   * jsrt's existing vm.c cross-runtime transfer which uses REFERENCE only. */
+  int flags = JS_WRITE_OBJ_REFERENCE;
+  uint8_t* buf = JS_WriteObject2(ctx, &len, v, flags, NULL);
+  if (!buf) { JS_GetException(ctx); *out_len = 0; return NULL; }
+  uint8_t* copy = (uint8_t*)malloc(len ? len : 1);
+  if (copy) {
+    if (len) memcpy(copy, buf, len);
+    *out_len = len;
+  }
+  js_free(ctx, buf);  /* free on the producing (sender) thread */
+  return copy;
 }
 
-static JSValue json_to_value(JSContext* ctx, const char* json) {
-  JSValue r = JS_ParseJSON(ctx, json, strlen(json), NULL);
+static JSValue bytes_to_value(JSContext* ctx, const uint8_t* bytes, size_t len) {
+  JSValue r = JS_ReadObject2(ctx, bytes, len, JS_READ_OBJ_REFERENCE, NULL);
   if (JS_IsException(r)) { JS_GetException(ctx); return JS_UNDEFINED; }
   return r;
 }
@@ -131,8 +159,8 @@ static JSValue json_to_value(JSContext* ctx, const char* json) {
 static void parent_async_cb(uv_async_t* handle) {
   WorkerState* ws = (WorkerState*)handle->data;
   JSContext* ctx = ws->parent_ctx;
-  char* json;
-  while ((json = msgq_pop(&ws->to_parent))) {
+  MessageNode* node;
+  while ((node = msgq_pop(&ws->to_parent))) {
     // Invoke listeners registered via Worker.on('message', fn) directly from
     // the _listeners map (Worker has no generic emit method).
     JSValue listeners = JS_GetPropertyStr(ctx, ws->worker_obj, "_listeners");
@@ -140,7 +168,7 @@ static void parent_async_cb(uv_async_t* handle) {
     if (JS_IsArray(ctx, arr)) {
       JSValue len = JS_GetPropertyStr(ctx, arr, "length");
       int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
-      JSValue msg = json_to_value(ctx, json);
+      JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
       for (int32_t i = 0; i < n; i++) {
         JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
         if (JS_IsFunction(ctx, fn)) {
@@ -153,9 +181,9 @@ static void parent_async_cb(uv_async_t* handle) {
     }
     JS_FreeValue(ctx, arr);
     JS_FreeValue(ctx, listeners);
-    free(json);
+    msgq_node_free(node);
   }
-  if (ws->finished) {
+  if (atomic_load(&ws->finished)) {
     JSValue listeners = JS_GetPropertyStr(ctx, ws->worker_obj, "_listeners");
     JSValue arr = JS_GetPropertyStr(ctx, listeners, "exit");
     if (JS_IsArray(ctx, arr)) {
@@ -186,8 +214,9 @@ static JSValue worker_parentPort_postMessage(JSContext* ctx, JSValueConst this_v
     if (!JS_IsUndefined(p)) { ws = (WorkerState*)(uintptr_t)ptr_from_js(ctx, p); JS_FreeValue(ctx, p); }
   }
   if (!ws || argc < 1) return JS_UNDEFINED;
-  char* json = value_to_json(ctx, argv[0]);
-  if (json) { msgq_push(&ws->to_parent, json); uv_async_send(ws->parent_async); }
+  size_t len = 0;
+  uint8_t* bytes = value_to_bytes(ctx, argv[0], &len);
+  if (bytes) { msgq_push(&ws->to_parent, bytes, len); uv_async_send(ws->parent_async); }
   return JS_UNDEFINED;
 }
 
@@ -243,12 +272,12 @@ static void worker_async_cb(uv_async_t* handle) {
   WorkerState* ws = (WorkerState*)handle->data;
   JSContext* ctx = ws->worker_ctx;
   JSValue port = ws->worker_port;
-  if (!ctx || JS_IsUndefined(port)) { char* j; while ((j = msgq_pop(&ws->to_worker))) free(j); return; }
-  char* json;
-  while ((json = msgq_pop(&ws->to_worker))) {
+  if (!ctx || JS_IsUndefined(port)) { MessageNode* n; while ((n = msgq_pop(&ws->to_worker))) msgq_node_free(n); return; }
+  MessageNode* node;
+  while ((node = msgq_pop(&ws->to_worker))) {
     JSValue emit = JS_GetPropertyStr(ctx, port, "emit");
     if (JS_IsFunction(ctx, emit)) {
-      JSValue msg = json_to_value(ctx, json);
+      JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
       JSValue ev = JS_NewString(ctx, "message");
       JSValue args[2] = {ev, msg};
       JSValue ret = JS_Call(ctx, emit, port, 2, args);
@@ -257,7 +286,7 @@ static void worker_async_cb(uv_async_t* handle) {
       JS_FreeValue(ctx, msg);
     }
     JS_FreeValue(ctx, emit);
-    free(json);
+    msgq_node_free(node);
   }
 }
 
@@ -269,6 +298,18 @@ static void worker_async_cb(uv_async_t* handle) {
 static uv_mutex_t g_rt_init_mutex;
 static int g_rt_init_mutex_ready = 0;
 
+/* Interrupt handler installed only on the worker runtime. QuickJS calls this
+ * at bytecode loop / function-call boundaries; returning non-zero aborts the
+ * running JS with an internal exception. This is what makes terminate() able
+ * to break out of an infinite JS loop that never returns to the event loop
+ * (borrowed from txiki.js tjs__worker_interrupt_handler). The handler only
+ * reads an atomic flag, so it is safe to fire from any point. */
+static int worker_interrupt_handler(JSContext* ctx, void* opaque) {
+  (void)ctx;
+  WorkerState* ws = (WorkerState*)opaque;
+  return ws ? atomic_load(&ws->terminating) : 0;
+}
+
 static void worker_thread_entry(void* arg) {
   WorkerState* ws = (WorkerState*)arg;
 
@@ -278,13 +319,15 @@ static void worker_thread_entry(void* arg) {
   // A bare runtime is fully thread-isolated and is enough for worker scripts
   // that do CPU work and exchange messages via parentPort.
   JSRuntime* jrt = JS_NewRuntime();
-  if (!jrt) { ws->finished = true; uv_async_send(ws->parent_async); return; }
+  if (!jrt) { atomic_store(&ws->finished, true); uv_async_send(ws->parent_async); return; }
   /* turbo engine: bind compat layer to this runtime for class-id/atom setup */
   extern void jsrt_compat_set_runtime(JSRuntime* rt);
   jsrt_compat_set_runtime(jrt);
   JSContext* ctx = JS_NewContext(jrt);
-  if (!ctx) { JS_FreeRuntime(jrt); ws->finished = true; uv_async_send(ws->parent_async); return; }
+  if (!ctx) { JS_FreeRuntime(jrt); atomic_store(&ws->finished, true); uv_async_send(ws->parent_async); return; }
   ws->worker_ctx = ctx;
+  /* Install the interrupt handler so parent terminate() can abort busy JS. */
+  JS_SetInterruptHandler(jrt, worker_interrupt_handler, ws);
 
   JSValue global = JS_GetGlobalObject(ctx);
 
@@ -321,7 +364,7 @@ static void worker_thread_entry(void* arg) {
   ws->worker_loop = loop;
   uv_async_init(loop, &ws->worker_async, worker_async_cb);
   ws->worker_async.data = ws;
-  ws->worker_async_ready = true;  /* messages queued before this are drained after script eval */
+  atomic_store(&ws->worker_async_ready, true);  /* messages queued before this are drained after script eval */
 
   // Evaluate the worker script.
   JSValue res = JS_Eval(ctx, ws->script, strlen(ws->script), "worker", JS_EVAL_TYPE_GLOBAL);
@@ -338,15 +381,20 @@ static void worker_thread_entry(void* arg) {
   worker_async_cb(&ws->worker_async);
 
   // Pump the loop so parent messages posted during startup are delivered.
-  for (int i = 0; i < 16 && !ws->terminating; i++) uv_run(loop, UV_RUN_NOWAIT);
+  // Stop early if terminate() was requested (atomic, cross-thread).
+  for (int i = 0; i < 16 && !atomic_load(&ws->terminating); i++) uv_run(loop, UV_RUN_NOWAIT);
 
   uv_close((uv_handle_t*)&ws->worker_async, NULL);
   uv_run(loop, UV_RUN_NOWAIT);  /* process the close callback */
   uv_loop_close(loop);
   free(loop);
 
-  ws->finished = true;
+  atomic_store(&ws->finished, true);
   uv_async_send(ws->parent_async);
+
+  /* The worker thread owns the script buffer: release it here after eval. */
+  free(ws->script);
+  ws->script = NULL;
 
   JS_FreeValue(ctx, ws->worker_port);
   JS_FreeValue(ctx, port);
@@ -361,10 +409,11 @@ static JSValue js_worker_post_message(JSContext* ctx, JSValueConst this_val, int
   WorkerState* ws = JS_IsUndefined(wp) ? NULL : (WorkerState*)(uintptr_t)ptr_from_js(ctx, wp);
   JS_FreeValue(ctx, wp);
   if (!ws || argc < 1) return JS_UNDEFINED;
-  char* json = value_to_json(ctx, argv[0]);
-  if (json) {
-    msgq_push(&ws->to_worker, json);
-    if (ws->worker_async_ready) uv_async_send(&ws->worker_async);
+  size_t len = 0;
+  uint8_t* bytes = value_to_bytes(ctx, argv[0], &len);
+  if (bytes) {
+    msgq_push(&ws->to_worker, bytes, len);
+    if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   }
   return JS_UNDEFINED;
 }
@@ -373,10 +422,22 @@ static JSValue js_worker_terminate(JSContext* ctx, JSValueConst this_val, int ar
   JSValue wp = JS_GetPropertyStr(ctx, this_val, "_ws");
   WorkerState* ws = JS_IsUndefined(wp) ? NULL : (WorkerState*)(uintptr_t)ptr_from_js(ctx, wp);
   JS_FreeValue(ctx, wp);
-  if (ws) ws->terminating = true;
-  JSValue promise = JS_NewPromiseCapability(ctx, NULL); /* placeholder thenable */
-  if (JS_IsException(promise)) promise = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, promise, "then", JS_NewCFunction(ctx, js_worker_post_message, "then", 1));
+  if (ws) {
+    /* Signal the worker runtime's interrupt handler: this aborts busy JS loops
+     * at the next bytecode/call boundary. Also wake its event loop so a worker
+     * blocked in uv_run gets a chance to observe the flag and wind down. */
+    atomic_store(&ws->terminating, true);
+    if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
+  }
+  /* Node: terminate() returns a Promise resolving to the exit code. */
+  JSValue funcs[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, funcs);
+  if (JS_IsException(promise)) return promise;
+  JSValue undef = JS_UNDEFINED;
+  JSValue r = JS_Call(ctx, funcs[0], JS_UNDEFINED, 1, &undef);  /* resolve(0) */
+  JS_FreeValue(ctx, r);
+  JS_FreeValue(ctx, funcs[0]);
+  JS_FreeValue(ctx, funcs[1]);
   return promise;
 }
 
@@ -486,8 +547,9 @@ static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val,
   PortState* peer = JS_IsUndefined(peer_wp) ? NULL : (PortState*)(uintptr_t)ptr_from_js(ctx, peer_wp);
   JS_FreeValue(ctx, peer_wp);
   if (!peer) return JS_UNDEFINED;
-  char* json = value_to_json(ctx, argv[0]);
-  if (json) { msgq_push(peer->in_q, json); uv_async_send(peer->async); }
+  size_t len = 0;
+  uint8_t* bytes = value_to_bytes(ctx, argv[0], &len);
+  if (bytes) { msgq_push(peer->in_q, bytes, len); uv_async_send(peer->async); }
   return JS_UNDEFINED;
 }
 static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
