@@ -4,7 +4,7 @@
   "cmake_option": "QJS_AARCH64_FAST_VM",
   "source_owners": {
     "quickjs.c": "cf189d82ccc83b3313e8dcd835a70f18daf8eb8e92713d73757c1f2fb734fbae",
-    "quickjs.h": "402116757282bcd6bd6a4e7811738947690c356029c3313cf6d85eb69250b890",
+    "quickjs.h": "a0e6ebb066fbd9bbd80d4c14cbf7ff082e5578444f6158ab47deb9a0f9311b5e",
     "quickjs-opcode.h": "0054b0c45fd091afa308c3fb93b5862e0b071235918d3d73e413d23fce388bbc",
     "asm/arm64/linux/interpreter.S": "09bed9535177e0a81f461ad5fc7e8b743d6912c31a4a93afc38bc9ffdb04a2c4",
     "asm/arm64/common/register-ops.inc": "90a544912a6fa446407980bc6d45494760f9cb74484c5b4b7fdeae7635eb9f72",

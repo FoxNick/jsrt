@@ -7,7 +7,7 @@
       "reason": "pinned upstream source"
     },
     "quickjs.h": {
-      "sha256": "402116757282bcd6bd6a4e7811738947690c356029c3313cf6d85eb69250b890",
+      "sha256": "a0e6ebb066fbd9bbd80d4c14cbf7ff082e5578444f6158ab47deb9a0f9311b5e",
       "reason": "pinned upstream source"
     },
     "quickjs-opcode.h": {
@@ -99,7 +99,7 @@
       "reason": "source-text generator input; formatting changes exact extraction contracts"
     },
     "src/common/wire/wire.c": {
-      "sha256": "f79e573a5b02f22231cb29919f654d0be86f884bcd9459ee1d8c3443f1fe86dc",
+      "sha256": "b664076d6bf9b0a151c21280e8679b7c266518411e69bfb8620ca0c749373179",
       "reason": "source-text generator input; formatting changes exact extraction contracts"
     },
     "src/common/regexp/unicode/regexp-casefold-data.h": {

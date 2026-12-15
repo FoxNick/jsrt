@@ -1639,7 +1639,7 @@ static void cdp_http_handle_request(QJSCdpServer *srv, CdpHttpConn *c, size_t he
     }
 
     if (strcmp(path, "/json/version") == 0) {
-        const char *ver = "{\"Browser\":\"quickjs-turbo/0.17.0\",\"Protocol-Version\":\"1.3\"}";
+        const char *ver = "{\"Browser\":\"quickjs-turbo/0.18.0\",\"Protocol-Version\":\"1.3\"}";
         cdp_http_queue_response(c, "200 OK", "application/json; charset=UTF-8", ver, strlen(ver));
     } else if (strcmp(path, "/json") == 0 || strcmp(path, "/json/list") == 0) {
         CdpStrBuf body;
@@ -2519,14 +2519,14 @@ static void cdp_server_stop_internal(QJSCdpSession *session)
     cdp_server_cleanup_partial(srv);
 }
 
-static int cdp_is_eval_method(const char *text, size_t len)
+static int cdp_is_interrupt_safe_method(const char *text, size_t len)
 {
     char method[96];
     if (!text || !cdp_json_extract_top_method(text, len, method, sizeof(method)))
         return 0;
-    return strcmp(method, "Runtime.evaluate") == 0 ||
-           strcmp(method, "Runtime.callFunctionOn") == 0 ||
-           strcmp(method, "Runtime.runScript") == 0 || strcmp(method, "Runtime.compileScript") == 0;
+    return strcmp(method, "Runtime.evaluate") != 0 &&
+           strcmp(method, "Runtime.callFunctionOn") != 0 &&
+           strcmp(method, "Runtime.runScript") != 0 && strcmp(method, "Runtime.compileScript") != 0;
 }
 
 static void cdp_server_interrupt_cb(JSContext *ctx, void *opaque)
@@ -2547,7 +2547,7 @@ static void cdp_server_interrupt_cb(JSContext *ctx, void *opaque)
         cdp_lock_in(srv);
         cur = srv->in_head;
         while (cur) {
-            if (cur->kind == CDP_IN_TEXT && !cdp_is_eval_method(cur->data, cur->len))
+            if (cur->kind == CDP_IN_TEXT && cdp_is_interrupt_safe_method(cur->data, cur->len))
                 break;
             if (prev == NULL && cur->kind != CDP_IN_TEXT) {
                 /* Head is CDP_IN_CONNECT / CDP_IN_DISCONNECT: process in order. */

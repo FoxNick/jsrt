@@ -1,9 +1,9 @@
-# Pinned upstream QuickJS-NG base matching txiki.js v26.11.0 deps/quickjs.
-set(QJS_UPSTREAM_REVISION "7b5f588e0f9b643e2996f291bfc861abeaceddc2")
-set(QJS_UPSTREAM_VERSION "0.17.0")
+# Pinned upstream QuickJS-NG 0.18.0 release tag (version bump over 7b5f588e0f).
+set(QJS_UPSTREAM_REVISION "d7215b0ad3fc2c562e8317fd9bca058fd4863804")
+set(QJS_UPSTREAM_VERSION "0.18.0")
 set(qjs_upstream_source_pin
     "quickjs.c:cf189d82ccc83b3313e8dcd835a70f18daf8eb8e92713d73757c1f2fb734fbae"
-    "quickjs.h:402116757282bcd6bd6a4e7811738947690c356029c3313cf6d85eb69250b890"
+    "quickjs.h:a0e6ebb066fbd9bbd80d4c14cbf7ff082e5578444f6158ab47deb9a0f9311b5e"
     "quickjs-opcode.h:0054b0c45fd091afa308c3fb93b5862e0b071235918d3d73e413d23fce388bbc"
     "quickjs-atom.h:8045b870825a43ecdb50692aac7ad21b43139b288df466ca5f7b780bde4ac13f"
     "quickjs-c-atomics.h:29883c742a5c512278fce54d19b1b9af949006e1d7dfc9ffa2e0946b184d8c5c"

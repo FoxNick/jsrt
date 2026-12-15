@@ -1,6 +1,6 @@
 # QuickJS-Turbo ABI Contract & Proposed Baseline JIT Architecture
 
-> **`v0.17.0-turbo.9` on QuickJS-NG `0.17.0`**
+> **`v0.18.0-turbo.2` on QuickJS-NG `0.18.0`**
 >
 > QuickJS-Turbo uses ahead-of-time assembly on native backends (`LINUX_X86_64`, `LINUX_AARCH64`, `ANDROID_ARM64`, `WIN_X86_64`, `MACOS_X86_64`, `MACOS_ARM64`), a Hot-Core Split-Loop C/Wasm backend (`WASM32_TURBO`), and a C interpreter on `PORTABLE`. All shipping backends execute bytecode with **zero JIT and `0 RWX`**. Section 1 describes the shipping ABI. Section 2 proposes an optional bytecode-driven Baseline JIT.
 
@@ -10,12 +10,12 @@ QuickJS-Turbo enforces a strict separation between the public embedder ABI and t
 
 ### 1.1 Public C ABI and Bytecode Interchange
 
-- Upstream QuickJS-NG `0.17.0` (`quickjs.h`, `quickjs-libc.h`, `BC_VERSION 29`) remains byte-for-byte unmodified at the repository root.
+- Upstream QuickJS-NG `0.18.0` (`quickjs.h`, `quickjs-libc.h`, `BC_VERSION 29`) remains byte-for-byte unmodified at the repository root.
 - Public struct sizes and the 16-byte `JSValue` representation (tag offset `8`) are unchanged.
 - RegExp literals with up to 254 explicit capture groups retain the existing `v29` encoding. The extended representation for 255–65,535 groups requires an updated reader.
 - With `QJS_REALM_ISOLATION` enabled (the default), Promise reactions use the handler Realm, and `JS_NewCFunctionData` callbacks use their creation context. The `OFF` setting retains the previous caller-context behavior.
 - The Linux x86-64, Linux ARM64, Windows MSVC, Windows MinGW, `MACOS_ARM64`, and `PORTABLE` Test262 runs execute `82,220` cases with `40` inherited upstream failures and zero new or changed failures. The earlier `txiki.js v26.11.0` host check (`5133e8a`) is recorded in [PRODUCT-BASELINE.md](PRODUCT-BASELINE.md).
-- All Turbo-specific controls and embedder helpers (`quickjs-turbo.h`: `QJS_TurboOptionsInit`, `QJS_SetTurboDefaults`, `QJS_GetTurboDefaults`, `JS_SetRuntimeTurboOptions`, `JS_PurgePropertyIC`, `QJS_GetTurboInfo`, `QJS_GetDateValue`, `QJS_NewArrayBufferAlias`, `JS_IsHardUnwindActive`, `JS_ConsumeHardUnwindException`) are strictly additive.
+- All Turbo-specific controls and embedder helpers (`quickjs-turbo.h`: `QJS_TurboOptionsInit`, `QJS_SetTurboDefaults`, `QJS_GetTurboDefaults`, `JS_SetRuntimeTurboOptions`, `JS_PurgePropertyIC`, `QJS_GetTurboInfo`, `QJS_GetDateValue`, `QJS_NewArrayBufferAlias`, `JS_IsHardUnwindActive`, `JS_ConsumeHardUnwindException`, `QJS_GCSchedulerConfigInit`, `QJS_SetGCScheduler`, `QJS_SetGCFrameMode`, `QJS_RunGCIdle`) are strictly additive.
 
 ### 1.2 Internal Native Register-Frame & CVM ABI (Shipping Execution Substrate)
 

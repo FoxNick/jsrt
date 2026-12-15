@@ -345,6 +345,20 @@ class ReleaseVersionTests(unittest.TestCase):
                 release_version.main(["--vm-root", str(vm_good), "--tag", "v0.15.1-turbo.2"]), 1
             )
 
+    def test_validate_doc_upstream_pins_catches_stale_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vm_dir = self._make_vm_tree(Path(td) / "vm", "0.18.0-turbo.1", "0.18.0")
+            arch_dir = vm_dir / "docs" / "architecture" / "common"
+            arch_dir.mkdir(parents=True)
+            (arch_dir / "FORMAT.md").write_text(
+                "The 19 pinned QuickJS-NG `0.17.0` upstream inputs.\n", encoding="utf-8"
+            )
+            self.assertEqual(release_version.main(["--vm-root", str(vm_dir)]), 1)
+            (arch_dir / "FORMAT.md").write_text(
+                "The 19 pinned QuickJS-NG `0.18.0` upstream inputs.\n", encoding="utf-8"
+            )
+            self.assertEqual(release_version.main(["--vm-root", str(vm_dir)]), 0)
+
     def test_writes_github_output_sdk_metadata_and_release_notes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1362,9 +1376,9 @@ class UnifiedBenchAndChartTests(unittest.TestCase):
             )
             self.assertEqual(res3.returncode, 0, res3.stderr)
             notes_text = notes_out.read_text(encoding="utf-8")
-            self.assertIn("v0.17.0-turbo.13", notes_text)
-            self.assertIn("FRAME_ROOT_SL_BIT", notes_text)
-            self.assertIn("QJS_DebugSetFrameVar", notes_text)
+            self.assertIn("v0.18.0-turbo.2", notes_text)
+            self.assertIn("d7215b0ad3fc2c562e8317fd9bca058fd4863804", notes_text)
+            self.assertIn("QJS_SetGCScheduler", notes_text)
 
         dbg_wf = (repo_root / ".github" / "workflows" / "debugger.yml").read_text(encoding="utf-8")
         self.assertIn("wasm32-wasi-debugger:", dbg_wf)
@@ -1780,7 +1794,20 @@ class DockerBenchEnvTests(unittest.TestCase):
         self.assertIn('list(APPEND _qjs_pc_dep_libs "-lpthread")', vm_cmake)
         self.assertIn("quickjs-turbo-cdp.pc.in", vm_cmake)
         self.assertIn("quickjs-turbo-wasi-cdp.pc.in", vm_cmake)
+        self.assertIn("quickjs-turboConfig.cmake.in", vm_cmake)
+        self.assertIn("qjsConfig.cmake.in", vm_cmake)
+        self.assertIn("write_basic_package_version_file(", vm_cmake)
+        self.assertIn("target_link_libraries(qjs PRIVATE Threads::Threads)", vm_cmake)
+        self.assertIn("target_link_libraries(qjs-cdp PRIVATE Threads::Threads)", vm_cmake)
         self.assertNotIn("-lws2_32", vm_cmake)
+        turbo_cfg_in = (repo_root / "vm/cmake/common/quickjs-turboConfig.cmake.in").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("find_dependency(Threads)", turbo_cfg_in)
+        self.assertIn("quickjs-turboTargets.cmake", turbo_cfg_in)
+        qjs_cfg_in = (repo_root / "vm/cmake/common/qjsConfig.cmake.in").read_text(encoding="utf-8")
+        self.assertIn("find_dependency(Threads)", qjs_cfg_in)
+        self.assertIn("qjsTargets.cmake", qjs_cfg_in)
         self.assertIn("-c -o /work/app.c /work/app.js", readme)
         cmake_bin = shutil.which("cmake")
         if cmake_bin:
@@ -1810,7 +1837,7 @@ class DockerBenchEnvTests(unittest.TestCase):
         self.assertIn("trusted, integrity-verified writer", prod_doc)
         self.assertIn("verify bytecode origin", prod_doc)
         self.assertIn("qjs_lre_compile_cached", prod_doc)
-        self.assertIn("v0.17.0-turbo.13", prod_doc)
+        self.assertIn("v0.18.0-turbo.2", prod_doc)
 
         bs_path = bench_dir / "bootstrap.py"
         spec = importlib.util.spec_from_file_location("qjs_bench_bootstrap", bs_path)
@@ -2034,7 +2061,9 @@ class DockerBenchEnvTests(unittest.TestCase):
             self.assertTrue(
                 layout_input._is_probe_stripped_sanitizer_flag("-fno-sanitize-recover=all")
             )
-            self.assertTrue(layout_input._is_probe_stripped_sanitizer_flag("-fno-sanitize=function"))
+            self.assertTrue(
+                layout_input._is_probe_stripped_sanitizer_flag("-fno-sanitize=function")
+            )
             self.assertTrue(
                 layout_input._is_probe_stripped_sanitizer_flag("-fsanitize-trap=undefined")
             )
@@ -2208,9 +2237,9 @@ class DockerBenchEnvTests(unittest.TestCase):
         self.assertIn("-DQJS_ASAN_POISON_ARENA=ON", fuzz_src)
 
         # P1-1: backport-core.py must detect Clang __has_feature(address_sanitizer) as well as GCC.
-        bp_src = (repo_root / "vm" / "tools" / "common" / "backports" / "backport-core.py").read_text(
-            encoding="utf-8"
-        )
+        bp_src = (
+            repo_root / "vm" / "tools" / "common" / "backports" / "backport-core.py"
+        ).read_text(encoding="utf-8")
         self.assertIn("__has_feature(address_sanitizer)", bp_src)
         self.assertIn("QJS_COMPILER_HAS_ASAN", bp_src)
 
@@ -2253,8 +2282,7 @@ class DockerBenchEnvTests(unittest.TestCase):
         fuzz_blocks = [
             c
             for c in joined_cmds
-            if ("cmake --build" in c or "$cmake --build" in c)
-            and "stability-fuzz-regexp-json" in c
+            if ("cmake --build" in c or "$cmake --build" in c) and "stability-fuzz-regexp-json" in c
         ]
         self.assertGreaterEqual(len(fuzz_blocks), 11)
         for idx, blk in enumerate(fuzz_blocks):
@@ -2263,6 +2291,36 @@ class DockerBenchEnvTests(unittest.TestCase):
                 blk,
                 f"stability.yml build command #{idx} builds stability-fuzz-regexp-json without stability-fuzz-gc-graph:\n{blk}",
             )
+
+        # Regression gate: every stability.yml ctest selecting interpreter-hybrid-gc- or
+        # interpreter-gc-frame-scheduler must have its preceding cmake --build explicitly build
+        # the matching C test executables so scheduled sanitizer runs never fail with missing exes.
+        hybrid_gc_ctests = [
+            (i, c)
+            for i, c in enumerate(joined_cmds)
+            if "ctest " in c and "interpreter-hybrid-gc-" in c
+        ]
+        self.assertGreaterEqual(len(hybrid_gc_ctests), 6)
+        for idx, ctest_cmd in hybrid_gc_ctests:
+            prev_build = next(
+                (
+                    joined_cmds[j]
+                    for j in range(idx - 1, -1, -1)
+                    if "cmake --build" in joined_cmds[j]
+                ),
+                "",
+            )
+            self.assertIn(
+                "interpreter-test-hybrid_gc_wave1",
+                prev_build,
+                f"stability.yml ctest #{idx} selects interpreter-hybrid-gc- without building interpreter-test-hybrid_gc_wave1:\n{prev_build}\n{ctest_cmd}",
+            )
+            if "interpreter-gc-frame-scheduler" in ctest_cmd:
+                self.assertIn(
+                    "interpreter-test-gc_frame_scheduler",
+                    prev_build,
+                    f"stability.yml ctest #{idx} selects interpreter-gc-frame-scheduler without building interpreter-test-gc_frame_scheduler:\n{prev_build}\n{ctest_cmd}",
+                )
 
         # P2-01: run_stability_test.py --expect-nonzero must reject rc==0 even when marker matches,
         # reject forbidden markers, and pass only when rc!=0 and marker matches.
@@ -2679,9 +2737,7 @@ Relocation section '.rela.text' at offset 0x400 contains 1 entries:
                     return "  1: 0000000000000000 0 FUNC GLOBAL DEFAULT UND malloc\n"
                 if args == ["-r"]:
                     return (
-                        "File: libqjs.a(x.o)\n"
-                        "Relocation section '.rela.text':\n"
-                        "R_AARCH64_CALL26\n"
+                        "File: libqjs.a(x.o)\nRelocation section '.rela.text':\nR_AARCH64_CALL26\n"
                     )
                 raise AssertionError(args)
 
