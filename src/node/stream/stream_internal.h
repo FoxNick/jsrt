@@ -69,6 +69,12 @@ typedef struct {
 JSStreamData* js_stream_get_data(JSContext* ctx, JSValueConst this_val, JSClassID class_id);
 JSValue js_stream_get_impl_holder(JSContext* ctx, JSValueConst this_val, JSClassID class_id);
 int js_stream_attach_impl(JSContext* ctx, JSValueConst public_obj, JSValue holder);
+// Initialize a native JSStreamData impl on a public JS object created by the
+// ES5-style JS wrapper (new Readable()/Writable(), or X.call(this)). Used by
+// the *_init_generic functions. class_id selects the holder's class so that
+// js_stream_get_data(this, class_id) can find it via __jsrt_stream_impl.
+JSValue js_stream_init_impl_for(JSContext* ctx, JSValueConst this_val, JSValueConst options,
+                                JSClassID class_id, bool is_readable, bool is_writable);
 
 // event_emitter.c
 void parse_stream_options(JSContext* ctx, JSValueConst options_obj, StreamOptions* opts);

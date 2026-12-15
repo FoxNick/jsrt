@@ -1,5 +1,35 @@
+#include <stdio.h>
+#include <string.h>
 #include <quickjs.h>
 #include "process.h"
+#include "../node_modules.h"
+
+// Build a Node-compatible diagnostic report object (subset of the fields
+// produced by process.report.getReport()). All values are owned by the JS object.
+JSValue jsrt_build_diagnostic_report(JSContext* ctx) {
+  JSValue r = JS_NewObject(ctx);
+  if (JS_IsException(r)) return r;
+
+  JS_SetPropertyStr(ctx, r, "reportVersion", JS_NewInt32(ctx, 3));
+  JS_SetPropertyStr(ctx, r, "runtime", JS_NewString(ctx, "jsrt"));
+  JS_SetPropertyStr(ctx, r, "pid", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, r, "cwd", JS_NewString(ctx, "."));
+  JS_SetPropertyStr(ctx, r, "execPath", JS_NewString(ctx, "jsrt"));
+
+  JSValue mem = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, mem, "rss", JS_NewInt64(ctx, 0));
+  JS_SetPropertyStr(ctx, mem, "heapTotal", JS_NewInt64(ctx, 0));
+  JS_SetPropertyStr(ctx, mem, "heapUsed", JS_NewInt64(ctx, 0));
+  JS_SetPropertyStr(ctx, mem, "external", JS_NewInt64(ctx, 0));
+  JS_SetPropertyStr(ctx, r, "memoryUsage", mem);
+
+  JSValue header = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, header, "nodeVersion", JS_NewString(ctx, "v20.19.0"));
+  JS_SetPropertyStr(ctx, header, "javascriptEngine", JS_NewString(ctx, "QuickJS-Turbo"));
+  JS_SetPropertyStr(ctx, r, "header", header);
+
+  return r;
+}
 
 // Phase 7: Stub implementations for future features
 // These APIs are not fully implemented yet but provide placeholders
@@ -9,18 +39,37 @@
 // process.report - Diagnostic report stubs
 // ============================================================================
 
-// process.report.writeReport([filename][, err])
+extern JSValue jsrt_build_diagnostic_report(JSContext* ctx);
+
+// process.report.writeReport([filename][, err]) -> written file path (string)
 static JSValue js_process_report_write_report(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Stub: Return null for now
-  // TODO: Implement diagnostic report generation
-  return JS_NULL;
+  JSValue report = jsrt_build_diagnostic_report(ctx);
+  if (JS_IsException(report)) return report;
+
+  const char* path = NULL;
+  if (argc >= 1 && JS_IsString(argv[0])) {
+    path = JS_ToCString(ctx, argv[0]);
+  }
+  const char* filename = path ? path : "report.json";
+  FILE* fp = fopen(filename, "wb");
+  if (fp) {
+    JSValue text = JS_JSONStringify(ctx, report, JS_UNDEFINED, JS_UNDEFINED);
+    if (!JS_IsException(text)) {
+      const char* s = JS_ToCString(ctx, text);
+      if (s) { fwrite(s, 1, strlen(s), fp); JS_FreeCString(ctx, s); }
+      JS_FreeValue(ctx, text);
+    }
+    fclose(fp);
+  }
+  if (path) JS_FreeCString(ctx, path);
+  JS_FreeValue(ctx, report);
+  if (!fp) return JS_ThrowTypeError(ctx, "process.report.writeReport: cannot open file");
+  return JS_NewString(ctx, filename);
 }
 
-// process.report.getReport([err])
+// process.report.getReport([err]) -> diagnostic report object
 static JSValue js_process_report_get_report(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Stub: Return null for now
-  // TODO: Implement diagnostic report generation
-  return JS_NULL;
+  return jsrt_build_diagnostic_report(ctx);
 }
 
 // Create process.report object
@@ -105,20 +154,31 @@ JSValue js_process_dlopen(JSContext* ctx, JSValueConst this_val, int argc, JSVal
 // ============================================================================
 
 JSValue js_process_get_builtin_module(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 1) {
-    return JS_ThrowTypeError(ctx, "getBuiltinModule requires a module name argument");
+  const char* name;
+  JSValue result;
+
+  // Node: process.getBuiltinModule() with no/invalid arg returns undefined.
+  if (argc < 1 || !JS_IsString(argv[0])) {
+    return JS_UNDEFINED;
   }
 
-  const char* name = JS_ToCString(ctx, argv[0]);
+  name = JS_ToCString(ctx, argv[0]);
   if (!name) {
     return JS_EXCEPTION;
   }
 
-  // Check if it's a builtin module (jsrt:* or node:*)
-  // For now, return null (not a builtin)
-  // TODO: Integrate with module loader to check builtin registry
+  // Strip optional "node:" prefix (Node accepts both 'fs' and 'node:fs').
+  const char* bare = name;
+  if (strncmp(bare, "node:", 5) == 0) bare += 5;
+
+  if (!JSRT_IsNodeModule(bare)) {
+    JS_FreeCString(ctx, name);
+    return JS_UNDEFINED;  // not a builtin -> undefined (Node semantics)
+  }
+
+  result = JSRT_LoadNodeModuleCommonJS(ctx, bare);
   JS_FreeCString(ctx, name);
-  return JS_NULL;
+  return result;
 }
 
 // ============================================================================

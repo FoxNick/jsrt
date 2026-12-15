@@ -1,3 +1,4 @@
+#include <string.h>
 #include "../../util/debug.h"
 #include "stream_internal.h"
 
@@ -358,13 +359,17 @@ static JSValue js_writable_set_default_encoding(JSContext* ctx, JSValueConst thi
     return JS_ThrowTypeError(ctx, "Unknown encoding");
   }
 
-  // Free previous encoding if it was dynamically allocated
-  if (stream->options.defaultEncoding && stream->options.defaultEncoding != stream->options.encoding) {
-    JS_FreeCString(ctx, stream->options.defaultEncoding);
+  // Own a copy of the encoding name (JS_ToCString memory is owned by argv[0]
+  // and freed below). Free the previous owned copy; encoding/defaultEncoding
+  // are independent fields, each individually strdup'd.
+  char* owned = strdup(encoding);
+  JS_FreeCString(ctx, encoding);
+  if (!owned) {
+    JS_ThrowOutOfMemory(ctx);
+    return JS_EXCEPTION;
   }
-
-  // Store the encoding name
-  stream->options.defaultEncoding = encoding;
+  free((void*)stream->options.defaultEncoding);
+  stream->options.defaultEncoding = owned;
 
   return JS_DupValue(ctx, this_val);
 }

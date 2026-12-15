@@ -14,16 +14,45 @@
 // Global async ID counter
 static async_id_t next_async_id = 1;
 
-// Forward declarations for AsyncLocalStorage methods
+// Forward declarations
+static JSValue js_async_hooks_enable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue js_async_hooks_disable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_async_local_storage_run(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_async_local_storage_getStore(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue js_async_local_storage_exit(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // Create async ID
 static JSValue js_async_hooks_create_hook(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Simplified implementation: return a numeric ID
+  // Node semantics: createHook(callbacks) returns an AsyncHook instance with
+  // enable()/disable() methods returning the hook (chainable). jsrt does not
+  // instrument async resources yet, but the object shape must match Node so
+  // bundles that call hook.enable() do not crash on a numeric return value.
+  JSValue hook = JS_NewObject(ctx);
+  if (JS_IsException(hook)) return hook;
+
   async_id_t id = next_async_id++;
-  return JS_NewInt32(ctx, id);
+  JS_SetPropertyStr(ctx, hook, "asyncId", JS_NewInt64(ctx, (int64_t)id));
+  JS_SetPropertyStr(ctx, hook, "_enabled", JS_FALSE);
+  JS_SetPropertyStr(ctx, hook, "enable",
+                    JS_NewCFunction(ctx, js_async_hooks_enable, "enable", 0));
+  JS_SetPropertyStr(ctx, hook, "disable",
+                    JS_NewCFunction(ctx, js_async_hooks_disable, "disable", 0));
+
+  // Retain callback functions on the hook object (ownership transferred to JS).
+  static const char* cb_names[] = {
+      "init", "before", "after", "idle", "destroy", "promiseResolve", NULL};
+  if (argc >= 1 && JS_IsObject(argv[0])) {
+    for (int i = 0; cb_names[i]; i++) {
+      JSValue cb = JS_GetPropertyStr(ctx, argv[0], cb_names[i]);
+      if (JS_IsFunction(ctx, cb)) {
+        JS_SetPropertyStr(ctx, hook, cb_names[i], cb);
+      } else {
+        JS_FreeValue(ctx, cb);
+      }
+    }
+  }
+
+  return hook;
 }
 
 // Create async resource
@@ -67,15 +96,17 @@ static JSValue js_async_hooks_trigger_async_id(JSContext* ctx, JSValueConst this
   return JS_NewInt32(ctx, 0);
 }
 
-// Enable/Disable async hooks (stub implementation)
+// Enable/Disable async hooks. Node semantics: both return the hook instance
+// (this), enabling chaining. jsrt's event loop has no async-hook instrumentation
+// points yet, so enabling tracks the enabled state but does not emit callbacks.
 static JSValue js_async_hooks_enable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Stub: return true
-  return JS_TRUE;
+  JS_SetPropertyStr(ctx, this_val, "_enabled", JS_TRUE);
+  return JS_DupValue(ctx, this_val);
 }
 
 static JSValue js_async_hooks_disable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Stub: return false
-  return JS_FALSE;
+  JS_SetPropertyStr(ctx, this_val, "_enabled", JS_FALSE);
+  return JS_DupValue(ctx, this_val);
 }
 
 // Simple AsyncLocalStorage constructor function

@@ -1,3 +1,4 @@
+#include <string.h>
 #include "../../util/debug.h"
 #include "../../util/jsutils.h"
 #include "stream_internal.h"
@@ -49,6 +50,33 @@ JSValue js_readable_constructor(JSContext* ctx, JSValueConst new_target, int arg
   JS_DefinePropertyValueStr(ctx, obj, "destroyed", JS_NewBool(ctx, false), JS_PROP_WRITABLE);
 
   return obj;
+}
+
+// Readable.prototype.unshift(chunk)
+// Node semantics: push data back to the front of the read queue. Returns
+// undefined. unshift(null) is a no-op (only push(null) ends the stream).
+static JSValue js_readable_unshift(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSStreamData* stream = get_readable_stream_data(ctx, this_val);
+  if (!stream) {
+    return JS_ThrowTypeError(ctx, "Not a readable stream");
+  }
+  if (argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {
+    return JS_UNDEFINED;
+  }
+  if (stream->buffer_size >= stream->buffer_capacity) {
+    size_t new_cap = stream->buffer_capacity > 0 ? stream->buffer_capacity * 2 : 16;
+    JSValue* nb = realloc(stream->buffered_data, sizeof(JSValue) * new_cap);
+    if (!nb) return JS_ThrowOutOfMemory(ctx);
+    stream->buffered_data = nb;
+    stream->buffer_capacity = new_cap;
+  }
+  memmove(&stream->buffered_data[1], &stream->buffered_data[0],
+          sizeof(JSValue) * stream->buffer_size);
+  stream->buffered_data[0] = JS_DupValue(ctx, argv[0]);
+  stream->buffer_size++;
+  stream->ended = false;
+  JS_SetPropertyStr(ctx, this_val, "readable", JS_NewBool(ctx, true));
+  return JS_UNDEFINED;
 }
 
 // Readable.prototype.read([size])
@@ -333,11 +361,16 @@ JSValue js_readable_set_encoding(JSContext* ctx, JSValueConst this_val, int argc
   if (argc > 0 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
     const char* enc = JS_ToCString(ctx, argv[0]);
     if (enc) {
-      // Note: For now, we just accept the encoding but don't apply it
-      // In a full implementation, we'd need to convert buffers to strings
-      stream->options.encoding = enc;
-      // TODO: Should strdup enc if we want to own it
+      // Own a copy: JS_ToCString memory dies with argv, and the stream keeps
+      // this value for its lifetime (freed in finalizer).
+      char* owned = strdup(enc);
       JS_FreeCString(ctx, enc);
+      if (owned) {
+        free((void*)stream->options.encoding);
+        stream->options.encoding = owned;
+      }
+      // Note: encoding conversion of buffered Buffers to strings is handled
+      // by the JS-layer Readable wrapper / StringDecoder.
     }
   }
 
@@ -454,6 +487,7 @@ JSValue js_readable_unpipe(JSContext* ctx, JSValueConst this_val, int argc, JSVa
 void js_readable_init_prototype(JSContext* ctx, JSValue readable_proto) {
   JS_SetPropertyStr(ctx, readable_proto, "read", JS_NewCFunction(ctx, js_readable_read, "read", 1));
   JS_SetPropertyStr(ctx, readable_proto, "push", JS_NewCFunction(ctx, js_readable_push, "push", 2));
+  JS_SetPropertyStr(ctx, readable_proto, "unshift", JS_NewCFunction(ctx, js_readable_unshift, "unshift", 1));
   JS_SetPropertyStr(ctx, readable_proto, "pause", JS_NewCFunction(ctx, js_readable_pause, "pause", 0));
   JS_SetPropertyStr(ctx, readable_proto, "resume", JS_NewCFunction(ctx, js_readable_resume, "resume", 0));
   JS_SetPropertyStr(ctx, readable_proto, "isPaused", JS_NewCFunction(ctx, js_readable_is_paused, "isPaused", 0));

@@ -8,7 +8,7 @@ void parse_stream_options(JSContext* ctx, JSValueConst options_obj, StreamOption
   opts->highWaterMark = 16384;  // 16KB default for byte streams
   opts->objectMode = false;
   opts->encoding = NULL;
-  opts->defaultEncoding = "utf8";
+  opts->defaultEncoding = NULL;  // NULL means "utf8" (see usage sites); owned via strdup when set
   opts->emitClose = true;
   opts->autoDestroy = true;
 
@@ -36,22 +36,28 @@ void parse_stream_options(JSContext* ctx, JSValueConst options_obj, StreamOption
   }
   JS_FreeValue(ctx, hwm);
 
-  // Parse encoding
+  // Parse encoding. JS_ToCString returns memory owned by the JSValue 'enc';
+  // it is invalidated by JS_FreeValue. We must strdup to own it for the
+  // lifetime of the stream (freed in js_stream_finalizer via free()).
   JSValue enc = JS_GetPropertyStr(ctx, options_obj, "encoding");
   if (!JS_IsUndefined(enc) && !JS_IsNull(enc)) {
     const char* enc_str = JS_ToCString(ctx, enc);
     if (enc_str) {
-      opts->encoding = enc_str;  // TODO: Consider strdup for ownership
+      char* owned = strdup(enc_str);
+      if (owned) opts->encoding = owned;
+      JS_FreeCString(ctx, enc_str);
     }
   }
   JS_FreeValue(ctx, enc);
 
-  // Parse defaultEncoding
+  // Parse defaultEncoding (same ownership rule as encoding).
   JSValue def_enc = JS_GetPropertyStr(ctx, options_obj, "defaultEncoding");
   if (!JS_IsUndefined(def_enc) && !JS_IsNull(def_enc)) {
     const char* def_enc_str = JS_ToCString(ctx, def_enc);
     if (def_enc_str) {
-      opts->defaultEncoding = def_enc_str;  // TODO: Consider strdup for ownership
+      char* owned = strdup(def_enc_str);
+      if (owned) opts->defaultEncoding = owned;
+      JS_FreeCString(ctx, def_enc_str);
     }
   }
   JS_FreeValue(ctx, def_enc);

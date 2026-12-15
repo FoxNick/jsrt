@@ -1040,6 +1040,12 @@ static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int a
   return JS_NewInt32(ctx, result);
 }
 
+// Buffer.resolveObjectURL(id) -> Blob | undefined
+// jsrt has no Blob URL registry; always undefined (correct Node return type).
+static JSValue js_buffer_resolve_object_url(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return JS_UNDEFINED;
+}
+
 // Buffer.isBuffer(obj)
 static JSValue js_buffer_is_buffer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
@@ -1669,8 +1675,11 @@ JSValue JSRT_InitNodeBuffer(JSContext* ctx) {
   JS_SetPropertyStr(ctx, buffer_obj, "INSPECT_MAX_BYTES", JS_NewInt32(ctx, 50));
   JS_SetPropertyStr(ctx, buffer_obj, "transcode",
                     JS_NewCFunction(ctx, js_buffer_from, "transcode", 3));  // best-effort alias
+  // Node: resolveObjectURL(id) returns the Blob for a registered 'blob:nodedata:*'
+  // URL, or undefined. jsrt has no Blob URL registry, so always undefined —
+  // importantly NOT a boolean (the previous is_buffer binding returned bool).
   JS_SetPropertyStr(ctx, buffer_obj, "resolveObjectURL",
-                    JS_NewCFunction(ctx, js_buffer_is_buffer, "resolveObjectURL", 1));  // stub
+                    JS_NewCFunction(ctx, js_buffer_resolve_object_url, "resolveObjectURL", 1));
 
   // Add constants object (Node.js buffer.constants)
   JSValue constants_obj = JS_NewObject(ctx);

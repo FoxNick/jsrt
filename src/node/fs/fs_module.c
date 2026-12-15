@@ -51,10 +51,56 @@ extern JSValue js_fs_writev_async(JSContext* ctx, JSValueConst this_val, int arg
 extern JSValue js_fs_rm_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_cp_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
-// Watch stub - returns an empty object (EventEmitter-like) for now
+// add_event_emitter_methods lives in net_callbacks.c (shared helper).
+extern void add_event_emitter_methods(JSContext* ctx, JSValue obj);
+
+// FSWatcher.close()/ref()/unref(): valid no-ops (no OS watcher is started).
+static JSValue js_fs_watch_noop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return JS_UNDEFINED;
+}
+
+// fs.watch(filename[, options][, listener]) -> FSWatcher
+// Node semantics: FSWatcher is an EventEmitter emitting 'change'/'rename'
+// events, with close()/ref()/unref(). jsrt's event loop currently does not
+// surface filesystem events, so no events are emitted, but the returned
+// object is a fully-formed EventEmitter (so .on/.once/emit never throw).
 JSValue js_fs_watch_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Return a simple object with on/close methods as stubs
-  return JS_NewObject(ctx);
+  JSValue watcher = JS_NewObject(ctx);
+  if (JS_IsException(watcher)) return watcher;
+
+  add_event_emitter_methods(ctx, watcher);
+
+  // Validate the path argument (Node throws TypeError for missing/invalid).
+  if (argc < 1 || !JS_IsString(argv[0])) {
+    JS_FreeValue(ctx, watcher);
+    return JS_ThrowTypeError(ctx, "fs.watch: path must be a string");
+  }
+
+  // If a listener was supplied, register it for 'change' (Node shorthand).
+  int cb_idx = -1;
+  for (int i = 1; i < argc; i++) {
+    if (JS_IsFunction(ctx, argv[i])) { cb_idx = i; break; }
+  }
+  if (cb_idx >= 0) {
+    JSValue on = JS_GetPropertyStr(ctx, watcher, "on");
+    if (JS_IsFunction(ctx, on)) {
+      JSValue call_args[2];
+      call_args[0] = JS_NewString(ctx, "change");
+      call_args[1] = JS_DupValue(ctx, argv[cb_idx]);
+      JSValue ret = JS_Call(ctx, on, watcher, 2, call_args);
+      JS_FreeValue(ctx, ret);
+      JS_FreeValue(ctx, call_args[0]);
+      JS_FreeValue(ctx, call_args[1]);
+    }
+    JS_FreeValue(ctx, on);
+  }
+
+  // FSWatcher.close()/ref()/unref() are no-ops in this runtime but must exist.
+  JS_SetPropertyStr(ctx, watcher, "close", JS_NewCFunction(ctx, js_fs_watch_noop, "close", 0));
+  JS_SetPropertyStr(ctx, watcher, "ref", JS_NewCFunction(ctx, js_fs_watch_noop, "ref", 0));
+  JS_SetPropertyStr(ctx, watcher, "unref", JS_NewCFunction(ctx, js_fs_watch_noop, "unref", 0));
+
+  return watcher;
 }
 
 // Module initialization

@@ -70,6 +70,49 @@ int js_stream_attach_impl(JSContext* ctx, JSValueConst public_obj, JSValue holde
   return ret;
 }
 
+// Attach a fully-initialized native stream impl to a public JS object built by
+// the ES5-style wrapper. The holder is a class object of `class_id` carrying a
+// JSStreamData opaque; js_stream_get_data(this, class_id) resolves it through
+// __jsrt_stream_impl. The finalizer of that class frees the JSStreamData, so
+// no manual lifetime management is needed here.
+JSValue js_stream_init_impl_for(JSContext* ctx, JSValueConst this_val, JSValueConst options,
+                                JSClassID class_id, bool is_readable, bool is_writable) {
+  JSStreamData* stream = calloc(1, sizeof(JSStreamData));
+  if (!stream) return JS_ThrowOutOfMemory(ctx);
+
+  stream->magic = JS_STREAM_MAGIC;
+  stream->readable = is_readable;
+  stream->writable = is_writable;
+  stream->destroyed = false;
+  stream->ended = false;
+  stream->errored = false;
+  stream->error_value = JS_UNDEFINED;
+  stream->buffer_capacity = 16;
+  stream->buffered_data = malloc(sizeof(JSValue) * stream->buffer_capacity);
+  if (!stream->buffered_data) { free(stream); return JS_ThrowOutOfMemory(ctx); }
+  stream->flowing = false;
+  stream->reading = false;
+  stream->pipe_destinations = NULL;
+  stream->pipe_count = 0;
+  stream->pipe_capacity = 0;
+  stream->write_callbacks = NULL;
+  stream->write_callback_count = 0;
+  stream->write_callback_capacity = 0;
+
+  parse_stream_options(ctx, options, &stream->options);
+
+  JSValue holder = JS_NewObjectClass(ctx, class_id);
+  if (JS_IsException(holder)) { free(stream->buffered_data); free(stream); return holder; }
+  JS_SetOpaque(holder, stream);
+
+  int r = js_stream_attach_impl(ctx, this_val, holder);  // transfers holder ref
+  if (r < 0) {
+    JS_FreeValue(ctx, holder);
+    return JS_EXCEPTION;
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
 // Finalizer for all stream types
 static void js_stream_finalizer(JSRuntime* rt, JSValue obj) {
   JSStreamData* stream = JS_GetOpaque(obj, js_stream_class_id);
@@ -104,9 +147,12 @@ static void js_stream_finalizer(JSRuntime* rt, JSValue obj) {
       JS_FreeValueRT(rt, stream->error_value);
     }
 
-    // Note: Encoding strings (stream->options.encoding, stream->options.defaultEncoding)
-    // are not freed here because they may be static strings or shared across calls.
-    // If dynamic allocation is added later, proper cleanup should be implemented here.
+    // Encoding strings are owned (strdup'd in parse_stream_options / setEncoding /
+    // setDefaultEncoding); NULL means default "utf8". free() handles NULL safely.
+    free((void*)stream->options.encoding);
+    free((void*)stream->options.defaultEncoding);
+    stream->options.encoding = NULL;
+    stream->options.defaultEncoding = NULL;
 
     // Free buffered data
     if (stream->buffered_data) {
@@ -265,26 +311,67 @@ static JSValue js_stream_init_generic(JSContext* ctx, JSValueConst this_val, int
     return JS_ThrowTypeError(ctx, "Stream init requires an object as this");
   }
 
-  // Check if _emitter already exists (avoid double-initialization)
+  // Check if already initialized (avoid double-initialization)
   JSValue existing = JS_GetPropertyStr(ctx, this_val, "_emitter");
-  if (!JS_IsUndefined(existing)) {
-    JS_FreeValue(ctx, existing);
-    return JS_DupValue(ctx, this_val);
-  }
+  bool already = !JS_IsUndefined(existing);
   JS_FreeValue(ctx, existing);
+  if (already) return JS_DupValue(ctx, this_val);
 
   // Initialize EventEmitter on this_val
   JSValue emitter = init_stream_event_emitter(ctx, this_val);
-  if (JS_IsException(emitter)) {
-    return emitter;
-  }
+  if (JS_IsException(emitter)) return emitter;
   JS_FreeValue(ctx, emitter);
 
-  // Set default stream properties
+  // Attach a native stream impl so all stream methods work on wrapper-created
+  // objects (base Stream class uses js_stream_class_id).
+  JSValue r = js_stream_init_impl_for(ctx, this_val, argc > 0 ? argv[0] : JS_UNDEFINED,
+                                      js_stream_class_id, false, false);
+  if (JS_IsException(r)) return r;
+  JS_FreeValue(ctx, r);
+
   JS_SetPropertyStr(ctx, this_val, "readable", JS_NewBool(ctx, false));
   JS_SetPropertyStr(ctx, this_val, "writable", JS_NewBool(ctx, false));
   JS_SetPropertyStr(ctx, this_val, "destroyed", JS_NewBool(ctx, false));
 
+  return JS_DupValue(ctx, this_val);
+}
+
+// Dedicated init functions for the Readable/Writable ES5 wrappers: they create
+// the impl with the matching class id so js_stream_get_data(this, class_id)
+// resolves through __jsrt_stream_impl.
+static JSValue js_readable_init_wrapper(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue existing = JS_GetPropertyStr(ctx, this_val, "_emitter");
+  bool already = !JS_IsUndefined(existing);
+  JS_FreeValue(ctx, existing);
+  if (already) return JS_DupValue(ctx, this_val);
+  JSValue emitter = init_stream_event_emitter(ctx, this_val);
+  if (JS_IsException(emitter)) return emitter;
+  JS_FreeValue(ctx, emitter);
+  JSValue r = js_stream_init_impl_for(ctx, this_val, argc > 0 ? argv[0] : JS_UNDEFINED,
+                                      js_readable_class_id, true, false);
+  if (JS_IsException(r)) return r;
+  JS_FreeValue(ctx, r);
+  JS_SetPropertyStr(ctx, this_val, "readable", JS_NewBool(ctx, true));
+  JS_SetPropertyStr(ctx, this_val, "writable", JS_NewBool(ctx, false));
+  JS_SetPropertyStr(ctx, this_val, "destroyed", JS_NewBool(ctx, false));
+  return JS_DupValue(ctx, this_val);
+}
+
+static JSValue js_writable_init_wrapper(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue existing = JS_GetPropertyStr(ctx, this_val, "_emitter");
+  bool already = !JS_IsUndefined(existing);
+  JS_FreeValue(ctx, existing);
+  if (already) return JS_DupValue(ctx, this_val);
+  JSValue emitter = init_stream_event_emitter(ctx, this_val);
+  if (JS_IsException(emitter)) return emitter;
+  JS_FreeValue(ctx, emitter);
+  JSValue r = js_stream_init_impl_for(ctx, this_val, argc > 0 ? argv[0] : JS_UNDEFINED,
+                                      js_writable_class_id, false, true);
+  if (JS_IsException(r)) return r;
+  JS_FreeValue(ctx, r);
+  JS_SetPropertyStr(ctx, this_val, "readable", JS_NewBool(ctx, false));
+  JS_SetPropertyStr(ctx, this_val, "writable", JS_NewBool(ctx, true));
+  JS_SetPropertyStr(ctx, this_val, "destroyed", JS_NewBool(ctx, false));
   return JS_DupValue(ctx, this_val);
 }
 
@@ -312,7 +399,7 @@ JSValue js_stream_constructor(JSContext* ctx, JSValueConst this_val, int argc, J
   stream->options.highWaterMark = 16 * 1024;  // 16KB default
   stream->options.objectMode = false;
   stream->options.encoding = NULL;
-  stream->options.defaultEncoding = "utf8";
+  stream->options.defaultEncoding = NULL;  // NULL => "utf8"; dynamically owned via strdup when set
   stream->options.emitClose = true;
   stream->options.autoDestroy = true;
 
@@ -746,7 +833,7 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   //    pattern, e.g. undici/follow-redirects), which standard Node.js supports
   //    but a native JS_CFUNC_constructor rejects with "must be called with new".
   // 3. Readable() without new - creates new object
-  JSValue readable_init_fn = JS_NewCFunction(ctx, js_stream_init_generic, "__jsrt_readable_init", 0);
+  JSValue readable_init_fn = JS_NewCFunction(ctx, js_readable_init_wrapper, "__jsrt_readable_init", 0);
   const char* readable_wrapper_src =
       "(function(nativeCtor, init) {\n"
       "  'use strict';\n"
@@ -795,7 +882,7 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   // 1. new Writable() - creates new object with Writable.prototype
   // 2. Writable.call(this) - initializes on existing object (follow-redirects pattern)
   // 3. Writable() without new - creates new object
-  JSValue writable_init_fn = JS_NewCFunction(ctx, js_writable_init_generic, "__jsrt_writable_init", 0);
+  JSValue writable_init_fn = JS_NewCFunction(ctx, js_writable_init_wrapper, "__jsrt_writable_init", 0);
   const char* writable_wrapper_src =
       "(function(nativeCtor, init) {\n"
       "  'use strict';\n"
