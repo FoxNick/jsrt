@@ -7198,6 +7198,14 @@ void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
     if (JS_VALUE_HAS_REF_COUNT(v)) {
         void *p = JS_VALUE_GET_PTR(v);
+        /* Defensive: a refcounted tag must never carry a NULL payload pointer
+         * (JS_NULL/JS_UNDEFINED use their own non-refcount tags). Some C glue
+         * paths can hand back a half-built JSValue with refcount tag + NULL
+         * ptr; dereferencing js_rc(NULL) reads [ptr-4] -> SIGSEGV si_addr=-4
+         * on device. Skipping the free of such a value is safe: there is no
+         * allocation to release. This is engine-level, not source-specific. */
+        if (!p)
+            return;
         if (--JS_REF_COUNT(p) <= 0) {
             js_free_value_rt(rt, v);
         }

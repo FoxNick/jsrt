@@ -2,7 +2,7 @@
 set(QJS_UPSTREAM_REVISION "7b5f588e0f9b643e2996f291bfc861abeaceddc2")
 set(QJS_UPSTREAM_VERSION "0.17.0")
 set(qjs_upstream_source_pin
-    "quickjs.c:2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a"
+    "quickjs.c:cf189d82ccc83b3313e8dcd835a70f18daf8eb8e92713d73757c1f2fb734fbae"
     "quickjs.h:402116757282bcd6bd6a4e7811738947690c356029c3313cf6d85eb69250b890"
     "quickjs-opcode.h:0054b0c45fd091afa308c3fb93b5862e0b071235918d3d73e413d23fce388bbc"
     "quickjs-atom.h:8045b870825a43ecdb50692aac7ad21b43139b288df466ca5f7b780bde4ac13f"

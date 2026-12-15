@@ -1,4 +1,4 @@
-/* Generated from quickjs.c SHA256 2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a; do not edit. */
+/* Generated from quickjs.c SHA256 cf189d82ccc83b3313e8dcd835a70f18daf8eb8e92713d73757c1f2fb734fbae; do not edit. */
 #include "src/common/regexp/libregexp.h"
 #include "interpreter-wire-private.h"
 extern void *JS_FrameOwnBytecodeAllocateContext(JSContext *,size_t);

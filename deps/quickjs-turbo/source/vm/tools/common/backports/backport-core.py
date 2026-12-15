@@ -26,7 +26,7 @@ from bellard_backports import (
     MAP_HASH_COMMIT,
 )
 
-SOURCE_SHA256 = "2be6282b43de7d157d9a13d6e3712ee9904b17c615591462e98669e5598e1c9a"
+SOURCE_SHA256 = "cf189d82ccc83b3313e8dcd835a70f18daf8eb8e92713d73757c1f2fb734fbae"
 UPSTREAM_FIX = "8e14a39fc5a043f44cf86394ea2b07151aed3670"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--source-root", type=Path, required=True)
