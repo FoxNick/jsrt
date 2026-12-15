@@ -1,56 +1,99 @@
 #include "dns_internal.h"
 
-// Stub implementations for resolve* methods
-static JSValue js_dns_resolve_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 2 || !JS_IsFunction(ctx, argv[argc - 1])) {
-    return node_throw_error(ctx, NODE_ERR_MISSING_ARGS, "callback required");
+// DNS record-type wrappers backed by the full DNS wire-protocol client
+// (dns_resolve.c). Each record type has a callback and a promise variant.
+/* DNS RR type codes (kept here to avoid a public header dependency). */
+#define DNSRT_A      1
+#define DNSRT_NS     2
+#define DNSRT_CNAME  5
+#define DNSRT_SOA    6
+#define DNSRT_PTR    12
+#define DNSRT_MX     15
+#define DNSRT_TXT    16
+#define DNSRT_AAAA   28
+#define DNSRT_SRV    33
+#define DNSRT_NAPTR  35
+#define DNSRT_CAA    257
+#define DNSRT_ANY    255
+
+#define DNS_RESOLVE_WRAPPER(name, qtype, promise)                                   \
+  static JSValue name(JSContext* ctx, JSValueConst this_val, int argc,              \
+                      JSValueConst* argv) {                                         \
+    return js_dns_resolve_impl(ctx, this_val, argc, argv, qtype, promise);          \
   }
 
-  JSValue callback = argv[argc - 1];
-  JSValue error = JS_NewError(ctx);
-  JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, "ENOTIMPL"), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyValueStr(ctx, error, "message",
-                            JS_NewString(ctx, "DNS network queries not implemented - use dns.lookup() instead"),
-                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+DNS_RESOLVE_WRAPPER(js_dns_resolve_a,        DNSRT_A,     false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_aaaa,     DNSRT_AAAA,  false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_any,      DNSRT_ANY,   false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_mx,       DNSRT_MX,    false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_txt,      DNSRT_TXT,   false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_cname,    DNSRT_CNAME, false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_ns,       DNSRT_NS,    false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_soa,      DNSRT_SOA,   false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_srv,      DNSRT_SRV,   false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_naptr,    DNSRT_NAPTR, false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_ptr,      DNSRT_PTR,   false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_caa,      DNSRT_CAA,   false)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_a_p,      DNSRT_A,     true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_aaaa_p,   DNSRT_AAAA,  true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_any_p,    DNSRT_ANY,   true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_mx_p,     DNSRT_MX,    true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_txt_p,    DNSRT_TXT,   true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_cname_p,  DNSRT_CNAME, true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_ns_p,     DNSRT_NS,    true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_soa_p,    DNSRT_SOA,   true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_srv_p,    DNSRT_SRV,   true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_naptr_p,  DNSRT_NAPTR, true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_ptr_p,    DNSRT_PTR,   true)
+DNS_RESOLVE_WRAPPER(js_dns_resolve_caa_p,    DNSRT_CAA,   true)
 
-  JSValue args[] = {error};
-  JS_Call(ctx, callback, JS_UNDEFINED, 1, args);
-  JS_FreeValue(ctx, error);
+// nameserver configuration lives in dns_resolve.c
+extern void js_dns_resolve_set_server(const char* spec);
+extern void js_dns_resolve_get_server(char* out, size_t cap);
 
-  return JS_UNDEFINED;
-}
-
-// Promise stub for resolve* methods
-static JSValue js_dns_resolve_promise_stub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue promise_funcs[2];
-  JSValue promise = JS_NewPromiseCapability(ctx, promise_funcs);
-  if (JS_IsException(promise)) {
-    return promise;
-  }
-
-  JSValue error = JS_NewError(ctx);
-  JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, "ENOTIMPL"), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyValueStr(ctx, error, "message",
-                            JS_NewString(ctx, "DNS network queries not implemented - use dns.lookup() instead"),
-                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-
-  JSValue args[] = {error};
-  JS_Call(ctx, promise_funcs[1], JS_UNDEFINED, 1, args);
-
-  JS_FreeValue(ctx, error);
-  JS_FreeValue(ctx, promise_funcs[0]);
-  JS_FreeValue(ctx, promise_funcs[1]);
-
-  return promise;
-}
-
-// getServers: returns the list of custom DNS servers (stub - none configured)
+// getServers: returns the configured DNS servers as an array of {address,port}.
 static JSValue js_dns_get_servers(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_NewArray(ctx);
+  JSValue arr = JS_NewArray(ctx);
+  char spec[128] = "";
+  js_dns_resolve_get_server(spec, sizeof(spec));
+  if (spec[0]) {
+    char addr[128];
+    int port = 53;
+    strncpy(addr, spec, sizeof(addr) - 1); addr[sizeof(addr) - 1] = '\0';
+    char* colon = strrchr(addr, ':');
+    if (colon) { port = atoi(colon + 1); *colon = '\0'; }
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "address", JS_NewString(ctx, addr));
+    JS_SetPropertyStr(ctx, o, "port", JS_NewInt32(ctx, port));
+    JS_SetPropertyUint32(ctx, arr, 0, o);
+  }
+  return arr;
 }
 
-// setServers: accepts an array of DNS servers (stub - no-op, returns undefined)
+// setServers: accepts an array of DNS servers (string "ip:port" or {address,port}).
 static JSValue js_dns_set_servers(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsArray(ctx, argv[0])) {
+    return JS_ThrowTypeError(ctx, "servers must be an array");
+  }
+  JSValue first = JS_GetPropertyUint32(ctx, argv[0], 0);
+  char spec[160] = "";
+  if (JS_IsString(first)) {
+    const char* s = JS_ToCString(ctx, first);
+    if (s) { strncpy(spec, s, sizeof(spec) - 1); JS_FreeCString(ctx, s); }
+  } else if (JS_IsObject(first)) {
+    JSValue a = JS_GetPropertyStr(ctx, first, "address");
+    JSValue p = JS_GetPropertyStr(ctx, first, "port");
+    const char* s = JS_ToCString(ctx, a);
+    if (s) {
+      int32_t portnum = 53;
+      if (JS_IsNumber(p)) JS_ToInt32(ctx, &portnum, p);
+      snprintf(spec, sizeof(spec), "%s:%d", s, (int)portnum);
+      JS_FreeCString(ctx, s);
+    }
+    JS_FreeValue(ctx, p);
+  }
+  JS_FreeValue(ctx, first);
+  if (spec[0]) js_dns_resolve_set_server(spec);
   return JS_UNDEFINED;
 }
 
@@ -76,33 +119,33 @@ JSValue JSRT_InitNodeDns(JSContext* ctx) {
                             JS_NewCFunction(ctx, js_dns_lookupservice, "lookupService", 3), JS_PROP_C_W_E);
 
   // Resolve methods - stubs (not implemented without c-ares)
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolve", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolve", 3),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolve", JS_NewCFunction(ctx, js_dns_resolve_a, "resolve", 3),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolve4", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolve4", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolve4", JS_NewCFunction(ctx, js_dns_resolve_a, "resolve4", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolve6", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolve6", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolve6", JS_NewCFunction(ctx, js_dns_resolve_aaaa, "resolve6", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveMx", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveMx", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveMx", JS_NewCFunction(ctx, js_dns_resolve_mx, "resolveMx", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveTxt", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveTxt", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveTxt", JS_NewCFunction(ctx, js_dns_resolve_txt, "resolveTxt", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveCname", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveCname", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveCname", JS_NewCFunction(ctx, js_dns_resolve_cname, "resolveCname", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveNs", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveNs", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveNs", JS_NewCFunction(ctx, js_dns_resolve_ns, "resolveNs", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveSoa", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveSoa", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveSoa", JS_NewCFunction(ctx, js_dns_resolve_soa, "resolveSoa", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveSrv", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveSrv", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveSrv", JS_NewCFunction(ctx, js_dns_resolve_srv, "resolveSrv", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveNaptr", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveNaptr", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveNaptr", JS_NewCFunction(ctx, js_dns_resolve_naptr, "resolveNaptr", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolvePtr", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolvePtr", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolvePtr", JS_NewCFunction(ctx, js_dns_resolve_ptr, "resolvePtr", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveCaa", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveCaa", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveCaa", JS_NewCFunction(ctx, js_dns_resolve_caa, "resolveCaa", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveAny", JS_NewCFunction(ctx, js_dns_resolve_stub, "resolveAny", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "resolveAny", JS_NewCFunction(ctx, js_dns_resolve_any, "resolveAny", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, dns_obj, "reverse", JS_NewCFunction(ctx, js_dns_resolve_stub, "reverse", 2),
+  JS_DefinePropertyValueStr(ctx, dns_obj, "reverse", JS_NewCFunction(ctx, js_dns_resolve_ptr, "reverse", 2),
                             JS_PROP_C_W_E);
 
   // Server management and result ordering stubs
@@ -146,33 +189,33 @@ JSValue JSRT_InitNodeDns(JSContext* ctx) {
                             JS_NewCFunction(ctx, js_dns_lookupservice_promise, "lookupService", 2), JS_PROP_C_W_E);
 
   // Promise stubs for resolve methods
-  JS_DefinePropertyValueStr(ctx, promises, "resolve", JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolve", 2),
+  JS_DefinePropertyValueStr(ctx, promises, "resolve", JS_NewCFunction(ctx, js_dns_resolve_a_p, "resolve", 2),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, promises, "resolve4", JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolve4", 1),
+  JS_DefinePropertyValueStr(ctx, promises, "resolve4", JS_NewCFunction(ctx, js_dns_resolve_a_p, "resolve4", 1),
                             JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, promises, "resolve6", JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolve6", 1),
+  JS_DefinePropertyValueStr(ctx, promises, "resolve6", JS_NewCFunction(ctx, js_dns_resolve_aaaa_p, "resolve6", 1),
                             JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveMx",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveMx", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_mx_p, "resolveMx", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveTxt",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveTxt", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_txt_p, "resolveTxt", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveCname",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveCname", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_cname_p, "resolveCname", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveNs",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveNs", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_ns_p, "resolveNs", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveSoa",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveSoa", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_soa_p, "resolveSoa", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveSrv",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveSrv", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_srv_p, "resolveSrv", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveNaptr",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveNaptr", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_naptr_p, "resolveNaptr", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolvePtr",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolvePtr", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_ptr_p, "resolvePtr", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveCaa",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveCaa", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_caa_p, "resolveCaa", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, promises, "resolveAny",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveAny", 1), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, promises, "reverse", JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "reverse", 1),
+                            JS_NewCFunction(ctx, js_dns_resolve_any_p, "resolveAny", 1), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, promises, "reverse", JS_NewCFunction(ctx, js_dns_resolve_ptr_p, "reverse", 1),
                             JS_PROP_C_W_E);
 
   JS_DefinePropertyValueStr(ctx, dns_obj, "promises", promises, JS_PROP_C_W_E);
@@ -300,33 +343,33 @@ JSValue JSRT_InitNodeDnsPromises(JSContext* ctx) {
 
   // Promise stubs for resolve methods
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolve",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolve", 2), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_a_p, "resolve", 2), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolve4",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolve4", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_a_p, "resolve4", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolve6",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolve6", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_aaaa_p, "resolve6", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveMx",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveMx", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_mx_p, "resolveMx", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveTxt",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveTxt", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_txt_p, "resolveTxt", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveCname",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveCname", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_cname_p, "resolveCname", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveNs",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveNs", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_ns_p, "resolveNs", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveSoa",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveSoa", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_soa_p, "resolveSoa", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveSrv",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveSrv", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_srv_p, "resolveSrv", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveNaptr",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveNaptr", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_naptr_p, "resolveNaptr", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolvePtr",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolvePtr", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_ptr_p, "resolvePtr", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveCaa",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveCaa", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_caa_p, "resolveCaa", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "resolveAny",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "resolveAny", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_any_p, "resolveAny", 1), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_promises, "reverse",
-                            JS_NewCFunction(ctx, js_dns_resolve_promise_stub, "reverse", 1), JS_PROP_C_W_E);
+                            JS_NewCFunction(ctx, js_dns_resolve_ptr_p, "reverse", 1), JS_PROP_C_W_E);
 
   return dns_promises;
 }

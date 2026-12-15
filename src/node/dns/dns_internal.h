@@ -48,6 +48,12 @@ JSValue js_dns_lookup_promise(JSContext* ctx, JSValueConst this_val, int argc, J
 JSValue js_dns_lookupservice(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_dns_lookupservice_promise(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+// Full DNS record resolution (from dns_resolve.c)
+// qtype: DNS RR type (1=A, 28=AAAA, 15=MX, 16=TXT, 5=CNAME, 2=NS, 6=SOA,
+//        12=PTR, 33=SRV, 35=NAPTR, 257=CAA, 255=ANY).
+JSValue js_dns_resolve_impl(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
+                            int qtype, bool use_promise);
+
 // Module functions (from dns_module.c)
 JSValue JSRT_InitNodeDns(JSContext* ctx);
 int js_node_dns_init(JSContext* ctx, JSModuleDef* m);
