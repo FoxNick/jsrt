@@ -921,6 +921,11 @@ if(ANDROID)
     message(STATUS "Android: adding preadv/pwritev + malloc_trim stubs (API 21 / bionic)")
 endif()
 
+if(WIN32)
+    # libqjs.a references __imp__environ (MSVC dllimport); provide the alias.
+    list(APPEND JSRT_LIB_FILES "${CMAKE_SOURCE_DIR}/src/win32_environ.c")
+endif()
+
 set(JSRT_LINK_LIBS
     jsrtcore
     quickjs
@@ -955,6 +960,7 @@ endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/deps/nghttp2/lib/${NGHTTP2_LIB_DIR}/libnghttp2.a")
     list(APPEND JSRT_LINK_LIBS "${CMAKE_SOURCE_DIR}/deps/nghttp2/lib/${NGHTTP2_LIB_DIR}/libnghttp2.a")
     include_directories("${CMAKE_SOURCE_DIR}/deps/nghttp2/include")
+    add_compile_definitions(NGHTTP2_STATICLIB)  # no __declspec(dllimport) on Windows static build
     message(STATUS "node:http2: linking nghttp2 (${NGHTTP2_LIB_DIR})")
 else()
     message(WARNING "node:http2: nghttp2 static lib not found at lib/${NGHTTP2_LIB_DIR}; http2.connect will be unavailable")

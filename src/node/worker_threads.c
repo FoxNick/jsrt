@@ -77,7 +77,7 @@ typedef struct WorkerState {
   JSContext* worker_ctx;       /* worker thread's (bare) QuickJS context */
   JSValue worker_port;         /* worker thread's parentPort object */
   bool worker_async_ready;     /* worker-side uv_async initialized */
-  uv_thread_t thread_id;
+  uint64_t thread_id;          /* logical Node-style thread id */
   char* script;                /* worker script source */
   bool started;
   bool terminating;
