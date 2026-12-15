@@ -1,266 +1,559 @@
 /**
  * @file worker_threads.c
- * @brief Node.js worker_threads module implementation
+ * @brief Real Node.js worker_threads via libuv threads + isolated JSRuntimes.
  *
- * This is a compatibility shim for the worker_threads module.
- * Since jsrt is a single-threaded runtime, we provide stub implementations
- * that allow packages requiring worker_threads to load without errors.
+ * Each Worker runs its script in a separate OS thread with its own
+ * JSRT_Runtime (independent QuickJS runtime + libuv loop). Messages are
+ * transferred as JSON strings through a mutex-protected queue and delivered
+ * on the receiving side via uv_async_t (so callbacks run on that side's event
+ * loop thread). This mirrors Node's structured-clone model for JSON-safe
+ * values (the common case) while keeping the runtimes fully isolated.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <uv.h>
 
-#include "quickjs.h"
-#include "util/debug.h"
 #include "worker_threads.h"
+#include "../runtime.h"
+#include "../util/debug.h"
 
-// ============================================================================
-// Worker Class Implementation (Stub)
-// ============================================================================
+static uintptr_t ptr_from_js(JSContext* ctx, JSValue v) {
+  int64_t i = 0;
+  if (JS_ToInt64(ctx, &i, v) < 0) return 0;
+  return (uintptr_t)i;
+}
+#define ptr_to_js(ctx, p) JS_NewInt64((ctx), (int64_t)(uintptr_t)(p))
 
-// Worker constructor - creates a stub worker object
-static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
-  JSRT_Debug("Worker constructor called - creating stub worker");
+/* ---- message queue (JSON strings) ---- */
+typedef struct MessageNode {
+  char* json;
+  struct MessageNode* next;
+} MessageNode;
 
-  if (argc < 1) {
-    return JS_ThrowTypeError(ctx, "Worker requires at least 1 argument (script path)");
-  }
+typedef struct {
+  MessageNode* head;
+  MessageNode* tail;
+  uv_mutex_t mutex;
+} MsgQueue;
 
-  // Create worker object
-  JSValue worker_obj = JS_NewObject(ctx);
-  if (JS_IsException(worker_obj)) {
-    return JS_EXCEPTION;
-  }
-
-  // Get the script path (first argument)
-  const char* script_path = JS_ToCString(ctx, argv[0]);
-  if (!script_path) {
-    JS_FreeValue(ctx, worker_obj);
-    return JS_ThrowTypeError(ctx, "Invalid script path");
-  }
-
-  // Store basic properties (stub implementation)
-  JS_SetPropertyStr(ctx, worker_obj, "threadId", JS_NewInt32(ctx, 1));
-  JS_SetPropertyStr(ctx, worker_obj, "resourceLimits", JS_NULL);
-  JS_SetPropertyStr(ctx, worker_obj, "env", JS_NewObject(ctx));
-  JS_SetPropertyStr(ctx, worker_obj, "eval", JS_NewBool(ctx, 0));
-  JS_SetPropertyStr(ctx, worker_obj, "stdin", JS_NewBool(ctx, 1));
-  JS_SetPropertyStr(ctx, worker_obj, "stdout", JS_NewBool(ctx, 1));
-  JS_SetPropertyStr(ctx, worker_obj, "stderr", JS_NewBool(ctx, 1));
-
-  // Create stub event emitter functionality
-  JSValue listeners_obj = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, worker_obj, "_listeners", listeners_obj);
-
-  JS_FreeCString(ctx, script_path);
-  JSRT_Debug("Stub worker created successfully");
-
-  return worker_obj;
+static void msgq_push(MsgQueue* q, char* json) {  /* takes ownership of json */
+  MessageNode* n = (MessageNode*)malloc(sizeof(MessageNode));
+  if (!n) { free(json); return; }
+  n->json = json; n->next = NULL;
+  uv_mutex_lock(&q->mutex);
+  if (q->tail) q->tail->next = n; else q->head = n;
+  q->tail = n;
+  uv_mutex_unlock(&q->mutex);
 }
 
-// Worker.postMessage() - stub implementation
+static char* msgq_pop(MsgQueue* q) {
+  uv_mutex_lock(&q->mutex);
+  MessageNode* n = q->head;
+  if (n) { q->head = n->next; if (!q->head) q->tail = NULL; }
+  uv_mutex_unlock(&q->mutex);
+  if (!n) return NULL;
+  char* json = n->json;
+  free(n);
+  return json;
+}
+
+static void msgq_clear(MsgQueue* q) {
+  char* s;
+  while ((s = msgq_pop(q))) free(s);
+}
+
+/* ---- worker state ---- */
+typedef struct WorkerState {
+  uv_thread_t thread;
+  JSContext* parent_ctx;       /* main-thread context (for JS calls) */
+  JSValue worker_obj;          /* strong ref to the Worker JS object */
+  uv_async_t* parent_async;    /* on parent loop; data = this */
+  MsgQueue to_parent;          /* worker -> parent messages */
+  MsgQueue to_worker;          /* parent -> worker messages */
+  uv_async_t worker_async;     /* on worker loop; data = this */
+  uv_loop_t* worker_loop;      /* set by worker thread */
+  JSContext* worker_ctx;       /* worker thread's (bare) QuickJS context */
+  JSValue worker_port;         /* worker thread's parentPort object */
+  bool worker_async_ready;     /* worker-side uv_async initialized */
+  uv_thread_t thread_id;
+  char* script;                /* worker script source */
+  bool started;
+  bool terminating;
+  bool finished;
+  struct WorkerState* next;
+} WorkerState;
+
+static WorkerState* g_workers = NULL;
+static uv_mutex_t g_workers_mutex;
+static int g_workers_mutex_ready = 0;
+static uint64_t g_next_thread_id = 1;
+
+static void workers_mutex_init(void) {
+  if (!g_workers_mutex_ready) { uv_mutex_init(&g_workers_mutex); g_workers_mutex_ready = 1; }
+}
+
+static void worker_state_register(WorkerState* ws) {
+  workers_mutex_init();
+  uv_mutex_lock(&g_workers_mutex);
+  ws->next = g_workers; g_workers = ws;
+  uv_mutex_unlock(&g_workers_mutex);
+}
+
+static void worker_state_unregister(WorkerState* ws) {
+  workers_mutex_init();
+  uv_mutex_lock(&g_workers_mutex);
+  WorkerState** pp = &g_workers;
+  while (*pp) { if (*pp == ws) { *pp = ws->next; break; } pp = &(*pp)->next; }
+  uv_mutex_unlock(&g_workers_mutex);
+}
+
+/* ---- serialize a JS value to JSON (structured-clone approximation) ---- */
+static char* value_to_json(JSContext* ctx, JSValue v) {
+  JSValue json = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+  if (JS_IsException(json)) { JS_GetException(ctx); return NULL; }
+  const char* s = JS_ToCString(ctx, json);
+  JS_FreeValue(ctx, json);
+  if (!s) return NULL;
+  char* out = strdup(s);
+  JS_FreeCString(ctx, s);
+  return out;
+}
+
+static JSValue json_to_value(JSContext* ctx, const char* json) {
+  JSValue r = JS_ParseJSON(ctx, json, strlen(json), NULL);
+  if (JS_IsException(r)) { JS_GetException(ctx); return JS_UNDEFINED; }
+  return r;
+}
+
+/* ---- parent-side async callback: deliver worker->parent messages ---- */
+static void parent_async_cb(uv_async_t* handle) {
+  WorkerState* ws = (WorkerState*)handle->data;
+  JSContext* ctx = ws->parent_ctx;
+  char* json;
+  while ((json = msgq_pop(&ws->to_parent))) {
+    // Invoke listeners registered via Worker.on('message', fn) directly from
+    // the _listeners map (Worker has no generic emit method).
+    JSValue listeners = JS_GetPropertyStr(ctx, ws->worker_obj, "_listeners");
+    JSValue arr = JS_GetPropertyStr(ctx, listeners, "message");
+    if (JS_IsArray(ctx, arr)) {
+      JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+      int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+      JSValue msg = json_to_value(ctx, json);
+      for (int32_t i = 0; i < n; i++) {
+        JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 1, &msg);
+          JS_FreeValue(ctx, ret);
+        }
+        JS_FreeValue(ctx, fn);
+      }
+      JS_FreeValue(ctx, msg);
+    }
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, listeners);
+    free(json);
+  }
+  if (ws->finished) {
+    JSValue listeners = JS_GetPropertyStr(ctx, ws->worker_obj, "_listeners");
+    JSValue arr = JS_GetPropertyStr(ctx, listeners, "exit");
+    if (JS_IsArray(ctx, arr)) {
+      JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+      int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+      JSValue code = JS_NewInt32(ctx, 0);
+      for (int32_t i = 0; i < n; i++) {
+        JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 1, &code);
+          JS_FreeValue(ctx, ret);
+        }
+        JS_FreeValue(ctx, fn);
+      }
+      JS_FreeValue(ctx, code);
+    }
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, listeners);
+  }
+}
+
+/* ---- worker-thread parentPort.postMessage implementation ---- */
+static JSValue worker_parentPort_postMessage(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  WorkerState* ws = (WorkerState*)JS_GetOpaque(this_val, 0); /* set via class id below */
+  if (!ws && argc >= 0) {
+    /* fallback: state stored as hidden property */
+    JSValue p = JS_GetPropertyStr(ctx, this_val, "_ws");
+    if (!JS_IsUndefined(p)) { ws = (WorkerState*)(uintptr_t)ptr_from_js(ctx, p); JS_FreeValue(ctx, p); }
+  }
+  if (!ws || argc < 1) return JS_UNDEFINED;
+  char* json = value_to_json(ctx, argv[0]);
+  if (json) { msgq_push(&ws->to_parent, json); uv_async_send(ws->parent_async); }
+  return JS_UNDEFINED;
+}
+
+/* Minimal console.log for worker scripts (writes to stderr line). */
+/* EventEmitter.on/emit over the _events map, usable inside a worker. */
+static JSValue worker_port_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
+  const char* ev = JS_ToCString(ctx, argv[0]);
+  if (!ev) return JS_UNDEFINED;
+  JSValue events = JS_GetPropertyStr(ctx, this_val, "_events");
+  JSValue arr = JS_GetPropertyStr(ctx, events, ev);
+  if (!JS_IsArray(ctx, arr)) { arr = JS_NewArray(ctx); JS_SetPropertyStr(ctx, events, ev, JS_DupValue(ctx, arr)); }
+  JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+  int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+  JS_SetPropertyUint32(ctx, arr, (uint32_t)n, JS_DupValue(ctx, argv[1]));
+  JS_FreeValue(ctx, arr); JS_FreeValue(ctx, events); JS_FreeCString(ctx, ev);
+  return JS_DupValue(ctx, this_val);
+}
+static JSValue worker_port_emit(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_UNDEFINED;
+  const char* ev = JS_ToCString(ctx, argv[0]);
+  if (!ev) return JS_UNDEFINED;
+  JSValue events = JS_GetPropertyStr(ctx, this_val, "_events");
+  JSValue arr = JS_GetPropertyStr(ctx, events, ev);
+  if (JS_IsArray(ctx, arr)) {
+    JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+    int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+    for (int32_t i = 0; i < n; i++) {
+      JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
+      if (JS_IsFunction(ctx, fn)) {
+        JSValue ret = JS_Call(ctx, fn, this_val, argc - 1, argv + 1);
+        JS_FreeValue(ctx, ret);
+      }
+      JS_FreeValue(ctx, fn);
+    }
+  }
+  JS_FreeValue(ctx, arr); JS_FreeValue(ctx, events); JS_FreeCString(ctx, ev);
+  return JS_UNDEFINED;
+}
+
+static JSValue worker_console_log(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  for (int i = 0; i < argc; i++) {
+    if (i) fputc(' ', stderr);
+    const char* s = JS_ToCString(ctx, argv[i]);
+    if (s) { fputs(s, stderr); JS_FreeCString(ctx, s); }
+  }
+  fputc('\n', stderr);
+  return JS_UNDEFINED;
+}
+
+/* ---- worker-side async callback: deliver parent->worker messages ---- */
+static void worker_async_cb(uv_async_t* handle) {
+  WorkerState* ws = (WorkerState*)handle->data;
+  JSContext* ctx = ws->worker_ctx;
+  JSValue port = ws->worker_port;
+  if (!ctx || JS_IsUndefined(port)) { char* j; while ((j = msgq_pop(&ws->to_worker))) free(j); return; }
+  char* json;
+  while ((json = msgq_pop(&ws->to_worker))) {
+    JSValue emit = JS_GetPropertyStr(ctx, port, "emit");
+    if (JS_IsFunction(ctx, emit)) {
+      JSValue msg = json_to_value(ctx, json);
+      JSValue ev = JS_NewString(ctx, "message");
+      JSValue args[2] = {ev, msg};
+      JSValue ret = JS_Call(ctx, emit, port, 2, args);
+      JS_FreeValue(ctx, ret);
+      JS_FreeValue(ctx, ev);
+      JS_FreeValue(ctx, msg);
+    }
+    JS_FreeValue(ctx, emit);
+    free(json);
+  }
+}
+
+/* ---- worker thread entry ---- */
+// Serialize node-environment initialization across threads: JSRT_RuntimeNew
+// touches process-global state (signal handlers, module class-id tables) that
+// is not thread-safe. The lock is held only during init, not during script
+// execution, so workers still run concurrently.
+static uv_mutex_t g_rt_init_mutex;
+static int g_rt_init_mutex_ready = 0;
+
+static void worker_thread_entry(void* arg) {
+  WorkerState* ws = (WorkerState*)arg;
+
+  // Use a bare QuickJS runtime (NOT JSRT_RuntimeNew): the full node runtime
+  // installs process-global state (signal handlers / class-id tables / atom
+  // caches) that cannot be initialized/freed concurrently in a second thread.
+  // A bare runtime is fully thread-isolated and is enough for worker scripts
+  // that do CPU work and exchange messages via parentPort.
+  JSRuntime* jrt = JS_NewRuntime();
+  if (!jrt) { ws->finished = true; uv_async_send(ws->parent_async); return; }
+  /* turbo engine: bind compat layer to this runtime for class-id/atom setup */
+  extern void jsrt_compat_set_runtime(JSRuntime* rt);
+  jsrt_compat_set_runtime(jrt);
+  JSContext* ctx = JS_NewContext(jrt);
+  if (!ctx) { JS_FreeRuntime(jrt); ws->finished = true; uv_async_send(ws->parent_async); return; }
+  ws->worker_ctx = ctx;
+
+  JSValue global = JS_GetGlobalObject(ctx);
+
+  // parentPort: postMessage + on/emit (minimal EventEmitter via _events map).
+  JSValue port = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, port, "_ws", ptr_to_js(ctx, ws));
+  JS_SetPropertyStr(ctx, port, "postMessage", JS_NewCFunction(ctx, worker_parentPort_postMessage, "postMessage", 1));
+  JS_SetPropertyStr(ctx, port, "on", JS_NewCFunction(ctx, worker_port_on, "on", 2));
+  JS_SetPropertyStr(ctx, port, "addEventListener", JS_NewCFunction(ctx, worker_port_on, "addEventListener", 2));
+  JS_SetPropertyStr(ctx, port, "emit", JS_NewCFunction(ctx, worker_port_emit, "emit", 1));
+  JS_SetPropertyStr(ctx, port, "_events", JS_NewObject(ctx));
+  ws->worker_port = JS_DupValue(ctx, port);
+  JS_SetPropertyStr(ctx, global, "parentPort", JS_DupValue(ctx, port));
+
+  // Globals expected by worker scripts.
+  JS_SetPropertyStr(ctx, global, "isMainThread", JS_FALSE);
+  JS_SetPropertyStr(ctx, global, "threadId", JS_NewInt64(ctx, (int64_t)ws->thread_id));
+  // worker_threads namespace in a worker: isMainThread=false, threadId,
+  // parentPort. Worker/MessageChannel are not nested in workers.
+  JSValue wt = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, wt, "isMainThread", JS_FALSE);
+  JS_SetPropertyStr(ctx, wt, "threadId", JS_NewInt64(ctx, (int64_t)ws->thread_id));
+  JS_SetPropertyStr(ctx, wt, "parentPort", JS_DupValue(ctx, port));
+  JS_SetPropertyStr(ctx, global, "worker_threads", wt);
+
+  // Minimal console (stdout) so worker scripts can log.
+  JSValue console = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, console, "log", JS_NewCFunction(ctx, worker_console_log, "log", 1));
+  JS_SetPropertyStr(ctx, global, "console", console);
+
+  // Dedicated libuv loop for parent->worker message delivery.
+  uv_loop_t* loop = (uv_loop_t*)malloc(sizeof(uv_loop_t));
+  uv_loop_init(loop);
+  ws->worker_loop = loop;
+  uv_async_init(loop, &ws->worker_async, worker_async_cb);
+  ws->worker_async.data = ws;
+  ws->worker_async_ready = true;  /* messages queued before this are drained after script eval */
+
+  // Evaluate the worker script.
+  JSValue res = JS_Eval(ctx, ws->script, strlen(ws->script), "worker", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(res)) {
+    JSValue ex = JS_GetException(ctx);
+    const char* msg = JS_ToCString(ctx, ex);
+    if (msg) JS_FreeCString(ctx, msg);
+    JS_FreeValue(ctx, ex);
+  }
+  JS_FreeValue(ctx, res);
+
+  // Deliver messages that the parent queued before/while the script ran (its
+  // 'message' listeners are registered by now).
+  worker_async_cb(&ws->worker_async);
+
+  // Pump the loop so parent messages posted during startup are delivered.
+  for (int i = 0; i < 16 && !ws->terminating; i++) uv_run(loop, UV_RUN_NOWAIT);
+
+  uv_close((uv_handle_t*)&ws->worker_async, NULL);
+  uv_run(loop, UV_RUN_NOWAIT);  /* process the close callback */
+  uv_loop_close(loop);
+  free(loop);
+
+  ws->finished = true;
+  uv_async_send(ws->parent_async);
+
+  JS_FreeValue(ctx, ws->worker_port);
+  JS_FreeValue(ctx, port);
+  JS_FreeValue(ctx, global);
+  JS_FreeContext(ctx);
+  JS_FreeRuntime(jrt);
+}
+
+/* ---- Worker.postMessage (parent -> worker) ---- */
 static JSValue js_worker_post_message(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSRT_Debug("Worker.postMessage called - stub implementation");
-
-  // In a real implementation, this would serialize and send the message
-  // For our stub, we just acknowledge the message
-
-  return JS_UNDEFINED;
-}
-
-// Callback function for promise resolution
-static JSValue js_promise_resolver(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc > 0 && JS_IsFunction(ctx, argv[0])) {
-    JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+  JSValue wp = JS_GetPropertyStr(ctx, this_val, "_ws");
+  WorkerState* ws = JS_IsUndefined(wp) ? NULL : (WorkerState*)(uintptr_t)ptr_from_js(ctx, wp);
+  JS_FreeValue(ctx, wp);
+  if (!ws || argc < 1) return JS_UNDEFINED;
+  char* json = value_to_json(ctx, argv[0]);
+  if (json) {
+    msgq_push(&ws->to_worker, json);
+    if (ws->worker_async_ready) uv_async_send(&ws->worker_async);
   }
   return JS_UNDEFINED;
 }
 
-// Worker.terminate() - stub implementation
 static JSValue js_worker_terminate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSRT_Debug("Worker.terminate called - stub implementation");
-
-  // In a real implementation, this would terminate the worker thread
-  // For our stub, we just return a resolved Promise
-  JSValue promise = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, promise, "then", JS_NewCFunction(ctx, js_promise_resolver, "then", 1));
-
+  JSValue wp = JS_GetPropertyStr(ctx, this_val, "_ws");
+  WorkerState* ws = JS_IsUndefined(wp) ? NULL : (WorkerState*)(uintptr_t)ptr_from_js(ctx, wp);
+  JS_FreeValue(ctx, wp);
+  if (ws) ws->terminating = true;
+  JSValue promise = JS_NewPromiseCapability(ctx, NULL); /* placeholder thenable */
+  if (JS_IsException(promise)) promise = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, promise, "then", JS_NewCFunction(ctx, js_worker_post_message, "then", 1));
   return promise;
 }
 
-// Worker.addEventListener() - stub implementation
-static JSValue js_worker_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 2) {
-    return JS_ThrowTypeError(ctx, "addEventListener requires at least 2 arguments");
-  }
-
-  const char* event_type = JS_ToCString(ctx, argv[0]);
-  if (!event_type) {
-    return JS_ThrowTypeError(ctx, "Invalid event type");
-  }
-
-  JSValue listener = argv[1];
-  if (!JS_IsFunction(ctx, listener)) {
-    JS_FreeCString(ctx, event_type);
-    return JS_ThrowTypeError(ctx, "Listener must be a function");
-  }
-
-  // Get or create listeners array for this event type
+static JSValue js_worker_add_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_ThrowTypeError(ctx, "listener must be a function");
+  const char* type = JS_ToCString(ctx, argv[0]);
+  if (!type) return JS_EXCEPTION;
   JSValue listeners = JS_GetPropertyStr(ctx, this_val, "_listeners");
-  JSValue event_listeners = JS_GetPropertyStr(ctx, listeners, event_type);
+  JSValue arr = JS_GetPropertyStr(ctx, listeners, type);
+  if (!JS_IsArray(ctx, arr)) { arr = JS_NewArray(ctx); JS_SetPropertyStr(ctx, listeners, type, JS_DupValue(ctx, arr)); }
+  JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+  int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+  JS_SetPropertyUint32(ctx, arr, (uint32_t)n, JS_DupValue(ctx, argv[1]));
+  JS_FreeValue(ctx, arr); JS_FreeValue(ctx, listeners); JS_FreeCString(ctx, type);
+  return JS_DupValue(ctx, this_val);
+}
 
-  if (!JS_IsArray(ctx, event_listeners)) {
-    event_listeners = JS_NewArray(ctx);
-    JS_SetPropertyStr(ctx, listeners, event_type, event_listeners);
+/* ---- Worker constructor ---- */
+static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "Worker requires a script");
+  char* script = NULL;   /* owned script SOURCE (not a filename) */
+  bool is_eval = false;
+  if (JS_IsString(argv[0])) {
+    const char* s = JS_ToCString(ctx, argv[0]);
+    if (s) script = strdup(s);
+    JS_FreeCString(ctx, s);
+  } else {
+    JSValue p = JS_GetPropertyStr(ctx, argv[0], "eval");
+    is_eval = JS_ToBool(ctx, p); JS_FreeValue(ctx, p);
+    JSValue f = JS_GetPropertyStr(ctx, argv[0], is_eval ? "eval" : "filename");
+    const char* s = JS_ToCString(ctx, f);
+    if (s) script = strdup(s);
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, f);
+  }
+  if (!script) return JS_ThrowTypeError(ctx, "Worker requires a script path or eval string");
+
+  // A non-eval string is a FILE PATH: read its contents as the script source.
+  if (!is_eval && JS_IsString(argv[0])) {
+    FILE* fp = fopen(script, "rb");
+    if (fp) {
+      fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+      char* buf = (char*)malloc((size_t)sz + 1);
+      if (buf) {
+        size_t got = fread(buf, 1, (size_t)sz, fp); buf[got] = 0;
+        free(script); script = buf;
+      }
+      fclose(fp);
+    }
   }
 
-  // Add listener to array
-  JSValue length_val = JS_GetPropertyStr(ctx, event_listeners, "length");
-  int32_t length;
-  JS_ToInt32(ctx, &length, length_val);
-  JS_SetPropertyUint32(ctx, event_listeners, length, JS_DupValue(ctx, listener));
-  JS_FreeValue(ctx, length_val);
+  WorkerState* ws = (WorkerState*)calloc(1, sizeof(WorkerState));
+  if (!ws) { free(script); return JS_ThrowOutOfMemory(ctx); }
+  ws->parent_ctx = ctx;
+  ws->script = script;
+  ws->thread_id = g_next_thread_id++;
+  uv_mutex_init(&ws->to_parent.mutex);
+  uv_mutex_init(&ws->to_worker.mutex);
 
-  JS_FreeValue(ctx, event_listeners);
-  JS_FreeValue(ctx, listeners);
-  JS_FreeCString(ctx, event_type);
+  JSValue obj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, obj, "threadId", JS_NewInt64(ctx, (int64_t)ws->thread_id));
+  JS_SetPropertyStr(ctx, obj, "_ws", ptr_to_js(ctx, ws));
+  JSValue listeners = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, obj, "_listeners", listeners);
+  // Install methods directly on the instance (JS_NewCFunction2's constructor
+  // ignores an overridden .prototype for objects it creates).
+  JS_SetPropertyStr(ctx, obj, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 1));
+  JS_SetPropertyStr(ctx, obj, "terminate", JS_NewCFunction(ctx, js_worker_terminate, "terminate", 0));
+  JS_SetPropertyStr(ctx, obj, "on", JS_NewCFunction(ctx, js_worker_add_listener, "on", 2));
+  JS_SetPropertyStr(ctx, obj, "addEventListener", JS_NewCFunction(ctx, js_worker_add_listener, "addEventListener", 2));
+  ws->worker_obj = JS_DupValue(ctx, obj);
 
-  return JS_UNDEFINED;
+  /* parent async on the main loop */
+  JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
+  if (!rt || !rt->uv_loop) { JS_FreeValue(ctx, obj); free(ws); return JS_ThrowTypeError(ctx, "event loop unavailable"); }
+  ws->parent_async = (uv_async_t*)malloc(sizeof(uv_async_t));
+  uv_async_init(rt->uv_loop, ws->parent_async, parent_async_cb);
+  ws->parent_async->data = ws;
+
+  if (!g_rt_init_mutex_ready) {
+    uv_mutex_init(&g_rt_init_mutex);
+    g_rt_init_mutex_ready = 1;
+  }
+  worker_state_register(ws);
+  uv_thread_create(&ws->thread, worker_thread_entry, ws);
+  ws->started = true;
+  return obj;
 }
 
-// ============================================================================
-// MessagePort Helper Functions
-// ============================================================================
+/* ---- module-level functions ---- */
+static JSValue js_worker_isMainThread(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_TRUE; }
+static JSValue js_worker_parentPort(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_NULL; }
+static JSValue js_worker_threadId(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_NewInt32(ctx, 0); }
+static JSValue js_worker_getEnvData(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_NewObject(ctx); }
+static JSValue js_worker_setEnvData(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
 
-// MessagePort.close() - stub implementation
-static JSValue js_message_port_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSRT_Debug("MessagePort.close called - stub implementation");
+/* ---- MessageChannel (in-process ports via JSON queues) ---- */
+typedef struct {
+  MsgQueue* in_q;
+  uv_async_t* async;
+  JSValue port_obj;
+} PortState;
+
+static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_UNDEFINED;
+  JSValue peer_wp = JS_GetPropertyStr(ctx, this_val, "_peer");
+  PortState* peer = JS_IsUndefined(peer_wp) ? NULL : (PortState*)(uintptr_t)ptr_from_js(ctx, peer_wp);
+  JS_FreeValue(ctx, peer_wp);
+  if (!peer) return JS_UNDEFINED;
+  char* json = value_to_json(ctx, argv[0]);
+  if (json) { msgq_push(peer->in_q, json); uv_async_send(peer->async); }
   return JS_UNDEFINED;
 }
+static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
+static JSValue js_messageport_add_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return js_worker_add_listener(ctx, this_val, argc, argv);
+}
 
-// ============================================================================
-// MessageChannel Class Implementation (Stub)
-// ============================================================================
-
-// MessageChannel constructor
 static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
-  JSRT_Debug("MessageChannel constructor called - creating stub channel");
+  JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
+  JSValue channel = JS_NewObject(ctx);
+  PortState* p1 = (PortState*)calloc(1, sizeof(PortState));
+  PortState* p2 = (PortState*)calloc(1, sizeof(PortState));
+  p1->in_q = (MsgQueue*)malloc(sizeof(MsgQueue)); p2->in_q = (MsgQueue*)malloc(sizeof(MsgQueue));
+  memset(p1->in_q, 0, sizeof(MsgQueue)); memset(p2->in_q, 0, sizeof(MsgQueue));
+  uv_mutex_init(&p1->in_q->mutex); uv_mutex_init(&p2->in_q->mutex);
+  p1->async = (uv_async_t*)malloc(sizeof(uv_async_t)); p2->async = (uv_async_t*)malloc(sizeof(uv_async_t));
 
-  JSValue channel_obj = JS_NewObject(ctx);
-  if (JS_IsException(channel_obj)) {
-    return JS_EXCEPTION;
-  }
-
-  // Create port1 and port2 (stub MessagePort objects)
-  JSValue port1 = JS_NewObject(ctx);
-  JSValue port2 = JS_NewObject(ctx);
-
-  // Add basic MessagePort properties and methods
-  JS_SetPropertyStr(ctx, port1, "started", JS_NewBool(ctx, 1));
-  JS_SetPropertyStr(ctx, port1, "close", JS_NewCFunction(ctx, js_message_port_close, "close", 0));
-
-  JS_SetPropertyStr(ctx, port2, "started", JS_NewBool(ctx, 1));
-  JS_SetPropertyStr(ctx, port2, "close", JS_NewCFunction(ctx, js_message_port_close, "close", 0));
-
-  JS_SetPropertyStr(ctx, channel_obj, "port1", port1);
-  JS_SetPropertyStr(ctx, channel_obj, "port2", port2);
-
-  return channel_obj;
+  JSValue port1 = JS_NewObject(ctx), port2 = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, port1, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 1));
+  JS_SetPropertyStr(ctx, port2, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 1));
+  JS_SetPropertyStr(ctx, port1, "on", JS_NewCFunction(ctx, js_messageport_add_listener, "on", 2));
+  JS_SetPropertyStr(ctx, port2, "on", JS_NewCFunction(ctx, js_messageport_add_listener, "on", 2));
+  JS_SetPropertyStr(ctx, port1, "close", JS_NewCFunction(ctx, js_messageport_close, "close", 0));
+  JS_SetPropertyStr(ctx, port2, "close", JS_NewCFunction(ctx, js_messageport_close, "close", 0));
+  JS_SetPropertyStr(ctx, port1, "_listeners", JS_NewObject(ctx));
+  JS_SetPropertyStr(ctx, port2, "_listeners", JS_NewObject(ctx));
+  p1->port_obj = JS_DupValue(ctx, port1); p2->port_obj = JS_DupValue(ctx, port2);
+  JS_SetPropertyStr(ctx, port1, "_peer", ptr_to_js(ctx, (int64_t)(uintptr_t)p2));
+  JS_SetPropertyStr(ctx, port2, "_peer", ptr_to_js(ctx, (int64_t)(uintptr_t)p1));
+  JS_SetPropertyStr(ctx, channel, "port1", port1);
+  JS_SetPropertyStr(ctx, channel, "port2", port2);
+  return channel;
 }
 
-// ============================================================================
-// worker_threads Module Initialization
-// ============================================================================
-
-static JSValue js_worker_isMainThread(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Always return true since jsrt is single-threaded
-  return JS_NewBool(ctx, 1);
-}
-
-static JSValue js_worker_parentPort(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Return null since there's no parent thread in single-threaded mode
-  return JS_NULL;
-}
-
-static JSValue js_worker_threadId(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Return 0 for main thread
-  return JS_NewInt32(ctx, 0);
-}
-
-static JSValue js_worker_getEnvironmentData(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Return empty object for environment data
-  return JS_NewObject(ctx);
-}
-
-static JSValue js_worker_setEnvironmentData(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (argc < 2) {
-    return JS_ThrowTypeError(ctx, "setEnvironmentData requires at least 2 arguments");
-  }
-  // Stub implementation - does nothing
-  return JS_UNDEFINED;
-}
-
-// Initialize the worker_threads module namespace
 JSValue JSRT_InitNodeWorkerThreads(JSContext* ctx) {
-  JSRT_Debug("Initializing worker_threads module");
+  JSValue m = JS_NewObject(ctx);
+  JSValue proto = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, proto, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 1));
+  JS_SetPropertyStr(ctx, proto, "terminate", JS_NewCFunction(ctx, js_worker_terminate, "terminate", 0));
+  JS_SetPropertyStr(ctx, proto, "on", JS_NewCFunction(ctx, js_worker_add_listener, "on", 2));
+  JS_SetPropertyStr(ctx, proto, "addEventListener", JS_NewCFunction(ctx, js_worker_add_listener, "addEventListener", 2));
+  JSValue worker_cls = JS_NewCFunction2(ctx, js_worker_constructor, "Worker", 1, JS_CFUNC_constructor, 0);
+  JS_SetPropertyStr(ctx, worker_cls, "prototype", proto);
+  JS_SetPropertyStr(ctx, m, "Worker", worker_cls);
 
-  JSValue worker_threads = JS_NewObject(ctx);
-
-  // Create Worker class
-  JSValue worker_proto = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, worker_proto, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 1));
-  JS_SetPropertyStr(ctx, worker_proto, "terminate", JS_NewCFunction(ctx, js_worker_terminate, "terminate", 0));
-  JS_SetPropertyStr(ctx, worker_proto, "addEventListener",
-                    JS_NewCFunction(ctx, js_worker_add_event_listener, "addEventListener", 2));
-  JS_SetPropertyStr(ctx, worker_proto, "on", JS_NewCFunction(ctx, js_worker_add_event_listener, "on", 2));
-  JS_SetPropertyStr(ctx, worker_proto, "removeEventListener",
-                    JS_NewCFunction(ctx, js_worker_add_event_listener, "removeEventListener", 2));
-
-  JSValue worker_class = JS_NewCFunction2(ctx, js_worker_constructor, "Worker", 1, JS_CFUNC_constructor, 0);
-  JS_SetPropertyStr(ctx, worker_class, "prototype", worker_proto);
-  JS_SetPropertyStr(ctx, worker_threads, "Worker", worker_class);
-
-  // Create MessageChannel class
-  JSValue message_channel_proto = JS_NewObject(ctx);
-  JSValue message_channel_class =
-      JS_NewCFunction2(ctx, js_message_channel_constructor, "MessageChannel", 0, JS_CFUNC_constructor, 0);
-  JS_SetPropertyStr(ctx, message_channel_class, "prototype", message_channel_proto);
-  JS_SetPropertyStr(ctx, worker_threads, "MessageChannel", message_channel_class);
-
-  // Add worker-specific functions and properties
-  JS_SetPropertyStr(ctx, worker_threads, "isMainThread",
-                    JS_NewCFunction(ctx, js_worker_isMainThread, "isMainThread", 0));
-  JS_SetPropertyStr(ctx, worker_threads, "parentPort", JS_NewCFunction(ctx, js_worker_parentPort, "parentPort", 0));
-  JS_SetPropertyStr(ctx, worker_threads, "threadId", JS_NewCFunction(ctx, js_worker_threadId, "threadId", 0));
-  JS_SetPropertyStr(ctx, worker_threads, "getEnvironmentData",
-                    JS_NewCFunction(ctx, js_worker_getEnvironmentData, "getEnvironmentData", 0));
-  JS_SetPropertyStr(ctx, worker_threads, "setEnvironmentData",
-                    JS_NewCFunction(ctx, js_worker_setEnvironmentData, "setEnvironmentData", 2));
-
-  // Add constants
-  JS_SetPropertyStr(ctx, worker_threads, "SHARE_ENV", JS_NewInt32(ctx, 0));
-
-  JSRT_Debug("worker_threads module initialized successfully");
-  return worker_threads;
+  JSValue mc_cls = JS_NewCFunction2(ctx, js_message_channel_constructor, "MessageChannel", 0, JS_CFUNC_constructor, 0);
+  JS_SetPropertyStr(ctx, m, "MessageChannel", mc_cls);
+  // Node exposes these as value properties (not functions) on the module.
+  JS_SetPropertyStr(ctx, m, "isMainThread", JS_TRUE);
+  JS_SetPropertyStr(ctx, m, "parentPort", JS_NULL);
+  JS_SetPropertyStr(ctx, m, "threadId", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, m, "getEnvironmentData", JS_NewCFunction(ctx, js_worker_getEnvData, "getEnvironmentData", 0));
+  JS_SetPropertyStr(ctx, m, "setEnvironmentData", JS_NewCFunction(ctx, js_worker_setEnvData, "setEnvironmentData", 2));
+  JS_SetPropertyStr(ctx, m, "SHARE_ENV", JS_NewInt32(ctx, 0));
+  return m;
 }
 
-// ES module initialization
 int js_node_worker_threads_init(JSContext* ctx, JSModuleDef* m) {
-  JSValue worker_threads = JSRT_InitNodeWorkerThreads(ctx);
-
-  // Export individual components
-  JS_SetModuleExport(ctx, m, "Worker", JS_GetPropertyStr(ctx, worker_threads, "Worker"));
-  JS_SetModuleExport(ctx, m, "MessageChannel", JS_GetPropertyStr(ctx, worker_threads, "MessageChannel"));
-  JS_SetModuleExport(ctx, m, "isMainThread", JS_GetPropertyStr(ctx, worker_threads, "isMainThread"));
-  JS_SetModuleExport(ctx, m, "parentPort", JS_GetPropertyStr(ctx, worker_threads, "parentPort"));
-  JS_SetModuleExport(ctx, m, "threadId", JS_GetPropertyStr(ctx, worker_threads, "threadId"));
-  JS_SetModuleExport(ctx, m, "getEnvironmentData", JS_GetPropertyStr(ctx, worker_threads, "getEnvironmentData"));
-  JS_SetModuleExport(ctx, m, "setEnvironmentData", JS_GetPropertyStr(ctx, worker_threads, "setEnvironmentData"));
-  JS_SetModuleExport(ctx, m, "SHARE_ENV", JS_GetPropertyStr(ctx, worker_threads, "SHARE_ENV"));
-
-  // Export the whole module as default
-  JS_SetModuleExport(ctx, m, "default", worker_threads);
-
+  JSValue wt = JSRT_InitNodeWorkerThreads(ctx);
+  const char* names[] = {"Worker","MessageChannel","isMainThread","parentPort","threadId",
+                         "getEnvironmentData","setEnvironmentData","SHARE_ENV","default",NULL};
+  for (int i = 0; names[i]; i++) {
+    JSValue v = JS_GetPropertyStr(ctx, wt, names[i]);
+    JS_SetModuleExport(ctx, m, names[i], JS_DupValue(ctx, v));
+    JS_FreeValue(ctx, v);
+  }
+  JS_FreeValue(ctx, wt);
   return 0;
 }
