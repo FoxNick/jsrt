@@ -25,6 +25,7 @@
 #include "node/node_modules.h"
 #include "node/process/process.h"
 #include "node/process/process_node.h"
+#include "node/worker_threads.h"
 #include "runtime/node_compat_js.h"
 
 // Forward declaration to avoid including node_buffer.h which conflicts with system headers
@@ -348,6 +349,10 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // nextTick entries hold JSValue refs in a global C array; QuickJS GC cannot
   // see them, so release any leftovers explicitly while the runtime is alive.
   jsrt_process_node_cleanup(rt->rt);
+  // Join and release all live worker threads before GC: their WorkerState holds
+  // C-side JS refs (worker_obj) that GC cannot see, and their parent async
+  // handles must be uv_close'd while the loop is still alive.
+  jsrt_worker_threads_cleanup(rt->ctx);
   {
     JSPropertyEnum* props = NULL;
     uint32_t count = 0;

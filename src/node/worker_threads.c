@@ -155,6 +155,63 @@ static JSValue bytes_to_value(JSContext* ctx, const uint8_t* bytes, size_t len) 
   return r;
 }
 
+/* ---- transfer list handling (Node postMessage(value, transferList)) ----
+ * Node's transfer list detaches the listed ArrayBuffers from the sender after
+ * cloning. Since JS_WriteObject2 already copies the bytes into the serialized
+ * blob, semantic transfer is achieved by detaching the originals AFTER a
+ * successful serialization. Borrowing txiki.js structured-clone.js's atomicity:
+ * validate the WHOLE list first (all ArrayBuffers), then detach all at once —
+ * never a partial detach. On any invalid entry throw DataCloneError and clone
+ * nothing. Returns 0 on success, -1 with a pending exception on error. */
+static int transfer_validate(JSContext* ctx, JSValueConst transfer) {
+  if (JS_IsUndefined(transfer) || JS_IsNull(transfer)) return 0;
+  if (!JS_IsArray(ctx, transfer)) {
+    JS_FreeValue(ctx, JS_ThrowTypeError(ctx, "postMessage transferList must be an array"));
+    return -1;
+  }
+  JSValue len_v = JS_GetPropertyStr(ctx, transfer, "length");
+  uint32_t n = 0;
+  JS_ToUint32(ctx, &n, len_v);
+  JS_FreeValue(ctx, len_v);
+  for (uint32_t i = 0; i < n; i++) {
+    JSValue item = JS_GetPropertyUint32(ctx, transfer, i);
+    if (!JS_IsArrayBuffer(item)) {
+      JS_FreeValue(ctx, item);
+      JS_FreeValue(ctx, JS_ThrowTypeError(ctx, "postMessage transferList item must be an ArrayBuffer"));
+      return -1;
+    }
+    JS_FreeValue(ctx, item);
+  }
+  return 0;
+}
+
+static void transfer_detach(JSContext* ctx, JSValueConst transfer) {
+  if (JS_IsUndefined(transfer) || JS_IsNull(transfer) || !JS_IsArray(ctx, transfer)) return;
+  JSValue len_v = JS_GetPropertyStr(ctx, transfer, "length");
+  uint32_t n = 0;
+  JS_ToUint32(ctx, &n, len_v);
+  JS_FreeValue(ctx, len_v);
+  for (uint32_t i = 0; i < n; i++) {
+    JSValue item = JS_GetPropertyUint32(ctx, transfer, i);
+    if (JS_IsArrayBuffer(item)) JS_DetachArrayBuffer(ctx, item);
+    JS_FreeValue(ctx, item);
+  }
+}
+
+/* Serialize argv[0] with optional transfer list in argv[1]. Validates transfer
+ * first (no detach on invalid), serializes, then detaches all transferred
+ * buffers. Takes ownership semantics of value_to_bytes. Returns malloc buffer
+ * or NULL with pending exception. */
+static uint8_t* postmessage_serialize(JSContext* ctx, int argc, JSValueConst* argv, size_t* out_len) {
+  JSValueConst transfer = (argc >= 2) ? argv[1] : JS_UNDEFINED;
+  if (transfer_validate(ctx, transfer) < 0) { *out_len = 0; return NULL; }
+  uint8_t* bytes = value_to_bytes(ctx, argv[0], out_len);
+  if (!bytes) return NULL;
+  /* Detach only after a successful clone (atomic: all-or-nothing). */
+  transfer_detach(ctx, transfer);
+  return bytes;
+}
+
 /* ---- parent-side async callback: deliver worker->parent messages ---- */
 static void parent_async_cb(uv_async_t* handle) {
   WorkerState* ws = (WorkerState*)handle->data;
@@ -215,8 +272,10 @@ static JSValue worker_parentPort_postMessage(JSContext* ctx, JSValueConst this_v
   }
   if (!ws || argc < 1) return JS_UNDEFINED;
   size_t len = 0;
-  uint8_t* bytes = value_to_bytes(ctx, argv[0], &len);
-  if (bytes) { msgq_push(&ws->to_parent, bytes, len); uv_async_send(ws->parent_async); }
+  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
+  if (!bytes) return JS_EXCEPTION;  /* DataCloneError / TypeError pending */
+  msgq_push(&ws->to_parent, bytes, len);
+  uv_async_send(ws->parent_async);
   return JS_UNDEFINED;
 }
 
@@ -334,7 +393,7 @@ static void worker_thread_entry(void* arg) {
   // parentPort: postMessage + on/emit (minimal EventEmitter via _events map).
   JSValue port = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, port, "_ws", ptr_to_js(ctx, ws));
-  JS_SetPropertyStr(ctx, port, "postMessage", JS_NewCFunction(ctx, worker_parentPort_postMessage, "postMessage", 1));
+  JS_SetPropertyStr(ctx, port, "postMessage", JS_NewCFunction(ctx, worker_parentPort_postMessage, "postMessage", 2));
   JS_SetPropertyStr(ctx, port, "on", JS_NewCFunction(ctx, worker_port_on, "on", 2));
   JS_SetPropertyStr(ctx, port, "addEventListener", JS_NewCFunction(ctx, worker_port_on, "addEventListener", 2));
   JS_SetPropertyStr(ctx, port, "emit", JS_NewCFunction(ctx, worker_port_emit, "emit", 1));
@@ -410,11 +469,10 @@ static JSValue js_worker_post_message(JSContext* ctx, JSValueConst this_val, int
   JS_FreeValue(ctx, wp);
   if (!ws || argc < 1) return JS_UNDEFINED;
   size_t len = 0;
-  uint8_t* bytes = value_to_bytes(ctx, argv[0], &len);
-  if (bytes) {
-    msgq_push(&ws->to_worker, bytes, len);
-    if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
-  }
+  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
+  if (!bytes) return JS_EXCEPTION;
+  msgq_push(&ws->to_worker, bytes, len);
+  if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   return JS_UNDEFINED;
 }
 
@@ -504,7 +562,7 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
   JS_SetPropertyStr(ctx, obj, "_listeners", listeners);
   // Install methods directly on the instance (JS_NewCFunction2's constructor
   // ignores an overridden .prototype for objects it creates).
-  JS_SetPropertyStr(ctx, obj, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 1));
+  JS_SetPropertyStr(ctx, obj, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 2));
   JS_SetPropertyStr(ctx, obj, "terminate", JS_NewCFunction(ctx, js_worker_terminate, "terminate", 0));
   JS_SetPropertyStr(ctx, obj, "on", JS_NewCFunction(ctx, js_worker_add_listener, "on", 2));
   JS_SetPropertyStr(ctx, obj, "addEventListener", JS_NewCFunction(ctx, js_worker_add_listener, "addEventListener", 2));
@@ -548,8 +606,10 @@ static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val,
   JS_FreeValue(ctx, peer_wp);
   if (!peer) return JS_UNDEFINED;
   size_t len = 0;
-  uint8_t* bytes = value_to_bytes(ctx, argv[0], &len);
-  if (bytes) { msgq_push(peer->in_q, bytes, len); uv_async_send(peer->async); }
+  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
+  if (!bytes) return JS_EXCEPTION;
+  msgq_push(peer->in_q, bytes, len);
+  uv_async_send(peer->async);
   return JS_UNDEFINED;
 }
 static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
@@ -568,8 +628,8 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
   p1->async = (uv_async_t*)malloc(sizeof(uv_async_t)); p2->async = (uv_async_t*)malloc(sizeof(uv_async_t));
 
   JSValue port1 = JS_NewObject(ctx), port2 = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, port1, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 1));
-  JS_SetPropertyStr(ctx, port2, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 1));
+  JS_SetPropertyStr(ctx, port1, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 2));
+  JS_SetPropertyStr(ctx, port2, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 2));
   JS_SetPropertyStr(ctx, port1, "on", JS_NewCFunction(ctx, js_messageport_add_listener, "on", 2));
   JS_SetPropertyStr(ctx, port2, "on", JS_NewCFunction(ctx, js_messageport_add_listener, "on", 2));
   JS_SetPropertyStr(ctx, port1, "close", JS_NewCFunction(ctx, js_messageport_close, "close", 0));
@@ -587,7 +647,7 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
 JSValue JSRT_InitNodeWorkerThreads(JSContext* ctx) {
   JSValue m = JS_NewObject(ctx);
   JSValue proto = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, proto, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 1));
+  JS_SetPropertyStr(ctx, proto, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 2));
   JS_SetPropertyStr(ctx, proto, "terminate", JS_NewCFunction(ctx, js_worker_terminate, "terminate", 0));
   JS_SetPropertyStr(ctx, proto, "on", JS_NewCFunction(ctx, js_worker_add_listener, "on", 2));
   JS_SetPropertyStr(ctx, proto, "addEventListener", JS_NewCFunction(ctx, js_worker_add_listener, "addEventListener", 2));
@@ -618,4 +678,59 @@ int js_node_worker_threads_init(JSContext* ctx, JSModuleDef* m) {
   }
   JS_FreeValue(ctx, wt);
   return 0;
+}
+
+/* ---- runtime shutdown cleanup (borrowed from txiki.js worker_reap) ----
+ * Called after JS execution has stopped, while the uv loop and JSContext are
+ * still alive. Safe teardown order:
+ *   1. signal terminate() on every worker (interrupt handler + loop wakeup),
+ *   2. join every worker thread (it no longer touches ws after exit),
+ *   3. release C-owned JS refs / queues / script,
+ *   4. uv_close the parent async handle (freed in its close callback during
+ *      the runtime's subsequent uv_run), and unlink WorkerState.
+ * Joining before freeing guarantees no worker thread dereferences a freed ws.
+ */
+static void worker_async_close_cb(uv_handle_t* handle) {
+  free(handle->data);   /* data = WorkerState */
+  free(handle);
+}
+
+void jsrt_worker_threads_cleanup(JSContext* ctx) {
+  workers_mutex_init();
+
+  /* Snapshot the worker list so we can drop the lock while joining. */
+  uv_mutex_lock(&g_workers_mutex);
+  WorkerState* snap = g_workers;
+  g_workers = NULL;  /* detached; no JS callbacks can run at shutdown */
+  uv_mutex_unlock(&g_workers_mutex);
+
+  /* Phase 1: request termination on all workers. */
+  for (WorkerState* ws = snap; ws; ws = ws->next) {
+    atomic_store(&ws->terminating, true);
+    if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
+  }
+
+  /* Phase 2: join all threads. Worker threads are short-lived; a busy loop is
+   * aborted by the interrupt handler installed at runtime creation. */
+  for (WorkerState* ws = snap; ws; ws = ws->next) {
+    if (ws->started) uv_thread_join(&ws->thread);
+  }
+
+  /* Phase 3: release resources. */
+  for (WorkerState* ws = snap; ws; ) {
+    WorkerState* next = ws->next;
+    JS_FreeValue(ctx, ws->worker_obj);  /* release C-side strong ref */
+    msgq_clear(&ws->to_parent);
+    msgq_clear(&ws->to_worker);
+    free(ws->script);
+    uv_mutex_destroy(&ws->to_parent.mutex);
+    uv_mutex_destroy(&ws->to_worker.mutex);
+    if (ws->parent_async) {
+      ws->parent_async->data = ws;
+      uv_close((uv_handle_t*)ws->parent_async, worker_async_close_cb);
+    } else {
+      free(ws);
+    }
+    ws = next;
+  }
 }
