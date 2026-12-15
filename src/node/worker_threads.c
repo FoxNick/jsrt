@@ -592,12 +592,49 @@ static JSValue js_worker_threadId(JSContext* ctx, JSValueConst this_val, int arg
 static JSValue js_worker_getEnvData(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_NewObject(ctx); }
 static JSValue js_worker_setEnvData(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
 
-/* ---- MessageChannel (in-process ports via JSON queues) ---- */
-typedef struct {
+/* ---- MessageChannel (in-process ports via structured-clone queues) ----
+ * Borrowed from txiki.js: each port is an owner of a malloc'd uv_async handle
+ * registered on the parent loop. The peer posts serialized bytes into our
+ * inbox and wakes our async handle; the callback drains the inbox on the loop
+ * thread and emits 'message' to listeners registered on the port object. */
+typedef struct PortState {
   MsgQueue* in_q;
-  uv_async_t* async;
-  JSValue port_obj;
+  uv_async_t* async;      /* malloc'd, uv_async_init'd on the parent loop */
+  JSContext* ctx;
+  JSValue port_obj;       /* strong ref to the JS port object */
+  struct PortState* next; /* global list for shutdown cleanup */
 } PortState;
+
+static PortState* g_ports = NULL;
+
+/* Deliver queued messages on the owning (loop) thread. */
+static void messageport_async_cb(uv_async_t* handle) {
+  PortState* self = (PortState*)handle->data;
+  if (!self) return;
+  JSContext* ctx = self->ctx;
+  MessageNode* node;
+  while ((node = msgq_pop(self->in_q))) {
+    JSValue listeners = JS_GetPropertyStr(ctx, self->port_obj, "_listeners");
+    JSValue arr = JS_GetPropertyStr(ctx, listeners, "message");
+    if (JS_IsArray(ctx, arr)) {
+      JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+      int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+      JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
+      for (int32_t i = 0; i < n; i++) {
+        JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue ret = JS_Call(ctx, fn, self->port_obj, 1, &msg);
+          JS_FreeValue(ctx, ret);
+        }
+        JS_FreeValue(ctx, fn);
+      }
+      JS_FreeValue(ctx, msg);
+    }
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, listeners);
+    msgq_node_free(node);
+  }
+}
 
 static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) return JS_UNDEFINED;
@@ -609,7 +646,7 @@ static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val,
   uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
   if (!bytes) return JS_EXCEPTION;
   msgq_push(peer->in_q, bytes, len);
-  uv_async_send(peer->async);
+  if (peer->async) uv_async_send(peer->async);
   return JS_UNDEFINED;
 }
 static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
@@ -619,6 +656,7 @@ static JSValue js_messageport_add_listener(JSContext* ctx, JSValueConst this_val
 
 static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
   JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
+  if (!rt || !rt->uv_loop) return JS_ThrowTypeError(ctx, "event loop unavailable");
   JSValue channel = JS_NewObject(ctx);
   PortState* p1 = (PortState*)calloc(1, sizeof(PortState));
   PortState* p2 = (PortState*)calloc(1, sizeof(PortState));
@@ -626,6 +664,20 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
   memset(p1->in_q, 0, sizeof(MsgQueue)); memset(p2->in_q, 0, sizeof(MsgQueue));
   uv_mutex_init(&p1->in_q->mutex); uv_mutex_init(&p2->in_q->mutex);
   p1->async = (uv_async_t*)malloc(sizeof(uv_async_t)); p2->async = (uv_async_t*)malloc(sizeof(uv_async_t));
+  p1->ctx = ctx; p2->ctx = ctx;
+  /* Initialize the async handles on the parent loop (they were malloc'd but
+   * never uv_async_init'd before — postMessage on an uninitialized handle is
+   * undefined behavior). */
+  uv_async_init(rt->uv_loop, p1->async, messageport_async_cb);
+  uv_async_init(rt->uv_loop, p2->async, messageport_async_cb);
+  p1->async->data = p1;
+  p2->async->data = p2;
+  /* Register for shutdown cleanup. */
+  workers_mutex_init();
+  uv_mutex_lock(&g_workers_mutex);
+  p1->next = g_ports; g_ports = p1;
+  p2->next = g_ports; g_ports = p2;
+  uv_mutex_unlock(&g_workers_mutex);
 
   JSValue port1 = JS_NewObject(ctx), port2 = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, port1, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 2));
@@ -695,6 +747,12 @@ static void worker_async_close_cb(uv_handle_t* handle) {
   free(handle);
 }
 
+static void port_async_close_cb(uv_handle_t* handle) {
+  PortState* p = (PortState*)handle->data;
+  free(p);
+  free(handle);
+}
+
 void jsrt_worker_threads_cleanup(JSContext* ctx) {
   workers_mutex_init();
 
@@ -732,5 +790,23 @@ void jsrt_worker_threads_cleanup(JSContext* ctx) {
       free(ws);
     }
     ws = next;
+  }
+
+  /* Phase 4: release MessageChannel ports (same-thread, no join needed). */
+  PortState* ports = g_ports;
+  g_ports = NULL;
+  for (PortState* p = ports; p; ) {
+    PortState* next = p->next;
+    JS_FreeValue(ctx, p->port_obj);
+    msgq_clear(p->in_q);
+    uv_mutex_destroy(&p->in_q->mutex);
+    free(p->in_q);
+    if (p->async) {
+      p->async->data = p;
+      uv_close((uv_handle_t*)p->async, port_async_close_cb);
+    } else {
+      free(p);
+    }
+    p = next;
   }
 }
