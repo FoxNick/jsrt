@@ -228,6 +228,16 @@ JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValue
   size_t len = write_bytes.length;
   bool need_free = (write_bytes.tag == JSRT_BYTES_TAG_STRING);
 
+  // TLS connection: encrypt via the https-installed hook (it performs the
+  // uv_write of ciphertext asynchronously).
+  if (conn->tls && g_net_tls_hooks.tls_write_plaintext) {
+    int wr = g_net_tls_hooks.tls_write_plaintext(conn->tls, data, len);
+    if (need_free) JS_FreeCString(ctx, data);
+    if (wr < 0) return JS_ThrowInternalError(ctx, "TLS write failed");
+    conn->bytes_written += len;
+    return JS_NewBool(ctx, true);
+  }
+
   size_t alloc_len = len > 0 ? len : 1;
 
   if (!conn->connected) {

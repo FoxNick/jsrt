@@ -21,6 +21,33 @@ typedef struct JSPendingWrite {
   struct JSPendingWrite* next;
 } JSPendingWrite;
 
+// TLS integration hooks. The net layer knows nothing about OpenSSL; the
+// https module installs these function pointers to wrap accepted TCP
+// connections with a TLS layer (memory-BIO backed) and to encrypt/decrypt
+// application data. All hooks are optional; when tls_wrap is NULL the net
+// layer behaves as plain TCP.
+typedef struct {
+  /* Wrap a newly accepted connection fd with TLS. Returns an opaque SSL
+   * handle stored on the connection (conn->tls), or NULL on failure. */
+  void* (*tls_wrap)(JSContext* ctx, void* ssl_ctx, int fd, bool server,
+                    JSValue js_socket);
+  /* Feed ciphertext read from the socket into TLS; invoke JS 'data' events
+   * with decrypted plaintext. Returns 0 ok, <0 on fatal TLS error. */
+  int (*tls_on_ciphertext)(void* tls, const char* data, size_t len);
+  /* Encrypt plaintext and send it via uv_write on the connection. The hook
+   * owns the produced ciphertext buffer until uv_write completes (it must
+   * use a write-complete callback that frees it). Returns 0 ok. */
+  int (*tls_write_plaintext)(void* tls, const char* data, size_t len);
+  /* Free the TLS handle (called from the socket finalizer). */
+  void (*tls_free)(void* tls);
+  /* Start/perform the TLS handshake after accept. */
+  int (*tls_handshake)(void* tls);
+  /* Free a server SSL_CTX (called when the net server is freed). */
+  void (*tls_free_ctx)(void* ssl_ctx);
+} JSNetTLSHooks;
+
+extern JSNetTLSHooks g_net_tls_hooks;
+
 // Connection state
 typedef struct {
   uint32_t type_tag;  // Must be first field for cleanup callback
@@ -48,6 +75,8 @@ typedef struct {
   size_t bytes_written;
   bool had_error;        // Track error state for close event
   char* encoding;        // Encoding for data events ('utf8', 'hex', 'base64', etc.)
+  void* tls;             // Opaque TLS handle when this connection is TLS-wrapped
+  bool tls_ready;        // TLS handshake completed
   bool allow_half_open;  // Allow half-open TCP connections
   bool end_after_connect;
   bool is_http_client;
@@ -71,6 +100,7 @@ typedef struct {
   JSValue listen_callback;     // Store callback for async execution
   JSValue close_callback;      // Store callback for close() method
   uv_timer_t* callback_timer;  // Allocated pointer instead of embedded handle
+  void* ssl_ctx;               // Non-NULL for TLS servers (HTTPS); passed to tls_wrap
 } JSNetServer;
 
 // Helper function to add EventEmitter methods to an object

@@ -61,6 +61,17 @@ void jsrt_net_cleanup_deferred(void) {
       JSRT_Debug("jsrt_net_cleanup_deferred: freeing string2=%p", current->string2);
       free(current->string2);
     }
+    // Release the server SSL_CTX (HTTPS) before freeing the struct.
+    {
+      uint32_t tag = *(uint32_t*)current->ptr;
+      if (tag == NET_TYPE_SERVER) {
+        JSNetServer* srv = (JSNetServer*)current->ptr;
+        if (srv->ssl_ctx && g_net_tls_hooks.tls_free_ctx) {
+          g_net_tls_hooks.tls_free_ctx(srv->ssl_ctx);
+          srv->ssl_ctx = NULL;
+        }
+      }
+    }
     JSRT_Debug("jsrt_net_cleanup_deferred: freeing ptr=%p", current->ptr);
     free(current->ptr);
     JSRT_Debug("jsrt_net_cleanup_deferred: freeing node=%p", current);
@@ -155,6 +166,13 @@ void js_socket_finalizer(JSRuntime* rt, JSValue val) {
   conn->destroyed = true;
   conn->connecting = false;
   conn->connected = false;
+
+  // Release the TLS handle (if any) exactly once. The https module installs
+  // the tls_free hook; NULL guard prevents double-free with deferred cleanup.
+  if (conn->tls && g_net_tls_hooks.tls_free) {
+    g_net_tls_hooks.tls_free(conn->tls);
+    conn->tls = NULL;
+  }
 
   // Remove from active sockets global properties if present
   // Only do this if we're actually going to finalize
@@ -320,6 +338,10 @@ void js_server_finalizer(JSRuntime* rt, JSValue val) {
       // We can't defer cleanup because server_close_callback won't be called
       // Just free immediately - the handle will complete its close with on_server_close_complete
       JSRT_Debug("js_server_finalizer: handle already closing, freeing immediately");
+      if (server->ssl_ctx && g_net_tls_hooks.tls_free_ctx) {
+        g_net_tls_hooks.tls_free_ctx(server->ssl_ctx);
+        server->ssl_ctx = NULL;
+      }
       if (server->host) {
         free(server->host);
       }

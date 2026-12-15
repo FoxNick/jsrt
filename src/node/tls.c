@@ -122,32 +122,23 @@ static JSValue js_tls_connect(JSContext* ctx, JSValueConst this_val, int argc, J
   return socket;
 }
 
-// TLS createServer function (stub)
+// TLS createServer: delegate to the real https server implementation (which
+// provides a TLS-wrapped net server with a working handshake + data path).
+// tls.createServer(socketListener) registers a 'secureConnection' listener,
+// while https.createServer(requestListener) registers 'request'; both are
+// satisfied because the underlying net server emits both events.
 static JSValue js_tls_createServer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue options = JS_UNDEFINED;
-  JSValue callback = JS_UNDEFINED;
-
-  if (argc > 0) {
-    options = argv[0];
+  JSValue https_mod = JSRT_LoadNodeModuleCommonJS(ctx, "https");
+  if (JS_IsException(https_mod)) return https_mod;
+  JSValue create_fn = JS_GetPropertyStr(ctx, https_mod, "createServer");
+  if (!JS_IsFunction(ctx, create_fn)) {
+    JS_FreeValue(ctx, https_mod);
+    JS_FreeValue(ctx, create_fn);
+    return JS_ThrowTypeError(ctx, "https.createServer unavailable");
   }
-  if (argc > 1) {
-    callback = argv[1];
-  }
-
-  // Create server object
-  JSValue server = JS_NewObject(ctx);
-
-  JS_SetPropertyStr(ctx, server, "listen", JS_NewCFunction(ctx, js_tls_server_listen, "listen", 0));
-
-  JS_SetPropertyStr(ctx, server, "close", JS_NewCFunction(ctx, js_tls_server_close, "close", 0));
-
-  JS_SetPropertyStr(ctx, server, "address", JS_NewCFunction(ctx, js_tls_server_address, "address", 0));
-
-  // If callback provided, set as secureConnection handler
-  if (!JS_IsUndefined(callback) && JS_IsFunction(ctx, callback)) {
-    JS_SetPropertyStr(ctx, server, "on", JS_NewCFunction(ctx, js_tls_server_on, "on", 0));
-  }
-
+  JSValue server = JS_Call(ctx, create_fn, https_mod, argc, argv);
+  JS_FreeValue(ctx, create_fn);
+  JS_FreeValue(ctx, https_mod);
   return server;
 }
 

@@ -51,6 +51,18 @@ void setup_event_emitter_inheritance(JSContext* ctx, JSValue obj) {
   }
 }
 
+// Configure TLS on the underlying net.Server of an HTTP server. Used by
+// https.createServer to turn the plain net server into a TLS server. ssl_ctx
+// is an OpenSSL SSL_CTX* (owned by the https module). Returns 0 on success.
+int jsrt_http_server_set_ssl(JSContext* ctx, JSValue server, void* ssl_ctx) {
+  JSHttpServer* hs = JS_GetOpaque(server, js_http_server_class_id);
+  if (!hs) return -1;
+  JSNetServer* ns = JS_GetOpaque(hs->net_server, js_server_class_id);
+  if (!ns) return -1;
+  ns->ssl_ctx = ssl_ctx;
+  return 0;
+}
+
 // Main HTTP createServer function
 JSValue js_http_create_server(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue server = js_http_server_constructor(ctx, JS_UNDEFINED, 0, NULL);

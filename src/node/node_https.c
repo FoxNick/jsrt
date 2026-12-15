@@ -5,6 +5,8 @@
 #include <uv.h>
 #include "node_modules.h"
 #include "../crypto/crypto.h"
+#include "../util/jsutils.h"
+#include "net/net_internal.h"
 
 // HTTPS module implementation with full SSL/TLS server support
 // This provides Node.js-compatible HTTPS server functionality with certificate loading
@@ -37,6 +39,14 @@ typedef struct {
   int (*SSL_CTX_use_certificate)(void* ctx, void* x);
   int (*SSL_CTX_use_PrivateKey)(void* ctx, void* pkey);
   void (*BIO_free)(void* a);
+  /* Memory-BIO / SSL-BIO functions for the TLS server data path. */
+  void* (*BIO_new)(const void* method);
+  const void* (*BIO_s_mem)(void);
+  int (*BIO_write)(void* b, const void* data, int len);
+  int (*BIO_read)(void* b, void* data, int len);
+  long (*BIO_ctrl_pending)(void* b);
+  void (*SSL_set_bio)(void* ssl, void* rbio, void* wbio);
+  int (*SSL_pending)(const void* ssl);
 } ssl_functions_t;
 
 static ssl_functions_t ssl_funcs;
@@ -59,6 +69,7 @@ static JSValue js_https_request(JSContext* ctx, JSValueConst this_val, int argc,
 static JSValue js_https_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static int load_ssl_functions(void);
 static int load_ssl_certificates(void* ssl_ctx, JSContext* ctx, JSValueConst options);
+extern int jsrt_http_server_set_ssl(JSContext* ctx, JSValue server, void* ssl_ctx);
 
 // Placeholder functions for request object methods
 static JSValue js_request_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -105,6 +116,13 @@ static int load_ssl_functions(void) {
   ssl_funcs.SSL_CTX_use_certificate = (int (*)(void*, void*))SSL_CTX_use_certificate;
   ssl_funcs.SSL_CTX_use_PrivateKey = (int (*)(void*, void*))SSL_CTX_use_PrivateKey;
   ssl_funcs.BIO_free = (void (*)(void*))BIO_free;
+  ssl_funcs.BIO_new = (void* (*)(const void*))BIO_new;
+  ssl_funcs.BIO_s_mem = (const void* (*)(void))BIO_s_mem;
+  ssl_funcs.BIO_write = (int (*)(void*, const void*, int))BIO_write;
+  ssl_funcs.BIO_read = (int (*)(void*, void*, int))BIO_read;
+  ssl_funcs.BIO_ctrl_pending = (long (*)(void*))BIO_ctrl_pending;
+  ssl_funcs.SSL_set_bio = (void (*)(void*, void*, void*))SSL_set_bio;
+  ssl_funcs.SSL_pending = (int (*)(const void*))SSL_pending;
 
   // Initialize SSL library (OpenSSL 3.x way)
   OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS, NULL);
@@ -125,50 +143,53 @@ static int load_ssl_certificates(void* ssl_ctx, JSContext* ctx, JSValueConst opt
 
   int success = 0;
 
-  if (JS_IsString(cert) && JS_IsString(key)) {
-    const char* cert_str = JS_ToCString(ctx, cert);
-    const char* key_str = JS_ToCString(ctx, key);
+  // Node accepts cert/key as string (PEM text or a file path) or a
+  // Buffer/TypedArray holding PEM bytes. Extract a NUL-terminated C string for
+  // each via jsrt_to_bytes (works for both cases).
+  jsrt_bytes_t cert_bytes = {0}, key_bytes = {0};
+  if (jsrt_to_bytes(ctx, &cert_bytes, cert) != 0 || jsrt_to_bytes(ctx, &key_bytes, key) != 0 ||
+      !cert_bytes.start || !key_bytes.start) {
+    goto load_done;
+  }
+  char* cert_str = (char*)malloc(cert_bytes.length + 1);
+  char* key_str = (char*)malloc(key_bytes.length + 1);
+  if (!cert_str || !key_str) {
+    free(cert_str); free(key_str);
+    goto load_done;
+  }
+  memcpy(cert_str, cert_bytes.start, cert_bytes.length); cert_str[cert_bytes.length] = 0;
+  memcpy(key_str, key_bytes.start, key_bytes.length); key_str[key_bytes.length] = 0;
 
-    if (cert_str && key_str) {
-      // Try loading as file paths first
-      if (ssl_funcs.SSL_CTX_use_certificate_chain_file(ssl_ctx, cert_str) == 1 &&
-          ssl_funcs.SSL_CTX_use_PrivateKey_file(ssl_ctx, key_str, 1) == 1) {  // SSL_FILETYPE_PEM = 1
-
-        if (ssl_funcs.SSL_CTX_check_private_key(ssl_ctx) == 1) {
-          success = 1;
-        }
-      } else if (ssl_funcs.BIO_new_mem_buf && ssl_funcs.PEM_read_bio_X509 && ssl_funcs.PEM_read_bio_PrivateKey) {
-        // Try loading as PEM strings if file loading failed
-        void* cert_bio = ssl_funcs.BIO_new_mem_buf(cert_str, -1);
-        void* key_bio = ssl_funcs.BIO_new_mem_buf(key_str, -1);
-
-        if (cert_bio && key_bio) {
-          void* x509_cert = ssl_funcs.PEM_read_bio_X509(cert_bio, NULL, NULL, NULL);
-          void* pkey = ssl_funcs.PEM_read_bio_PrivateKey(key_bio, NULL, NULL, NULL);
-
-          if (x509_cert && pkey) {
-            if (ssl_funcs.SSL_CTX_use_certificate(ssl_ctx, x509_cert) == 1 &&
-                ssl_funcs.SSL_CTX_use_PrivateKey(ssl_ctx, pkey) == 1) {
-              if (ssl_funcs.SSL_CTX_check_private_key(ssl_ctx) == 1) {
-                success = 1;
-              }
-            }
-          }
-        }
-
-        if (cert_bio)
-          ssl_funcs.BIO_free(cert_bio);
-        if (key_bio)
-          ssl_funcs.BIO_free(key_bio);
+  // Try file paths first (works when cert_str/key_str are paths).
+  if (ssl_funcs.SSL_CTX_use_certificate_chain_file &&
+      ssl_funcs.SSL_CTX_use_certificate_chain_file(ssl_ctx, cert_str) == 1 &&
+      ssl_funcs.SSL_CTX_use_PrivateKey_file(ssl_ctx, key_str, 1) == 1 &&  // SSL_FILETYPE_PEM = 1
+      ssl_funcs.SSL_CTX_check_private_key(ssl_ctx) == 1) {
+    success = 1;
+  } else if (ssl_funcs.BIO_new_mem_buf && ssl_funcs.PEM_read_bio_X509 && ssl_funcs.PEM_read_bio_PrivateKey) {
+    // Then try PEM text (works for inline PEM strings/Buffers).
+    void* cert_bio = ssl_funcs.BIO_new_mem_buf(cert_str, -1);
+    void* key_bio = ssl_funcs.BIO_new_mem_buf(key_str, -1);
+    if (cert_bio && key_bio) {
+      void* x509_cert = ssl_funcs.PEM_read_bio_X509(cert_bio, NULL, NULL, NULL);
+      void* pkey = ssl_funcs.PEM_read_bio_PrivateKey(key_bio, NULL, NULL, NULL);
+      if (x509_cert && pkey &&
+          ssl_funcs.SSL_CTX_use_certificate(ssl_ctx, x509_cert) == 1 &&
+          ssl_funcs.SSL_CTX_use_PrivateKey(ssl_ctx, pkey) == 1 &&
+          ssl_funcs.SSL_CTX_check_private_key(ssl_ctx) == 1) {
+        success = 1;
       }
     }
-
-    if (cert_str)
-      JS_FreeCString(ctx, cert_str);
-    if (key_str)
-      JS_FreeCString(ctx, key_str);
+    if (cert_bio) ssl_funcs.BIO_free(cert_bio);
+    if (key_bio) ssl_funcs.BIO_free(key_bio);
   }
 
+  free(cert_str);
+  free(key_str);
+
+load_done:
+  jsrt_bytes_free(ctx, &cert_bytes);
+  jsrt_bytes_free(ctx, &key_bytes);
   JS_FreeValue(ctx, cert);
   JS_FreeValue(ctx, key);
 
@@ -353,6 +374,165 @@ static JSValue js_https_request_on(JSContext* ctx, JSValueConst this_val, int ar
   return JS_UNDEFINED;
 }
 
+/* ========================================================================
+ * TLS server data path (installed into the net layer via g_net_tls_hooks).
+ * A TLSConn wraps an OpenSSL SSL object with memory BIOs; libuv moves raw
+ * bytes, OpenSSL does the crypto. This keeps TLS out of the net layer's
+ * event loop internals while providing a real TLS handshake and encryption.
+ * ======================================================================== */
+typedef struct TLSConn {
+  JSContext* ctx;
+  JSNetConnection* conn;      /* net connection (for uv_write / socket_obj) */
+  void* ssl;                  /* SSL* */
+  void* rbio;                 /* BIO* inbound ciphertext */
+  void* wbio;                 /* BIO* outbound ciphertext */
+  bool handshake_done;
+} TLSConn;
+
+/* Pending ciphertext write: free buffer + uv_write request on completion. */
+typedef struct {
+  uv_write_t req;
+  char* buf;
+} TLSWriteReq;
+
+static void tls_uv_write_complete(uv_write_t* req, int status) {
+  TLSWriteReq* wr = (TLSWriteReq*)req;
+  (void)status;
+  free(wr->buf);
+  free(wr);
+}
+
+/* Drain all pending outbound ciphertext from wbio to the TCP socket. */
+static int tls_flush_wbio(TLSConn* tc) {
+  long pending = ssl_funcs.BIO_ctrl_pending(tc->wbio);
+  if (pending <= 0) return 0;
+  if (!tc->conn || tc->conn->destroyed) return -1;
+  char* buf = (char*)malloc((size_t)pending);
+  if (!buf) return -1;
+  int got = ssl_funcs.BIO_read(tc->wbio, buf, (int)pending);
+  if (got <= 0) { free(buf); return 0; }
+  TLSWriteReq* wr = (TLSWriteReq*)malloc(sizeof(TLSWriteReq));
+  if (!wr) { free(buf); return -1; }
+  wr->buf = buf;
+  uv_buf_t uvbuf = uv_buf_init(buf, (unsigned int)got);
+  int r = uv_write(&wr->req, (uv_stream_t*)&tc->conn->handle, &uvbuf, 1, tls_uv_write_complete);
+  if (r < 0) { free(buf); free(wr); return -1; }
+  return 0;
+}
+
+/* tls_wrap: create SSL + memory BIOs for an accepted connection. */
+static void* https_tls_wrap(JSContext* ctx, void* ssl_ctx, int fd, bool server,
+                            JSValue js_socket) {
+  (void)fd; (void)server;
+  if (!load_ssl_functions()) return NULL;
+  if (!ssl_funcs.SSL_new || !ssl_funcs.BIO_new || !ssl_funcs.SSL_set_bio) return NULL;
+
+  TLSConn* tc = (TLSConn*)js_malloc(ctx, sizeof(TLSConn));
+  if (!tc) return NULL;
+  memset(tc, 0, sizeof(*tc));
+  tc->ctx = ctx;
+  tc->conn = JS_GetOpaque(js_socket, js_socket_class_id);
+  tc->ssl = ssl_funcs.SSL_new(ssl_ctx);
+  if (!tc->ssl) { js_free(ctx, tc); return NULL; }
+  tc->rbio = ssl_funcs.BIO_new(ssl_funcs.BIO_s_mem());
+  tc->wbio = ssl_funcs.BIO_new(ssl_funcs.BIO_s_mem());
+  if (!tc->rbio || !tc->wbio) {
+    if (tc->rbio) ssl_funcs.BIO_free(tc->rbio);
+    if (tc->wbio) ssl_funcs.BIO_free(tc->wbio);
+    ssl_funcs.SSL_free(tc->ssl);
+    js_free(ctx, tc);
+    return NULL;
+  }
+  /* SSL_set_bio takes ownership of both BIOs. */
+  ssl_funcs.SSL_set_bio(tc->ssl, tc->rbio, tc->wbio);
+  SSL_set_accept_state(tc->ssl);
+  return tc;
+}
+
+/* tls_handshake: drive a server handshake from the memory BIOs. */
+static int https_tls_handshake(void* handle) {
+  TLSConn* tc = (TLSConn*)handle;
+  if (!tc || !tc->ssl) return -1;
+  int r = ssl_funcs.SSL_accept(tc->ssl);  /* with mem BIOs, returns WANT_READ */
+  tls_flush_wbio(tc);
+  if (r == 1) tc->handshake_done = true;
+  return r == 1 ? 0 : -1;  /* -1 means not done yet; handshake continues on data */
+}
+
+/* Feed ciphertext, emit plaintext 'data' events. */
+static int https_tls_on_ciphertext(void* handle, const char* data, size_t len) {
+  TLSConn* tc = (TLSConn*)handle;
+  if (!tc || !tc->ssl) return -1;
+  if (ssl_funcs.BIO_write(tc->rbio, data, (int)len) <= 0) return -1;
+
+  /* Drive handshake if not complete. */
+  if (!tc->handshake_done) {
+    int r = ssl_funcs.SSL_accept(tc->ssl);
+    tls_flush_wbio(tc);
+    if (r == 1) tc->handshake_done = true;
+    else return 0;  /* WANT_READ: need more client data */
+  }
+
+  /* Decrypt all available plaintext records. */
+  char buf[16384];
+  JSContext* ctx = tc->ctx;
+  for (;;) {
+    int n = ssl_funcs.SSL_read(tc->ssl, buf, sizeof(buf));
+    if (n > 0) {
+      JSValue emit = JS_GetPropertyStr(ctx, tc->conn->socket_obj, "emit");
+      if (JS_IsFunction(ctx, emit)) {
+        JSValue data_val = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf, (size_t)n);
+        JSValue args[2] = {JS_NewString(ctx, "data"), data_val};
+        JSValue ret = JS_Call(ctx, emit, tc->conn->socket_obj, 2, args);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+      }
+      JS_FreeValue(ctx, emit);
+      continue;
+    }
+    break;  /* WANT_READ / EOF / error */
+  }
+  tls_flush_wbio(tc);  /* ACK/alert/renegotiation output */
+  return 0;
+}
+
+/* Encrypt plaintext and send ciphertext. */
+static int https_tls_write_plaintext(void* handle, const char* data, size_t len) {
+  TLSConn* tc = (TLSConn*)handle;
+  if (!tc || !tc->ssl) return -1;
+  size_t off = 0;
+  while (off < len) {
+    int n = ssl_funcs.SSL_write(tc->ssl, data + off, (int)(len - off));
+    if (n <= 0) return -1;
+    off += (size_t)n;
+  }
+  return tls_flush_wbio(tc);
+}
+
+static void https_tls_free(void* handle) {
+  TLSConn* tc = (TLSConn*)handle;
+  if (!tc) return;
+  if (tc->ssl) ssl_funcs.SSL_free(tc->ssl);  /* also frees the BIOs */
+  js_free(tc->ctx, tc);
+}
+
+static void https_tls_free_ctx(void* ssl_ctx) {
+  if (ssl_ctx && load_ssl_functions() && ssl_funcs.SSL_CTX_free) {
+    ssl_funcs.SSL_CTX_free(ssl_ctx);
+  }
+}
+
+/* Install the hooks once. */
+static void https_install_tls_hooks(void) {
+  g_net_tls_hooks.tls_wrap = https_tls_wrap;
+  g_net_tls_hooks.tls_on_ciphertext = https_tls_on_ciphertext;
+  g_net_tls_hooks.tls_write_plaintext = https_tls_write_plaintext;
+  g_net_tls_hooks.tls_free = https_tls_free;
+  g_net_tls_hooks.tls_handshake = https_tls_handshake;
+  g_net_tls_hooks.tls_free_ctx = https_tls_free_ctx;
+}
+
 // https.createServer([options][, requestListener])
 static JSValue js_https_create_server(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Parse options for certificates FIRST (before loading OpenSSL)
@@ -384,8 +564,12 @@ static JSValue js_https_create_server(JSContext* ctx, JSValueConst this_val, int
   // Check if cert and key are provided in options
   JSValue cert = JS_GetPropertyStr(ctx, options, "cert");
   JSValue key = JS_GetPropertyStr(ctx, options, "key");
-  bool has_cert = JS_IsString(cert);
-  bool has_key = JS_IsString(key);
+  bool has_cert = false, has_key = false;
+  jsrt_bytes_t cb = {0}, kb = {0};
+  if (jsrt_to_bytes(ctx, &cb, cert) == 0 && cb.start) has_cert = true;
+  if (jsrt_to_bytes(ctx, &kb, key) == 0 && kb.start) has_key = true;
+  jsrt_bytes_free(ctx, &cb);
+  jsrt_bytes_free(ctx, &kb);
   JS_FreeValue(ctx, cert);
   JS_FreeValue(ctx, key);
 
@@ -472,28 +656,72 @@ static JSValue js_https_create_server(JSContext* ctx, JSValueConst this_val, int
   // Store reference to underlying HTTP server
   JS_SetPropertyStr(ctx, https_server, "_http_server", JS_DupValue(ctx, http_server));
 
+  // Wire the real TLS data path into the underlying net server: install hooks
+  // and attach the SSL_CTX so accepted sockets are TLS-wrapped and handshaked.
+  https_install_tls_hooks();
+  if (jsrt_http_server_set_ssl(ctx, http_server, ssl_ctx) != 0) {
+    JSRT_Debug("https.createServer: failed to attach SSL_CTX to net server");
+  }
+
   // Add HTTPS-specific methods and properties
   // listen() method - enhanced to handle SSL
   JSValue listen_method = JS_GetPropertyStr(ctx, http_server, "listen");
   if (JS_IsFunction(ctx, listen_method)) {
-    JS_SetPropertyStr(ctx, https_server, "listen", JS_DupValue(ctx, listen_method));
+    // Bind to the HTTP server: js_server_listen reads its opaque from `this`,
+    // so calling it with https_server as `this` would fail. Bind once via JS.
+    JSValue bind_fn = JS_GetPropertyStr(ctx, listen_method, "bind");
+    if (JS_IsFunction(ctx, bind_fn)) {
+      JSValue bound = JS_Call(ctx, bind_fn, listen_method, 1, &http_server);
+      JS_SetPropertyStr(ctx, https_server, "listen", bound);  // transfers ref
+    } else {
+      JS_SetPropertyStr(ctx, https_server, "listen", JS_DupValue(ctx, listen_method));
+    }
+    JS_FreeValue(ctx, bind_fn);
   }
 
-  // close() method
+  // close() method, bound to the HTTP server (reads opaque from `this`).
   JSValue close_method = JS_GetPropertyStr(ctx, http_server, "close");
   if (JS_IsFunction(ctx, close_method)) {
-    JS_SetPropertyStr(ctx, https_server, "close", JS_DupValue(ctx, close_method));
+    JSValue bind_fn = JS_GetPropertyStr(ctx, close_method, "bind");
+    if (JS_IsFunction(ctx, bind_fn)) {
+      JSValue bound = JS_Call(ctx, bind_fn, close_method, 1, &http_server);
+      JS_SetPropertyStr(ctx, https_server, "close", bound);
+    } else {
+      JS_SetPropertyStr(ctx, https_server, "close", JS_DupValue(ctx, close_method));
+    }
+    JS_FreeValue(ctx, bind_fn);
   }
 
-  // Copy EventEmitter methods from HTTP server
-  const char* emitter_methods[] = {"on", "emit", "once", "removeListener", "removeAllListeners", "listenerCount", NULL};
+  // Copy (and bind) EventEmitter methods so listeners register on the HTTP
+  // server, which is the object actually emitting 'request'/'listening'.
+  const char* emitter_methods[] = {"on", "addListener", "emit", "once", "off",
+                                   "removeListener", "removeAllListeners", "listenerCount", NULL};
   for (int i = 0; emitter_methods[i]; i++) {
     JSValue method = JS_GetPropertyStr(ctx, http_server, emitter_methods[i]);
     if (JS_IsFunction(ctx, method)) {
-      JS_SetPropertyStr(ctx, https_server, emitter_methods[i], JS_DupValue(ctx, method));
+      JSValue bind_fn = JS_GetPropertyStr(ctx, method, "bind");
+      if (JS_IsFunction(ctx, bind_fn)) {
+        JSValue bound = JS_Call(ctx, bind_fn, method, 1, &http_server);
+        JS_SetPropertyStr(ctx, https_server, emitter_methods[i], bound);
+      } else {
+        JS_SetPropertyStr(ctx, https_server, emitter_methods[i], JS_DupValue(ctx, method));
+      }
+      JS_FreeValue(ctx, bind_fn);
     }
     JS_FreeValue(ctx, method);
   }
+
+  // address() method, bound to the HTTP server.
+  JSValue address_method = JS_GetPropertyStr(ctx, http_server, "address");
+  if (JS_IsFunction(ctx, address_method)) {
+    JSValue bind_fn = JS_GetPropertyStr(ctx, address_method, "bind");
+    if (JS_IsFunction(ctx, bind_fn)) {
+      JSValue bound = JS_Call(ctx, bind_fn, address_method, 1, &http_server);
+      JS_SetPropertyStr(ctx, https_server, "address", bound);
+    }
+    JS_FreeValue(ctx, bind_fn);
+  }
+  JS_FreeValue(ctx, address_method);
 
   // Set HTTPS-specific properties
   JS_SetPropertyStr(ctx, https_server, "listening", JS_FALSE);

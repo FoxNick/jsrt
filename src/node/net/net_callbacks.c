@@ -1,6 +1,9 @@
 #include "../../../src/util/debug.h"
 #include "net_internal.h"
 
+// TLS hooks installed by the https module (all NULL = plain TCP).
+JSNetTLSHooks g_net_tls_hooks = {0};
+
 // DNS resolution callback - called after uv_getaddrinfo completes
 void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
   JSNetConnection* conn = (JSNetConnection*)req->data;
@@ -206,6 +209,15 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
     // Increment bytes read counter
     conn->bytes_read += nread;
 
+    // TLS connection: decrypt ciphertext via the https-installed hook. The
+    // hook emits 'data' with plaintext itself (may be multiple records).
+    if (conn->tls && g_net_tls_hooks.tls_on_ciphertext) {
+      int tr = g_net_tls_hooks.tls_on_ciphertext(conn->tls, buf->base, (size_t)nread);
+      if (tr < 0) {
+        conn->in_callback = false;
+        goto cleanup;
+      }
+    } else {
     // Emit 'data' event with the buffer content
     JSValue emit = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
     if (JS_IsFunction(ctx, emit)) {
@@ -226,6 +238,7 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
       JS_FreeValue(ctx, args[1]);
     }
     JS_FreeValue(ctx, emit);
+    }  // end else (plain TCP data emit)
   }
 
   // Clear callback flag
@@ -279,19 +292,54 @@ void on_connection(uv_stream_t* server, int status) {
   if (uv_accept(server, (uv_stream_t*)&conn->handle) == 0) {
     conn->connected = true;
 
+    // TLS server: wrap the accepted socket with the TLS layer installed by
+    // the https module. The hook drives the handshake; data events are
+    // delivered only after decryption.
+    if (server_data->ssl_ctx && g_net_tls_hooks.tls_wrap) {
+      int fd = -1;
+      uv_fileno((uv_handle_t*)&conn->handle, (uv_os_fd_t*)&fd);
+      conn->tls = g_net_tls_hooks.tls_wrap(ctx, server_data->ssl_ctx, fd, true, socket);
+      if (!conn->tls) {
+        JSRT_Debug("on_connection: TLS wrap failed");
+        if (!uv_is_closing((uv_handle_t*)&conn->handle)) {
+          conn->close_count = 1;
+          uv_close((uv_handle_t*)&conn->handle, socket_close_callback);
+        }
+        goto done;
+      }
+    }
+
     // Start reading from the socket to enable data events
     uv_read_start((uv_stream_t*)&conn->handle, on_socket_alloc, on_socket_read);
 
-    // Emit 'connection' event on server
+    // TLS: drive the handshake now that the socket is readable.
+    if (conn->tls && g_net_tls_hooks.tls_handshake) {
+      int hr = g_net_tls_hooks.tls_handshake(conn->tls);
+      if (hr >= 0) conn->tls_ready = true;
+    }
+
+    // Emit 'connection' event on server. For TLS servers the HTTP layer
+    // listens on 'connection' (TLS wrapping is transparent to it); emit that
+    // first so request parsing starts, then 'secureConnection' for tls API
+    // consumers. Both carry the same socket.
     JSValue emit = JS_GetPropertyStr(ctx, server_data->server_obj, "emit");
     if (JS_IsFunction(ctx, emit)) {
-      JSValue args[] = {JS_NewString(ctx, "connection"), socket};
+      JSValue ev_conn = JS_NewString(ctx, "connection");
+      JSValue args[] = {ev_conn, socket};
       JSValue result = JS_Call(ctx, emit, server_data->server_obj, 2, args);
       JS_FreeValue(ctx, result);
-      JS_FreeValue(ctx, args[0]);
+      JS_FreeValue(ctx, ev_conn);
+      if (conn->tls) {
+        JSValue ev_secure = JS_NewString(ctx, "secureConnection");
+        JSValue args2[] = {ev_secure, socket};
+        JSValue r2 = JS_Call(ctx, emit, server_data->server_obj, 2, args2);
+        JS_FreeValue(ctx, r2);
+        JS_FreeValue(ctx, ev_secure);
+      }
     }
     JS_FreeValue(ctx, emit);
   }
+done: ;
 
   JS_FreeValue(ctx, socket);
 }
