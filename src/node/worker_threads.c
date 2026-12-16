@@ -821,7 +821,11 @@ static uintptr_t* collect_transfer_ports(JSContext* ctx, JSValueConst transfer,
       /* Self-reference guard (txiki port_post): if the transferred port is the
        * message target or its peer is the target, delivering it would hand the
        * receiver a port whose peer is itself -> an undeliverable cycle. Drop. */
-      if (tp && tp != target && tp->peer != target && !tp->detached) {
+      /* Only transfer ports owned by this runtime: re-binding tp->ctx on the
+       * receiver (messageport_async_cb) must not move a port across threads,
+       * since its uv_async handle stays on the original loop. Cross-runtime
+       * port transfer would require mailbox-owner migration (not supported). */
+      if (tp && tp->ctx == ctx && tp != target && tp->peer != target && !tp->detached) {
         out[(*n)++] = (uintptr_t)tp;
         tp->detached = true;  /* sender-side port becomes inert */
       }
