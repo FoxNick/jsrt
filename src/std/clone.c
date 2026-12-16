@@ -4,6 +4,13 @@
 #include <quickjs-turbo.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+/* MessagePort transfer hooks implemented by the node worker_threads module.
+ * Declared here (rather than including the node header) so the std clone
+ * module stays decoupled from node internals. When the node module is not
+ * linked these symbols are absent and no MessagePort is ever encountered. */
+int jsrt_port_is_transferable(JSContext* ctx, JSValueConst value);
+JSValue jsrt_port_transfer_same_thread(JSContext* ctx, JSValueConst port);
 #include <stdlib.h>
 #include <string.h>
 
@@ -666,6 +673,7 @@ static void JSRT_TransferArrayBufferFree(JSRuntime* rt, void* opaque, void* ptr)
 // are dup'd by the caller's transfer_list ownership).
 typedef struct JSRT_TransferNode {
   JSValue original;
+  bool is_port;  /* MessagePort: already detached by the transfer hook */
   struct JSRT_TransferNode* next;
 } JSRT_TransferNode;
 
@@ -699,7 +707,37 @@ static JSRT_TransferNode* JSRT_BuildTransferMap(JSContext* ctx, JSValueConst tra
       continue;
     }
 
-    // Only ArrayBuffers are transferable in this implementation.
+    // MessagePorts are transferable: the worker_threads hook creates a fresh
+    // wrapper bound to the same mailbox and detaches the original. Register the
+    // new wrapper in the clone map so references to this port inside `value`
+    // resolve to it (matching ArrayBuffer transfer symmetry).
+    if (jsrt_port_is_transferable(ctx, item)) {
+      JSValue existing = JSRT_CloneMapGet(map, ctx, item);
+      if (!JS_IsUndefined(existing)) {
+        JS_FreeValue(ctx, existing);
+        JS_FreeValue(ctx, item);
+        continue;
+      }
+      JSValue new_port = jsrt_port_transfer_same_thread(ctx, item);
+      if (JS_IsException(new_port)) {
+        JSRT_ClearPendingException(ctx);
+        JS_FreeValue(ctx, item);
+        continue;
+      }
+      JSRT_CloneMapSet(map, ctx, item, new_port);
+      JS_FreeValue(ctx, new_port);  // map keeps a reference
+      JSRT_TransferNode* node = malloc(sizeof(JSRT_TransferNode));
+      if (node) {
+        node->original = JS_DupValue(ctx, item);
+        node->is_port = true;
+        node->next = head;
+        head = node;
+      }
+      JS_FreeValue(ctx, item);
+      continue;
+    }
+
+    // ArrayBuffers are transferred by copying bytes into a private buffer.
     size_t size = 0;
     uint8_t* data = JS_GetArrayBuffer(ctx, &size, item);
     if (!data) {
@@ -747,6 +785,7 @@ static JSRT_TransferNode* JSRT_BuildTransferMap(JSContext* ctx, JSValueConst tra
     JSRT_TransferNode* node = malloc(sizeof(JSRT_TransferNode));
     if (node) {
       node->original = JS_DupValue(ctx, item);
+      node->is_port = false;
       node->next = head;
       head = node;
     }
@@ -761,9 +800,13 @@ static void JSRT_DetachTransferList(JSContext* ctx, JSRT_TransferNode* head) {
   JSRT_TransferNode* node = head;
   while (node) {
     JSRT_TransferNode* next = node->next;
-    // Detach is a no-op (and safe) if the buffer was already detached by a
-    // previous entry pointing at the same ArrayBuffer.
-    JS_DetachArrayBuffer(ctx, node->original);
+    // MessagePorts were already detached inside the transfer hook (same-runtime
+    // transfer keeps the mailbox alive); only ArrayBuffers need detaching here.
+    if (!node->is_port) {
+      // Detach is a no-op (and safe) if the buffer was already detached by a
+      // previous entry pointing at the same ArrayBuffer.
+      JS_DetachArrayBuffer(ctx, node->original);
+    }
     JS_FreeValue(ctx, node->original);
     free(node);
     node = next;

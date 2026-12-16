@@ -963,6 +963,41 @@ static JSValue make_port_obj(JSContext* ctx, PortState* p) {
   return obj;
 }
 
+/* ---- structuredClone transfer hooks (see worker_threads.h) ---- */
+int jsrt_port_is_transferable(JSContext* ctx, JSValueConst value) {
+  if (!JS_IsObject(value)) return 0;
+  JSValue pv = JS_GetPropertyStr(ctx, value, "_port");
+  int yes = !JS_IsUndefined(pv);
+  JS_FreeValue(ctx, pv);
+  return yes;
+}
+
+/* Same-runtime transfer (structuredClone): the mailbox and its async handle
+ * stay on this loop; only the JS wrapper is replaced. The old wrapper is made
+ * inert (_port cleared) so its postMessage no-ops; the new wrapper becomes the
+ * delivery target (p->port_obj). No thread migration, so we keep the async. */
+JSValue jsrt_port_transfer_same_thread(JSContext* ctx, JSValueConst port) {
+  JSValue pv = JS_GetPropertyStr(ctx, port, "_port");
+  if (JS_IsUndefined(pv)) return JS_ThrowTypeError(ctx, "not a transferable MessagePort");
+  PortState* p = (PortState*)(uintptr_t)ptr_from_js(ctx, pv);
+  JS_FreeValue(ctx, pv);
+  if (!p) return JS_ThrowTypeError(ctx, "invalid MessagePort");
+
+  JSValue fresh = make_port_obj(ctx, p);
+  if (JS_IsException(fresh)) return fresh;
+
+  uv_mutex_lock(&p->lock);
+  JSValue old_obj = p->port_obj;
+  p->port_obj = JS_DupValue(ctx, fresh);
+  uv_mutex_unlock(&p->lock);
+
+  /* Detach the original JS wrapper handed to structuredClone. */
+  JS_SetPropertyStr(ctx, port, "_port", JS_UNDEFINED);
+  JS_SetPropertyStr(ctx, port, "_peer", JS_UNDEFINED);
+  if (!JS_IsUndefined(old_obj)) JS_FreeValue(ctx, old_obj);
+  return fresh;  /* caller owns this strong ref */
+}
+
 static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
   JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
   if (!rt || !rt->uv_loop) return JS_ThrowTypeError(ctx, "event loop unavailable");
