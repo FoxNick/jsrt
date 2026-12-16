@@ -80,7 +80,8 @@ static void msgq_clear(MsgQueue* q) {
 typedef struct WorkerState {
   uv_thread_t thread;
   JSContext* parent_ctx;       /* main-thread context (for JS calls) */
-  JSValue worker_obj;          /* strong ref to the Worker JS object */
+  JSValue worker_obj;          /* pin: strong ref to Worker JS object, released on exit */
+  bool exit_emitted;           /* guard against duplicate 'exit' events */
   uv_async_t* parent_async;    /* on parent loop; data = this */
   MsgQueue to_parent;          /* worker -> parent messages */
   MsgQueue to_worker;          /* parent -> worker messages */
@@ -102,6 +103,10 @@ static WorkerState* g_workers = NULL;
 static uv_mutex_t g_workers_mutex;
 static int g_workers_mutex_ready = 0;
 static uint64_t g_next_thread_id = 1;
+
+/* Serializes full-runtime create/teardown across threads. */
+static uv_mutex_t g_rt_init_mutex;
+static int g_rt_init_mutex_ready = 0;
 
 static void workers_mutex_init(void) {
   if (!g_workers_mutex_ready) { uv_mutex_init(&g_workers_mutex); g_workers_mutex_ready = 1; }
@@ -241,7 +246,13 @@ static void parent_async_cb(uv_async_t* handle) {
     JS_FreeValue(ctx, listeners);
     msgq_node_free(node);
   }
-  if (atomic_load(&ws->finished)) {
+  if (atomic_load(&ws->finished) && !ws->exit_emitted) {
+    ws->exit_emitted = true;  /* emit 'exit' exactly once */
+    /* NOTE: we do NOT join / free the worker runtime here. This callback runs
+     * inside parent JS execution; joining a thread or tearing down a second
+     * QuickJS runtime here races with the parent's JS and caused intermittent
+     * SIGABRT. All worker runtimes are reaped at shutdown in
+     * jsrt_worker_threads_cleanup(), after JS has stopped. */
     JSValue listeners = JS_GetPropertyStr(ctx, ws->worker_obj, "_listeners");
     JSValue arr = JS_GetPropertyStr(ctx, listeners, "exit");
     if (JS_IsArray(ctx, arr)) {
@@ -351,13 +362,6 @@ static void worker_async_cb(uv_async_t* handle) {
 }
 
 /* ---- worker thread entry ---- */
-// Serialize node-environment initialization across threads: JSRT_RuntimeNew
-// touches process-global state (signal handlers, module class-id tables) that
-// is not thread-safe. The lock is held only during init, not during script
-// execution, so workers still run concurrently.
-static uv_mutex_t g_rt_init_mutex;
-static int g_rt_init_mutex_ready = 0;
-
 /* Interrupt handler installed only on the worker runtime. QuickJS calls this
  * at bytecode loop / function-call boundaries; returning non-zero aborts the
  * running JS with an internal exception. This is what makes terminate() able
@@ -461,22 +465,17 @@ static void worker_thread_entry(void* arg) {
   uv_close((uv_handle_t*)&ws->worker_async, NULL);
   uv_run(loop, UV_RUN_NOWAIT);  /* process the close callback */
 
+  /* Signal completion; the parent thread will join us and free the runtime.
+   * We must NOT tear down the runtime here: its teardown drains the uv loop and
+   * runs JS, and doing that concurrently with the parent's JS on a second
+   * runtime triggers cross-runtime QuickJS state corruption (intermittent
+   * SIGABRT / unknown-tag abort). Borrowing txiki.js worker_reap: the parent
+   * owns the runtime lifetime and joins before freeing. */
+  JS_FreeValue(ctx, ws->worker_port);  /* C-side handle ref (worker ctx still alive) */
+  ws->worker_port = JS_UNDEFINED;
   atomic_store(&ws->finished, true);
   uv_async_send(ws->parent_async);
-
-  /* The worker thread owns the script buffer: release it here after eval. */
-  free(ws->script);
-  ws->script = NULL;
-
-  JS_FreeValue(ctx, ws->worker_port);  /* C-side handle ref */
-  JS_FreeValue(ctx, port);             /* local creation ref (global holds its own dup) */
-  /* global is owned by wrt->global; JSRT_RuntimeFree releases it. */
-  /* Tear down the full runtime under the same lock used for creation: its
-   * teardown touches process-global state (module caches, signal handlers). */
-  uv_mutex_lock(&g_rt_init_mutex);
-  JSRT_RuntimeFree(wrt);
-  uv_mutex_unlock(&g_rt_init_mutex);
-  ws->full_rt = NULL;
+  /* NOTE: wrt / ctx / script are freed by the parent in worker_reap(). */
 }
 
 /* ---- Worker.postMessage (parent -> worker) ---- */
@@ -785,10 +784,17 @@ void jsrt_worker_threads_cleanup(JSContext* ctx) {
     if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   }
 
-  /* Phase 2: join all threads. Worker threads are short-lived; a busy loop is
-   * aborted by the interrupt handler installed at runtime creation. */
+  /* Phase 2: join all threads and reap runtimes on this (parent) thread.
+   * Worker threads leave their runtime intact for the parent to free; a busy
+   * loop is aborted by the interrupt handler installed at runtime creation. */
   for (WorkerState* ws = snap; ws; ws = ws->next) {
-    if (ws->started) uv_thread_join(&ws->thread);
+    if (ws->started) { uv_thread_join(&ws->thread); ws->started = false; }
+    if (ws->full_rt) {
+      uv_mutex_lock(&g_rt_init_mutex);
+      JSRT_RuntimeFree(ws->full_rt);
+      uv_mutex_unlock(&g_rt_init_mutex);
+      ws->full_rt = NULL;
+    }
   }
 
   /* Phase 3: release resources. */
