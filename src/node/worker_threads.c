@@ -34,6 +34,20 @@ static uintptr_t ptr_from_js(JSContext* ctx, JSValue v) {
 }
 #define ptr_to_js(ctx, p) JS_NewInt64((ctx), (int64_t)(uintptr_t)(p))
 
+/* Forward decls for cross-thread MessagePort transfer. PortState is the shared
+ * mailbox+delivery unit; its async handle / ctx / wrapper are the "binding" that
+ * migrates to the receiving thread when the port is transferred (txiki.js
+ * splits these into mailbox vs port; here we migrate them in place under lock). */
+typedef struct PortState PortState;
+static uintptr_t* collect_transfer_ports(JSContext* ctx, JSValueConst transfer,
+                                          PortState* target, size_t* n);
+/* Adopt transferred ports on the RECEIVING thread: rebuild each as a fresh port
+ * wrapper bound to this thread's loop/ctx. Returns a JS array (caller frees). */
+static JSValue adopt_transferred_ports(JSContext* ctx, uintptr_t* ids, size_t n);
+/* Port async callback (drains the mailbox) — defined in the MessageChannel
+ * section; referenced by adopt_transferred_ports above. */
+static void messageport_async_cb(uv_async_t* handle);
+
 /* ---- message queue (structured-clone byte buffers, malloc-owned) ---- */
 #include "../runtime_sab.h"
 
@@ -338,14 +352,18 @@ static void parent_async_cb(uv_async_t* handle) {
       JSValue len = JS_GetPropertyStr(ctx, arr, "length");
       int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
       JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
+      /* Adopt transferred ports on the parent thread (its loop/ctx). */
+      JSValue ports_arr = adopt_transferred_ports(ctx, node->ports, node->nports);
       for (int32_t i = 0; i < n; i++) {
         JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
         if (JS_IsFunction(ctx, fn)) {
-          JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 1, &msg);
+          JSValue args[2] = {msg, ports_arr};
+          JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 2, args);
           JS_FreeValue(ctx, ret);
         }
         JS_FreeValue(ctx, fn);
       }
+      JS_FreeValue(ctx, ports_arr);
       JS_FreeValue(ctx, msg);
     }
     JS_FreeValue(ctx, arr);
@@ -404,7 +422,9 @@ static JSValue worker_parentPort_postMessage(JSContext* ctx, JSValueConst this_v
   size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
   uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;  /* DataCloneError / TypeError pending */
-  msgq_push(&ws->to_parent, bytes, len, sabs, nsabs, NULL, 0);
+  size_t nports = 0;
+  uintptr_t* ports = collect_transfer_ports(ctx, argc >= 2 ? argv[1] : JS_UNDEFINED, NULL, &nports);
+  msgq_push(&ws->to_parent, bytes, len, sabs, nsabs, ports, nports);
   uv_async_send(ws->parent_async);
   return JS_UNDEFINED;
 }
@@ -468,11 +488,14 @@ static void worker_async_cb(uv_async_t* handle) {
     if (JS_IsFunction(ctx, emit)) {
       JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
       JSValue ev = JS_NewString(ctx, "message");
-      JSValue args[2] = {ev, msg};
-      JSValue ret = JS_Call(ctx, emit, port, 2, args);
+      /* Adopt transferred ports on the worker thread (its loop/ctx). */
+      JSValue ports_arr = adopt_transferred_ports(ctx, node->ports, node->nports);
+      JSValue args[3] = {ev, msg, ports_arr};
+      JSValue ret = JS_Call(ctx, emit, port, 3, args);
       JS_FreeValue(ctx, ret);
       JS_FreeValue(ctx, ev);
       JS_FreeValue(ctx, msg);
+      JS_FreeValue(ctx, ports_arr);
     }
     JS_FreeValue(ctx, emit);
     msgq_node_free(node);
@@ -605,7 +628,9 @@ static JSValue js_worker_post_message(JSContext* ctx, JSValueConst this_val, int
   size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
   uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;
-  msgq_push(&ws->to_worker, bytes, len, sabs, nsabs, NULL, 0);
+  size_t nports = 0;
+  uintptr_t* ports = collect_transfer_ports(ctx, argc >= 2 ? argv[1] : JS_UNDEFINED, NULL, &nports);
+  msgq_push(&ws->to_worker, bytes, len, sabs, nsabs, ports, nports);
   if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   return JS_UNDEFINED;
 }
@@ -736,15 +761,19 @@ static JSValue js_worker_setEnvData(JSContext* ctx, JSValueConst this_val, int a
  * registered on the parent loop. The peer posts serialized bytes into our
  * inbox and wakes our async handle; the callback drains the inbox on the loop
  * thread and emits 'message' to listeners registered on the port object. */
-typedef struct PortState {
-  MsgQueue* in_q;          /* messages addressed to this port */
-  uv_async_t* async;       /* parent-loop wakeup for this port */
-  JSContext* ctx;
-  JSValue port_obj;        /* strong ref to a JS wrapper (for message delivery) */
-  struct PortState* peer;  /* the other end of the channel */
-  bool detached;           /* transferred away: postMessage no-ops */
+struct PortState {
+  MsgQueue* in_q;          /* messages addressed to this port (mailbox, stable) */
+  /* The next three fields form the "binding": which thread currently owns the
+   * receive end. They migrate when the port is transferred across threads.
+   * Guarded by lock: post sends via async, transfer/adopt replace the binding. */
+  uv_mutex_t lock;
+  uv_async_t* async;       /* wakeup handle on the CURRENT owner's loop */
+  JSContext* ctx;          /* CURRENT owner thread's context */
+  JSValue port_obj;        /* strong ref to CURRENT owner's JS wrapper */
+  struct PortState* peer;  /* the other end of the channel (stable mailbox ref) */
+  bool detached;           /* in transit: awaiting adopt on the receiver */
   struct PortState* next;  /* global list for shutdown cleanup */
-} PortState;
+};
 
 static PortState* g_ports = NULL;
 
@@ -765,22 +794,10 @@ static void messageport_async_cb(uv_async_t* handle) {
       JSValue len = JS_GetPropertyStr(ctx, arr, "length");
       int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
       JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
-      /* Reconstruct transferred ports as wrappers bound to their PortState.
-       * The receiving side becomes the new owner: rebind tp->port_obj so
-       * subsequent messages are delivered to the receiver's listeners. */
-      JSValue ports_arr = JS_NewArray(ctx);
-      for (size_t k = 0; k < node->nports; k++) {
-        PortState* tp = (PortState*)node->ports[k];
-        JSValue pw = make_port_obj(ctx, tp);
-        if (!JS_IsUndefined(pw)) {
-          JS_SetPropertyUint32(ctx, ports_arr, (uint32_t)k, pw);
-          /* Rebind delivery target to the new (receiver-side) wrapper. */
-          if (!JS_IsUndefined(tp->port_obj)) JS_FreeValue(tp->ctx, tp->port_obj);
-          tp->port_obj = JS_DupValue(ctx, pw);
-          tp->ctx = ctx;
-        }
-        JS_FreeValue(ctx, pw);
-      }
+      /* Reconstruct transferred ports as wrappers bound to THIS thread/loop.
+       * This is the receive side of a cross-thread (or same-thread) transfer:
+       * each port gets a fresh async on this loop and a fresh wrapper. */
+      JSValue ports_arr = adopt_transferred_ports(ctx, node->ports, node->nports);
       for (int32_t i = 0; i < n; i++) {
         JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
         if (JS_IsFunction(ctx, fn)) {
@@ -799,10 +816,25 @@ static void messageport_async_cb(uv_async_t* handle) {
   }
 }
 
-/* Extract transferred MessagePorts from a transfer list. Port objects are
- * recognized by their "_port" property (PortState pointer). Self-reference
- * guard (txiki port_post): a port whose peer is the message target would be
- * delivered into a mailbox it already owns -> drop it (would leak/loop).
+/* Close callback for a transfer-detached port async handle. The handle was
+ * uv_close'd on its owner thread; only its malloc'd memory is released here.
+ * The PortState itself is owned by g_ports until shutdown and is NOT touched. */
+static void port_async_detach_close_cb(uv_handle_t* handle) {
+  handle->data = NULL;
+  free(handle);
+}
+
+/* Extract transferred MessagePorts from a transfer list and MIGRATE their
+ * binding off this thread. Port objects are recognized by "_port" (PortState*).
+ *
+ * Caller must be on the current owner thread of each port (tp->ctx == ctx),
+ * which holds for postMessage invoked from JS on that runtime. Under tp->lock
+ * we mark the port in transit and detach the old binding (async/ctx/wrapper);
+ * the old async is uv_close'd here (legal: we are its loop's thread), and the
+ * receiver will adopt it with a fresh binding on its own loop.
+ *
+ * Self-reference guard (txiki port_post): a port whose peer is the message
+ * target would be delivered into a mailbox it already owns -> drop it.
  * Returns a malloc'd array of PortState pointers (caller frees); *n set. */
 static uintptr_t* collect_transfer_ports(JSContext* ctx, JSValueConst transfer,
                                          PortState* target, size_t* n) {
@@ -818,16 +850,27 @@ static uintptr_t* collect_transfer_ports(JSContext* ctx, JSValueConst transfer,
     JSValue pv = JS_GetPropertyStr(ctx, item, "_port");
     if (!JS_IsUndefined(pv)) {
       PortState* tp = (PortState*)(uintptr_t)ptr_from_js(ctx, pv);
-      /* Self-reference guard (txiki port_post): if the transferred port is the
-       * message target or its peer is the target, delivering it would hand the
-       * receiver a port whose peer is itself -> an undeliverable cycle. Drop. */
-      /* Only transfer ports owned by this runtime: re-binding tp->ctx on the
-       * receiver (messageport_async_cb) must not move a port across threads,
-       * since its uv_async handle stays on the original loop. Cross-runtime
-       * port transfer would require mailbox-owner migration (not supported). */
+      /* Self-reference guard: don't ship a port whose peer is the target. */
       if (tp && tp->ctx == ctx && tp != target && tp->peer != target && !tp->detached) {
-        out[(*n)++] = (uintptr_t)tp;
-        tp->detached = true;  /* sender-side port becomes inert */
+        uv_async_t* old_async = NULL;
+        JSValue old_obj = JS_UNDEFINED;
+        uv_mutex_lock(&tp->lock);
+        /* Re-check under lock (peer/target are stable, ctx/detached are not). */
+        if (tp->ctx == ctx && !tp->detached) {
+          old_async = tp->async;
+          old_obj = tp->port_obj;
+          tp->async = NULL;
+          tp->ctx = NULL;
+          tp->port_obj = JS_UNDEFINED;
+          tp->detached = true;
+          out[(*n)++] = (uintptr_t)tp;
+        }
+        uv_mutex_unlock(&tp->lock);
+        if (old_async) uv_close((uv_handle_t*)old_async, port_async_detach_close_cb);
+        /* Make the old JS wrapper inert: its _port is cleared so its
+         * postMessage sees no PortState and no-ops. Free our C-side ref. */
+        JS_SetPropertyStr(ctx, item, "_port", JS_UNDEFINED);
+        if (!JS_IsUndefined(old_obj)) JS_FreeValue(ctx, old_obj);
       }
     }
     JS_FreeValue(ctx, pv);
@@ -835,6 +878,46 @@ static uintptr_t* collect_transfer_ports(JSContext* ctx, JSValueConst transfer,
   }
   if (*n == 0) { free(out); return NULL; }
   return out;
+}
+
+/* Adopt transferred ports on the receiving thread. For each PortState carried
+ * in a message, build a fresh JS wrapper and a fresh uv_async on THIS thread's
+ * loop, becoming the new owner. Returns a JS array for the listener's 2nd arg. */
+/* Wake a port's owner loop. The async handle may be migrating across threads
+ * (transfer/adopt replace it under lock), so read it under the same lock.
+ * uv_async_send is thread-safe; a NULL handle means the port is in transit and
+ * the receiver will drain any queued messages once it adopts. */
+static void port_signal(PortState* p) {
+  uv_mutex_lock(&p->lock);
+  uv_async_t* a = p->async;
+  if (a) uv_async_send(a);
+  uv_mutex_unlock(&p->lock);
+}
+
+static JSValue adopt_transferred_ports(JSContext* ctx, uintptr_t* ids, size_t n) {
+  JSValue arr = JS_NewArray(ctx);
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  for (size_t k = 0; k < n; k++) {
+    PortState* tp = (PortState*)ids[k];
+    if (!tp) continue;
+    JSValue pw = make_port_obj(ctx, tp);
+    if (JS_IsUndefined(pw)) continue;
+    uv_async_t* na = NULL;
+    if (rt && rt->uv_loop) {
+      na = (uv_async_t*)malloc(sizeof(uv_async_t));
+      if (na) { uv_async_init(rt->uv_loop, na, messageport_async_cb); na->data = tp; }
+    }
+    uv_mutex_lock(&tp->lock);
+    if (!JS_IsUndefined(tp->port_obj)) JS_FreeValue(tp->ctx, tp->port_obj);
+    tp->port_obj = JS_DupValue(ctx, pw);
+    tp->ctx = ctx;
+    tp->async = na;
+    tp->detached = false;  /* adopted: active on the new thread */
+    uv_mutex_unlock(&tp->lock);
+    JS_SetPropertyUint32(ctx, arr, (uint32_t)k, pw);
+    JS_FreeValue(ctx, pw);
+  }
+  return arr;
 }
 
 static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -853,7 +936,7 @@ static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val,
   size_t nports = 0;
   uintptr_t* ports = collect_transfer_ports(ctx, argc >= 2 ? argv[1] : JS_UNDEFINED, peer, &nports);
   msgq_push(peer->in_q, bytes, len, sabs, nsabs, ports, nports);
-  if (peer->async) uv_async_send(peer->async);
+  port_signal(peer);
   return JS_UNDEFINED;
 }
 static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -886,6 +969,7 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
   JSValue channel = JS_NewObject(ctx);
   PortState* p1 = (PortState*)calloc(1, sizeof(PortState));
   PortState* p2 = (PortState*)calloc(1, sizeof(PortState));
+  uv_mutex_init(&p1->lock); uv_mutex_init(&p2->lock);
   p1->in_q = (MsgQueue*)malloc(sizeof(MsgQueue)); p2->in_q = (MsgQueue*)malloc(sizeof(MsgQueue));
   memset(p1->in_q, 0, sizeof(MsgQueue)); memset(p2->in_q, 0, sizeof(MsgQueue));
   uv_mutex_init(&p1->in_q->mutex); uv_mutex_init(&p2->in_q->mutex);
@@ -990,6 +1074,30 @@ static void port_async_close_cb(uv_handle_t* handle) {
   free(handle);
 }
 
+/* Before freeing a worker runtime, reclaim any MessagePort whose binding is
+ * currently owned by that worker's ctx. Its async handle lives on the worker
+ * loop (still alive here), so close it with a handle-only callback; its JS
+ * wrapper will be destroyed by JSRT_RuntimeFree's forced teardown, so we must
+ * NOT FreeValue it with the parent ctx later — clear the handle now. */
+static void reap_ports_owned_by_ctx(JSContext* owner_ctx) {
+  workers_mutex_init();
+  uv_mutex_lock(&g_workers_mutex);
+  for (PortState* p = g_ports; p; p = p->next) {
+    if (p->ctx != owner_ctx) continue;
+    uv_mutex_lock(&p->lock);
+    if (p->async && !uv_is_closing((uv_handle_t*)p->async)) {
+      p->async->data = NULL;
+      uv_close((uv_handle_t*)p->async, port_async_detach_close_cb);
+    }
+    p->async = NULL;
+    p->ctx = NULL;
+    p->port_obj = JS_UNDEFINED;  /* runtime free destroys the actual object */
+    p->detached = false;
+    uv_mutex_unlock(&p->lock);
+  }
+  uv_mutex_unlock(&g_workers_mutex);
+}
+
 void jsrt_worker_threads_cleanup(JSContext* ctx) {
   workers_mutex_init();
 
@@ -1017,6 +1125,8 @@ void jsrt_worker_threads_cleanup(JSContext* ctx) {
   for (WorkerState* ws = snap; ws; ws = ws->next) {
     if (ws->started) { uv_thread_join(&ws->thread); ws->started = false; }
     if (ws->full_rt) {
+      /* Reclaim port bindings owned by this worker while its loop is alive. */
+      reap_ports_owned_by_ctx(ws->worker_ctx);
       uv_mutex_lock(&g_rt_init_mutex);
       JSRT_RuntimeFree(ws->full_rt);
       uv_mutex_unlock(&g_rt_init_mutex);
