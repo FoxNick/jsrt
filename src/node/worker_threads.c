@@ -42,6 +42,8 @@ typedef struct MessageNode {
   size_t len;
   void** sabs;         /* SAB data pointers this message holds a ref to */
   size_t nsabs;
+  uintptr_t* ports;    /* transferred MessagePort PortState pointers */
+  size_t nports;
   struct MessageNode* next;
 } MessageNode;
 
@@ -51,16 +53,18 @@ typedef struct {
   uv_mutex_t mutex;
 } MsgQueue;
 
-/* Takes ownership of bytes and sabs (each SAB already dup'd by the producer). */
-static void msgq_push(MsgQueue* q, uint8_t* bytes, size_t len, void** sabs, size_t nsabs) {
+/* Takes ownership of bytes, sabs (already dup'd) and ports (handle id array). */
+static void msgq_push(MsgQueue* q, uint8_t* bytes, size_t len, void** sabs, size_t nsabs,
+                      uintptr_t* ports, size_t nports) {
   MessageNode* n = (MessageNode*)malloc(sizeof(MessageNode));
   if (!n) {
     free(bytes);
     for (size_t i = 0; i < nsabs; i++) jsrt_sab_release_ptr(sabs[i]);
-    free(sabs);
+    free(sabs); free(ports);
     return;
   }
-  n->bytes = bytes; n->len = len; n->sabs = sabs; n->nsabs = nsabs; n->next = NULL;
+  n->bytes = bytes; n->len = len; n->sabs = sabs; n->nsabs = nsabs;
+  n->ports = ports; n->nports = nports; n->next = NULL;
   uv_mutex_lock(&q->mutex);
   if (q->tail) q->tail->next = n; else q->head = n;
   q->tail = n;
@@ -80,6 +84,7 @@ static void msgq_node_free(MessageNode* n) {
   free(n->bytes);
   for (size_t i = 0; i < n->nsabs; i++) jsrt_sab_release_ptr(n->sabs[i]);
   free(n->sabs);
+  free(n->ports);
   free(n);
 }
 
@@ -259,6 +264,16 @@ static JSValue bytes_to_value(JSContext* ctx, const uint8_t* bytes, size_t len) 
  * validate the WHOLE list first (all ArrayBuffers), then detach all at once —
  * never a partial detach. On any invalid entry throw DataCloneError and clone
  * nothing. Returns 0 on success, -1 with a pending exception on error. */
+/* An item is a valid transferable if it is an ArrayBuffer or a MessagePort
+ * (recognized by its "_port" hidden property). */
+static int is_transferable_item(JSContext* ctx, JSValueConst item) {
+  if (JS_IsArrayBuffer(item)) return 1;
+  JSValue pv = JS_GetPropertyStr(ctx, item, "_port");
+  int is_port = !JS_IsUndefined(pv);
+  JS_FreeValue(ctx, pv);
+  return is_port;
+}
+
 static int transfer_validate(JSContext* ctx, JSValueConst transfer) {
   if (JS_IsUndefined(transfer) || JS_IsNull(transfer)) return 0;
   if (!JS_IsArray(ctx, transfer)) {
@@ -271,9 +286,9 @@ static int transfer_validate(JSContext* ctx, JSValueConst transfer) {
   JS_FreeValue(ctx, len_v);
   for (uint32_t i = 0; i < n; i++) {
     JSValue item = JS_GetPropertyUint32(ctx, transfer, i);
-    if (!JS_IsArrayBuffer(item)) {
+    if (!is_transferable_item(ctx, item)) {
       JS_FreeValue(ctx, item);
-      JS_FreeValue(ctx, JS_ThrowTypeError(ctx, "postMessage transferList item must be an ArrayBuffer"));
+      JS_FreeValue(ctx, JS_ThrowTypeError(ctx, "postMessage transferList item must be an ArrayBuffer or MessagePort"));
       return -1;
     }
     JS_FreeValue(ctx, item);
@@ -389,7 +404,7 @@ static JSValue worker_parentPort_postMessage(JSContext* ctx, JSValueConst this_v
   size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
   uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;  /* DataCloneError / TypeError pending */
-  msgq_push(&ws->to_parent, bytes, len, sabs, nsabs);
+  msgq_push(&ws->to_parent, bytes, len, sabs, nsabs, NULL, 0);
   uv_async_send(ws->parent_async);
   return JS_UNDEFINED;
 }
@@ -590,7 +605,7 @@ static JSValue js_worker_post_message(JSContext* ctx, JSValueConst this_val, int
   size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
   uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;
-  msgq_push(&ws->to_worker, bytes, len, sabs, nsabs);
+  msgq_push(&ws->to_worker, bytes, len, sabs, nsabs, NULL, 0);
   if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   return JS_UNDEFINED;
 }
@@ -722,14 +737,20 @@ static JSValue js_worker_setEnvData(JSContext* ctx, JSValueConst this_val, int a
  * inbox and wakes our async handle; the callback drains the inbox on the loop
  * thread and emits 'message' to listeners registered on the port object. */
 typedef struct PortState {
-  MsgQueue* in_q;
-  uv_async_t* async;      /* malloc'd, uv_async_init'd on the parent loop */
+  MsgQueue* in_q;          /* messages addressed to this port */
+  uv_async_t* async;       /* parent-loop wakeup for this port */
   JSContext* ctx;
-  JSValue port_obj;       /* strong ref to the JS port object */
-  struct PortState* next; /* global list for shutdown cleanup */
+  JSValue port_obj;        /* strong ref to a JS wrapper (for message delivery) */
+  struct PortState* peer;  /* the other end of the channel */
+  bool detached;           /* transferred away: postMessage no-ops */
+  struct PortState* next;  /* global list for shutdown cleanup */
 } PortState;
 
 static PortState* g_ports = NULL;
+
+/* Build a JS MessagePort wrapper bound to a PortState (fwd decl; defined below
+ * once the method functions exist). Used by constructor and port transfer. */
+static JSValue make_port_obj(JSContext* ctx, PortState* p);
 
 /* Deliver queued messages on the owning (loop) thread. */
 static void messageport_async_cb(uv_async_t* handle) {
@@ -744,14 +765,32 @@ static void messageport_async_cb(uv_async_t* handle) {
       JSValue len = JS_GetPropertyStr(ctx, arr, "length");
       int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
       JSValue msg = bytes_to_value(ctx, node->bytes, node->len);
+      /* Reconstruct transferred ports as wrappers bound to their PortState.
+       * The receiving side becomes the new owner: rebind tp->port_obj so
+       * subsequent messages are delivered to the receiver's listeners. */
+      JSValue ports_arr = JS_NewArray(ctx);
+      for (size_t k = 0; k < node->nports; k++) {
+        PortState* tp = (PortState*)node->ports[k];
+        JSValue pw = make_port_obj(ctx, tp);
+        if (!JS_IsUndefined(pw)) {
+          JS_SetPropertyUint32(ctx, ports_arr, (uint32_t)k, pw);
+          /* Rebind delivery target to the new (receiver-side) wrapper. */
+          if (!JS_IsUndefined(tp->port_obj)) JS_FreeValue(tp->ctx, tp->port_obj);
+          tp->port_obj = JS_DupValue(ctx, pw);
+          tp->ctx = ctx;
+        }
+        JS_FreeValue(ctx, pw);
+      }
       for (int32_t i = 0; i < n; i++) {
         JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
         if (JS_IsFunction(ctx, fn)) {
-          JSValue ret = JS_Call(ctx, fn, self->port_obj, 1, &msg);
+          JSValue args[2] = {msg, ports_arr};
+          JSValue ret = JS_Call(ctx, fn, self->port_obj, 2, args);
           JS_FreeValue(ctx, ret);
         }
         JS_FreeValue(ctx, fn);
       }
+      JS_FreeValue(ctx, ports_arr);
       JS_FreeValue(ctx, msg);
     }
     JS_FreeValue(ctx, arr);
@@ -760,22 +799,81 @@ static void messageport_async_cb(uv_async_t* handle) {
   }
 }
 
+/* Extract transferred MessagePorts from a transfer list. Port objects are
+ * recognized by their "_port" property (PortState pointer). Self-reference
+ * guard (txiki port_post): a port whose peer is the message target would be
+ * delivered into a mailbox it already owns -> drop it (would leak/loop).
+ * Returns a malloc'd array of PortState pointers (caller frees); *n set. */
+static uintptr_t* collect_transfer_ports(JSContext* ctx, JSValueConst transfer,
+                                         PortState* target, size_t* n) {
+  *n = 0;
+  if (JS_IsUndefined(transfer) || JS_IsNull(transfer) || !JS_IsArray(ctx, transfer)) return NULL;
+  JSValue lv = JS_GetPropertyStr(ctx, transfer, "length");
+  uint32_t cnt = 0; JS_ToUint32(ctx, &cnt, lv); JS_FreeValue(ctx, lv);
+  if (cnt == 0) return NULL;
+  uintptr_t* out = (uintptr_t*)malloc(cnt * sizeof(uintptr_t));
+  if (!out) return NULL;
+  for (uint32_t i = 0; i < cnt; i++) {
+    JSValue item = JS_GetPropertyUint32(ctx, transfer, i);
+    JSValue pv = JS_GetPropertyStr(ctx, item, "_port");
+    if (!JS_IsUndefined(pv)) {
+      PortState* tp = (PortState*)(uintptr_t)ptr_from_js(ctx, pv);
+      /* Self-reference guard (txiki port_post): if the transferred port is the
+       * message target or its peer is the target, delivering it would hand the
+       * receiver a port whose peer is itself -> an undeliverable cycle. Drop. */
+      if (tp && tp != target && tp->peer != target && !tp->detached) {
+        out[(*n)++] = (uintptr_t)tp;
+        tp->detached = true;  /* sender-side port becomes inert */
+      }
+    }
+    JS_FreeValue(ctx, pv);
+    JS_FreeValue(ctx, item);
+  }
+  if (*n == 0) { free(out); return NULL; }
+  return out;
+}
+
 static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) return JS_UNDEFINED;
-  JSValue peer_wp = JS_GetPropertyStr(ctx, this_val, "_peer");
-  PortState* peer = JS_IsUndefined(peer_wp) ? NULL : (PortState*)(uintptr_t)ptr_from_js(ctx, peer_wp);
-  JS_FreeValue(ctx, peer_wp);
+  JSValue pv = JS_GetPropertyStr(ctx, this_val, "_port");
+  PortState* self = JS_IsUndefined(pv) ? NULL : (PortState*)(uintptr_t)ptr_from_js(ctx, pv);
+  JS_FreeValue(ctx, pv);
+  if (!self || self->detached) return JS_UNDEFINED;  /* detached port */
+  PortState* peer = self->peer;
   if (!peer) return JS_UNDEFINED;
   size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
   uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;
-  msgq_push(peer->in_q, bytes, len, sabs, nsabs);
+  /* Collect transferred ports (argv[1] doubles as ArrayBuffer transfer list;
+   * port items there are ignored by the ArrayBuffer validator, so accept both). */
+  size_t nports = 0;
+  uintptr_t* ports = collect_transfer_ports(ctx, argc >= 2 ? argv[1] : JS_UNDEFINED, peer, &nports);
+  msgq_push(peer->in_q, bytes, len, sabs, nsabs, ports, nports);
   if (peer->async) uv_async_send(peer->async);
   return JS_UNDEFINED;
 }
-static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_UNDEFINED; }
+static JSValue js_messageport_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  /* Detach: clear _peer so postMessage becomes a no-op afterwards. */
+  JS_SetPropertyStr(ctx, this_val, "_peer", JS_UNDEFINED);
+  JS_SetPropertyStr(ctx, this_val, "_port", JS_UNDEFINED);
+  return JS_UNDEFINED;
+}
 static JSValue js_messageport_add_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   return js_worker_add_listener(ctx, this_val, argc, argv);
+}
+
+/* Build a JS MessagePort wrapper bound to a PortState. */
+static JSValue make_port_obj(JSContext* ctx, PortState* p) {
+  JSValue obj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, obj, "postMessage", JS_NewCFunction(ctx, js_messageport_postMessage, "postMessage", 2));
+  JS_SetPropertyStr(ctx, obj, "on", JS_NewCFunction(ctx, js_messageport_add_listener, "on", 2));
+  JS_SetPropertyStr(ctx, obj, "addEventListener", JS_NewCFunction(ctx, js_messageport_add_listener, "addEventListener", 2));
+  JS_SetPropertyStr(ctx, obj, "close", JS_NewCFunction(ctx, js_messageport_close, "close", 0));
+  JS_SetPropertyStr(ctx, obj, "start", JS_NewCFunction(ctx, js_messageport_close, "start", 0));
+  JS_SetPropertyStr(ctx, obj, "_listeners", JS_NewObject(ctx));
+  JS_SetPropertyStr(ctx, obj, "_port", ptr_to_js(ctx, (uintptr_t)p));  /* marks as transferable port */
+  JS_SetPropertyStr(ctx, obj, "_peer", ptr_to_js(ctx, (uintptr_t)(p->peer ? p->peer : (PortState*)NULL)));
+  return obj;
 }
 
 static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
@@ -810,11 +908,16 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
   JS_SetPropertyStr(ctx, port2, "on", JS_NewCFunction(ctx, js_messageport_add_listener, "on", 2));
   JS_SetPropertyStr(ctx, port1, "close", JS_NewCFunction(ctx, js_messageport_close, "close", 0));
   JS_SetPropertyStr(ctx, port2, "close", JS_NewCFunction(ctx, js_messageport_close, "close", 0));
+  JS_SetPropertyStr(ctx, port1, "start", JS_NewCFunction(ctx, js_messageport_close, "start", 0));
+  JS_SetPropertyStr(ctx, port2, "start", JS_NewCFunction(ctx, js_messageport_close, "start", 0));
   JS_SetPropertyStr(ctx, port1, "_listeners", JS_NewObject(ctx));
   JS_SetPropertyStr(ctx, port2, "_listeners", JS_NewObject(ctx));
   p1->port_obj = JS_DupValue(ctx, port1); p2->port_obj = JS_DupValue(ctx, port2);
+  p1->peer = p2; p2->peer = p1;
   JS_SetPropertyStr(ctx, port1, "_peer", ptr_to_js(ctx, (int64_t)(uintptr_t)p2));
   JS_SetPropertyStr(ctx, port2, "_peer", ptr_to_js(ctx, (int64_t)(uintptr_t)p1));
+  JS_SetPropertyStr(ctx, port1, "_port", ptr_to_js(ctx, (uintptr_t)p1));  /* transferable marker + own handle */
+  JS_SetPropertyStr(ctx, port2, "_port", ptr_to_js(ctx, (uintptr_t)p2));
   JS_SetPropertyStr(ctx, channel, "port1", port1);
   JS_SetPropertyStr(ctx, channel, "port2", port2);
   return channel;
