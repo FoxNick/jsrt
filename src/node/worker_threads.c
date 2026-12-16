@@ -35,9 +35,13 @@ static uintptr_t ptr_from_js(JSContext* ctx, JSValue v) {
 #define ptr_to_js(ctx, p) JS_NewInt64((ctx), (int64_t)(uintptr_t)(p))
 
 /* ---- message queue (structured-clone byte buffers, malloc-owned) ---- */
+#include "../runtime_sab.h"
+
 typedef struct MessageNode {
   uint8_t* bytes;
   size_t len;
+  void** sabs;         /* SAB data pointers this message holds a ref to */
+  size_t nsabs;
   struct MessageNode* next;
 } MessageNode;
 
@@ -47,10 +51,16 @@ typedef struct {
   uv_mutex_t mutex;
 } MsgQueue;
 
-static void msgq_push(MsgQueue* q, uint8_t* bytes, size_t len) {  /* takes ownership of bytes */
+/* Takes ownership of bytes and sabs (each SAB already dup'd by the producer). */
+static void msgq_push(MsgQueue* q, uint8_t* bytes, size_t len, void** sabs, size_t nsabs) {
   MessageNode* n = (MessageNode*)malloc(sizeof(MessageNode));
-  if (!n) { free(bytes); return; }
-  n->bytes = bytes; n->len = len; n->next = NULL;
+  if (!n) {
+    free(bytes);
+    for (size_t i = 0; i < nsabs; i++) jsrt_sab_release_ptr(sabs[i]);
+    free(sabs);
+    return;
+  }
+  n->bytes = bytes; n->len = len; n->sabs = sabs; n->nsabs = nsabs; n->next = NULL;
   uv_mutex_lock(&q->mutex);
   if (q->tail) q->tail->next = n; else q->head = n;
   q->tail = n;
@@ -68,6 +78,8 @@ static MessageNode* msgq_pop(MsgQueue* q) {
 static void msgq_node_free(MessageNode* n) {
   if (!n) return;
   free(n->bytes);
+  for (size_t i = 0; i < n->nsabs; i++) jsrt_sab_release_ptr(n->sabs[i]);
+  free(n->sabs);
   free(n);
 }
 
@@ -138,25 +150,50 @@ static void worker_state_unregister(WorkerState* ws) {
  * message may be freed on the receiver thread, we copy the bytes into plain
  * malloc-owned memory before enqueueing — exactly the pattern txiki.js uses
  * for its channel messages. */
-static uint8_t* value_to_bytes(JSContext* ctx, JSValue v, size_t* out_len) {
+static uint8_t* value_to_bytes(JSContext* ctx, JSValue v, size_t* out_len,
+                               void*** out_sabs, size_t* out_nsabs) {
   size_t len = 0;
-  /* REFERENCE preserves object identity/circular graphs. SAB is intentionally
-   * off: these are isolated bare runtimes without a shared SAB table, matching
-   * jsrt's existing vm.c cross-runtime transfer which uses REFERENCE only. */
-  int flags = JS_WRITE_OBJ_REFERENCE;
-  uint8_t* buf = JS_WriteObject2(ctx, &len, v, flags, NULL);
-  if (!buf) { JS_GetException(ctx); *out_len = 0; return NULL; }
-  uint8_t* copy = (uint8_t*)malloc(len ? len : 1);
-  if (copy) {
-    if (len) memcpy(copy, buf, len);
-    *out_len = len;
+  *out_sabs = NULL; *out_nsabs = 0;
+  /* REFERENCE preserves object identity/circular graphs; SAB enables sharing
+   * SharedArrayBuffer backing stores across runtimes (refcounted in runtime_sab.c). */
+  int flags = JS_WRITE_OBJ_REFERENCE | JS_WRITE_OBJ_SAB;
+  JSSABTab sab_tab = {NULL, 0};
+  uint8_t* buf = JS_WriteObject2(ctx, &len, v, flags, &sab_tab);
+  if (!buf) {
+    JS_GetException(ctx); *out_len = 0;
+    if (sab_tab.tab) js_free(ctx, sab_tab.tab);
+    return NULL;
   }
-  js_free(ctx, buf);  /* free on the producing (sender) thread */
+  /* Copy serialized bytes into malloc-owned memory (sender runtime's js_free
+   * must happen on the sender thread; the message may be freed on receiver). */
+  uint8_t* copy = (uint8_t*)malloc(len ? len : 1);
+  if (copy && len) memcpy(copy, buf, len);
+  js_free(ctx, buf);
+
+  /* Copy the SAB pointer list into malloc memory and dup each so the buffers
+   * outlive this function; the message holds one ref per SAB until consumed. */
+  if (sab_tab.len > 0) {
+    void** sabs = (void**)malloc(sab_tab.len * sizeof(void*));
+    if (sabs) {
+      for (size_t i = 0; i < sab_tab.len; i++) sabs[i] = sab_tab.tab[i];
+      /* jsrt_sab_setup registered sab_dup; call it via a synthesized ref:
+       * the engine's writer does NOT dup for us, so produce-time dup is ours. */
+      for (size_t i = 0; i < sab_tab.len; i++) jsrt_sab_dup_ptr(sabs[i]);
+      *out_sabs = sabs; *out_nsabs = sab_tab.len;
+    }
+  }
+  if (sab_tab.tab) js_free(ctx, sab_tab.tab);
+  if (!copy) { *out_len = 0; return NULL; }
+  *out_len = len;
   return copy;
 }
 
 static JSValue bytes_to_value(JSContext* ctx, const uint8_t* bytes, size_t len) {
-  JSValue r = JS_ReadObject2(ctx, bytes, len, JS_READ_OBJ_REFERENCE, NULL);
+  JSSABTab sab_tab = {NULL, 0};
+  JSValue r = JS_ReadObject2(ctx, bytes, len, JS_READ_OBJ_REFERENCE | JS_READ_OBJ_SAB, &sab_tab);
+  /* ReadObject2 sab_dup'd each restored SAB into the receiver runtime; the tab
+   * is just the pointer list allocated by the engine — free the list itself. */
+  if (sab_tab.tab) js_free(ctx, sab_tab.tab);
   if (JS_IsException(r)) { JS_GetException(ctx); return JS_UNDEFINED; }
   return r;
 }
@@ -208,10 +245,11 @@ static void transfer_detach(JSContext* ctx, JSValueConst transfer) {
  * first (no detach on invalid), serializes, then detaches all transferred
  * buffers. Takes ownership semantics of value_to_bytes. Returns malloc buffer
  * or NULL with pending exception. */
-static uint8_t* postmessage_serialize(JSContext* ctx, int argc, JSValueConst* argv, size_t* out_len) {
+static uint8_t* postmessage_serialize(JSContext* ctx, int argc, JSValueConst* argv, size_t* out_len,
+                                      void*** out_sabs, size_t* out_nsabs) {
   JSValueConst transfer = (argc >= 2) ? argv[1] : JS_UNDEFINED;
   if (transfer_validate(ctx, transfer) < 0) { *out_len = 0; return NULL; }
-  uint8_t* bytes = value_to_bytes(ctx, argv[0], out_len);
+  uint8_t* bytes = value_to_bytes(ctx, argv[0], out_len, out_sabs, out_nsabs);
   if (!bytes) return NULL;
   /* Detach only after a successful clone (atomic: all-or-nothing). */
   transfer_detach(ctx, transfer);
@@ -283,10 +321,10 @@ static JSValue worker_parentPort_postMessage(JSContext* ctx, JSValueConst this_v
     if (!JS_IsUndefined(p)) { ws = (WorkerState*)(uintptr_t)ptr_from_js(ctx, p); JS_FreeValue(ctx, p); }
   }
   if (!ws || argc < 1) return JS_UNDEFINED;
-  size_t len = 0;
-  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
+  size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
+  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;  /* DataCloneError / TypeError pending */
-  msgq_push(&ws->to_parent, bytes, len);
+  msgq_push(&ws->to_parent, bytes, len, sabs, nsabs);
   uv_async_send(ws->parent_async);
   return JS_UNDEFINED;
 }
@@ -484,10 +522,10 @@ static JSValue js_worker_post_message(JSContext* ctx, JSValueConst this_val, int
   WorkerState* ws = JS_IsUndefined(wp) ? NULL : (WorkerState*)(uintptr_t)ptr_from_js(ctx, wp);
   JS_FreeValue(ctx, wp);
   if (!ws || argc < 1) return JS_UNDEFINED;
-  size_t len = 0;
-  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
+  size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
+  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;
-  msgq_push(&ws->to_worker, bytes, len);
+  msgq_push(&ws->to_worker, bytes, len, sabs, nsabs);
   if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   return JS_UNDEFINED;
 }
@@ -658,10 +696,10 @@ static JSValue js_messageport_postMessage(JSContext* ctx, JSValueConst this_val,
   PortState* peer = JS_IsUndefined(peer_wp) ? NULL : (PortState*)(uintptr_t)ptr_from_js(ctx, peer_wp);
   JS_FreeValue(ctx, peer_wp);
   if (!peer) return JS_UNDEFINED;
-  size_t len = 0;
-  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len);
+  size_t len = 0; void** sabs = NULL; size_t nsabs = 0;
+  uint8_t* bytes = postmessage_serialize(ctx, argc, argv, &len, &sabs, &nsabs);
   if (!bytes) return JS_EXCEPTION;
-  msgq_push(peer->in_q, bytes, len);
+  msgq_push(peer->in_q, bytes, len, sabs, nsabs);
   if (peer->async) uv_async_send(peer->async);
   return JS_UNDEFINED;
 }

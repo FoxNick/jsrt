@@ -910,7 +910,8 @@ set(JSRT_LIB_FILES
     ${NODE_SOURCES}
     src/jsrt.c
     src/repl.c
-    src/runtime.c)
+    src/runtime.c
+    src/runtime_sab.c)
 
 # Android: libuv 1.43.0 (from uv.zip) includes android-ifaddrs.c (getifaddrs)
 # and linux-syscalls.c (uv__preadv/uv__pwritev via syscall). However,

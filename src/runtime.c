@@ -11,6 +11,7 @@
 
 #include "crypto/crypto.h"
 #include "http/fetch.h"
+#include "runtime_sab.h"
 #include "module/core/module_context.h"
 #include "module/core/module_loader.h"
 #include "module/module.h"
@@ -168,6 +169,8 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   JS_SetRuntimeOpaque(rt->rt, rt);
   /* QuickJS-Turbo(NG): 让 JS_NewClassID 兼容层拿到真实 rt 分配 class_id */
   jsrt_compat_set_runtime(rt->rt);
+  /* Process-wide refcounted SharedArrayBuffer allocator (cross-runtime/worker). */
+  jsrt_sab_setup(rt->rt);
 
   JSRT_Dbg("JS_NewContext...");
   rt->ctx = JS_NewContext(rt->rt);
