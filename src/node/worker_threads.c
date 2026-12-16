@@ -116,6 +116,15 @@ static uv_mutex_t g_workers_mutex;
 static int g_workers_mutex_ready = 0;
 static uint64_t g_next_thread_id = 1;
 
+/* Finalized WorkerStates whose JS wrapper has been GC'd. Their thread/runtime
+ * teardown is deferred to shutdown (see jsrt_worker_threads_cleanup) to avoid
+ * cross-runtime teardown races; only JS-side resources are freed in the GC
+ * finalizer. */
+static WorkerState* g_reap_list = NULL;
+
+/* Worker wrapper JS class (per-runtime class id via __thread compat layer). */
+__thread JSClassID js_worker_class_id = 0;
+
 /* Serializes full-runtime create/teardown across threads. */
 static uv_mutex_t g_rt_init_mutex;
 static int g_rt_init_mutex_ready = 0;
@@ -138,6 +147,50 @@ static void worker_state_unregister(WorkerState* ws) {
   while (*pp) { if (*pp == ws) { *pp = ws->next; break; } pp = &(*pp)->next; }
   uv_mutex_unlock(&g_workers_mutex);
 }
+
+/* Move a WorkerState from the live list to the deferred-reap list. */
+static void worker_state_to_reap(WorkerState* ws) {
+  workers_mutex_init();
+  uv_mutex_lock(&g_workers_mutex);
+  /* unlink from g_workers */
+  WorkerState** pp = &g_workers;
+  while (*pp && *pp != ws) pp = &(*pp)->next;
+  if (*pp == ws) *pp = ws->next;
+  /* link into g_reap_list */
+  ws->next = g_reap_list;
+  g_reap_list = ws;
+  uv_mutex_unlock(&g_workers_mutex);
+}
+
+/* GC finalizer for the Worker JS wrapper. It runs on the JS thread during GC.
+ * It must NOT join threads or tear down a second QuickJS runtime (that races
+ * with the parent's JS and caused SIGABRT). It only releases JS-side resources
+ * and hands the native thread/runtime off to the shutdown reap list. */
+static void worker_finalizer(JSRuntime* rt, JSValue val) {
+  (void)rt;
+  WorkerState* ws = (WorkerState*)JS_GetOpaque(val, js_worker_class_id);
+  if (!ws) return;
+  JS_SetOpaque(val, NULL);  /* prevent re-entry */
+
+  /* wrapper being finalized implies it was unpinned (worker finished and the
+   * user dropped their reference), so no 'message'/'exit' listener can fire. */
+  worker_state_to_reap(ws);
+
+  /* The pin was already released in parent_async_cb before this finalizer
+   * could run (that is what made the wrapper collectable). Just clear any
+   * leftover; all native resources (queues/script/thread/runtime/parent_async)
+   * are released at shutdown after JS has stopped, to avoid double-free and
+   * cross-runtime teardown races. */
+  if (!JS_IsUndefined(ws->worker_obj)) {
+    JS_FreeValue(ws->parent_ctx, ws->worker_obj);
+    ws->worker_obj = JS_UNDEFINED;
+  }
+}
+
+static JSClassDef worker_class = {
+    "Worker",
+    .finalizer = worker_finalizer,
+};
 
 /* ---- structured-clone serialization (borrowed from txiki.js) ----
  * JS_WriteObject2/ReadObject2 with JS_WRITE_OBJ_REFERENCE preserves object
@@ -309,6 +362,18 @@ static void parent_async_cb(uv_async_t* handle) {
     }
     JS_FreeValue(ctx, arr);
     JS_FreeValue(ctx, listeners);
+
+    /* Unpin the wrapper now that all messages + 'exit' have been delivered.
+     * If the user has dropped their Worker reference, this drops it to zero
+     * and the class finalizer runs (it only frees JS-side resources and moves
+     * the native thread/runtime to the shutdown reap list — no cross-runtime
+     * teardown here). Hold a temp ref across the drop in case a finalizer or
+     * nested callback touches ws. */
+    if (!JS_IsUndefined(ws->worker_obj)) {
+      JSValue obj = ws->worker_obj;
+      ws->worker_obj = JS_UNDEFINED;   /* clear BEFORE freeing (txiki pattern) */
+      JS_FreeValue(ctx, obj);
+    }
   }
 }
 
@@ -609,7 +674,9 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
   uv_mutex_init(&ws->to_parent.mutex);
   uv_mutex_init(&ws->to_worker.mutex);
 
-  JSValue obj = JS_NewObject(ctx);
+  JSValue obj = JS_NewObjectClass(ctx, js_worker_class_id);
+  if (JS_IsException(obj)) { free(script); free(ws); return obj; }
+  JS_SetOpaque(obj, ws);  /* finalizer owns WorkerState when wrapper is GC'd */
   JS_SetPropertyStr(ctx, obj, "threadId", JS_NewInt64(ctx, (int64_t)ws->thread_id));
   JS_SetPropertyStr(ctx, obj, "_ws", ptr_to_js(ctx, ws));
   JSValue listeners = JS_NewObject(ctx);
@@ -620,6 +687,9 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
   JS_SetPropertyStr(ctx, obj, "terminate", JS_NewCFunction(ctx, js_worker_terminate, "terminate", 0));
   JS_SetPropertyStr(ctx, obj, "on", JS_NewCFunction(ctx, js_worker_add_listener, "on", 2));
   JS_SetPropertyStr(ctx, obj, "addEventListener", JS_NewCFunction(ctx, js_worker_add_listener, "addEventListener", 2));
+  /* Pin: keep the wrapper alive while the worker runs (so listeners receive
+   * messages); released via unpin after 'exit' in parent_async_cb. The class
+   * finalizer only runs once the pin is gone and the user dropped the object. */
   ws->worker_obj = JS_DupValue(ctx, obj);
 
   /* parent async on the main loop */
@@ -751,6 +821,12 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
 }
 
 JSValue JSRT_InitNodeWorkerThreads(JSContext* ctx) {
+  /* Register the Worker wrapper class (finalizer releases unpinned wrappers). */
+  if (js_worker_class_id == 0) {
+    JS_NewClassID(&js_worker_class_id);
+    JS_NewClass(JS_GetRuntime(ctx), js_worker_class_id, &worker_class);
+  }
+
   JSValue m = JS_NewObject(ctx);
   JSValue proto = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, proto, "postMessage", JS_NewCFunction(ctx, js_worker_post_message, "postMessage", 2));
@@ -810,10 +886,16 @@ static void port_async_close_cb(uv_handle_t* handle) {
 void jsrt_worker_threads_cleanup(JSContext* ctx) {
   workers_mutex_init();
 
-  /* Snapshot the worker list so we can drop the lock while joining. */
+  /* Snapshot both live and finalized(reap) worker lists so we can drop the
+   * lock while joining. No JS callbacks can run at shutdown. */
   uv_mutex_lock(&g_workers_mutex);
   WorkerState* snap = g_workers;
-  g_workers = NULL;  /* detached; no JS callbacks can run at shutdown */
+  g_workers = NULL;
+  /* Append the reap list (wrappers already GC'd) to the snapshot. */
+  WorkerState** tail = &snap;
+  while (*tail) tail = &(*tail)->next;
+  *tail = g_reap_list;
+  g_reap_list = NULL;
   uv_mutex_unlock(&g_workers_mutex);
 
   /* Phase 1: request termination on all workers. */
