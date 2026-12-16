@@ -12,7 +12,7 @@
 // Per WinterTC spec: globalThis.navigator.userAgent must be provided
 // and conform to RFC 7231 structure
 
-static JSClassID JSRT_NavigatorClassID;
+static __thread JSClassID JSRT_NavigatorClassID;
 
 typedef struct {
   // Empty structure - userAgent is generated dynamically

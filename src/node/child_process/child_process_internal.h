@@ -19,7 +19,7 @@ typedef struct IPCChannelState IPCChannelState;
 typedef struct IPCQueueEntry IPCQueueEntry;
 
 // Class ID for ChildProcess
-extern JSClassID js_child_process_class_id;
+extern __thread JSClassID js_child_process_class_id;
 
 // ChildProcess state structure
 struct JSChildProcess {

@@ -31,8 +31,8 @@ tty_resize_handler_t* resize_handlers = NULL;
 volatile sig_atomic_t resize_pending = 0;
 
 // Class IDs for TTY streams
-JSClassID js_readstream_class_id = 0;
-JSClassID js_writestream_class_id = 0;
+__thread JSClassID js_readstream_class_id = 0;
+__thread JSClassID js_writestream_class_id = 0;
 
 // Forward declarations
 JSValue js_tty_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

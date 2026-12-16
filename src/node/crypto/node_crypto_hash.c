@@ -6,7 +6,7 @@
 // Uses buffering strategy: accumulate data in update(), compute in digest()
 //==============================================================================
 
-JSClassID js_node_hash_class_id;
+__thread JSClassID js_node_hash_class_id;
 
 static void js_node_hash_finalizer(JSRuntime* rt, JSValue val) {
   JSNodeHash* hash = JS_GetOpaque(val, js_node_hash_class_id);

@@ -12,7 +12,7 @@
 #include "../util/debug.h"
 
 // Forward declare the class ID
-static JSClassID js_domain_class_id;
+static __thread JSClassID js_domain_class_id;
 
 // ============================================================================
 // Domain Class Implementation

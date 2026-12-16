@@ -47,6 +47,16 @@ typedef struct {
 
   // Module hook registry (for module.registerHooks())
   JSRTHookRegistry* hook_registry;
+
+  // Per-runtime timer registry (was process-global; broke multi-runtime workers).
+  // Points to a JSRT_Timer linked list; opaque here to avoid a header cycle.
+  void* timers_head;
+  uint64_t next_timer_id;
+
+  // Per-runtime builtin-module cache (was process-global). Opaque pointer to a
+  // NodeModuleCache array; one slot per builtin module. Cross-runtime sharing of
+  // cached JSValue module objects is invalid (objects belong to their runtime).
+  void* node_module_cache;
 } JSRT_Runtime;
 
 JSRT_Runtime* JSRT_RuntimeNew();

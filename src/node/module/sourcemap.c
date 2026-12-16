@@ -737,7 +737,7 @@ error:
 // ============================================================================
 
 // SourceMap class ID
-static JSClassID jsrt_source_map_class_id;
+static __thread JSClassID jsrt_source_map_class_id;
 
 // SourceMap finalizer - called when JS object is garbage collected
 static void jsrt_source_map_finalizer(JSRuntime* rt, JSValue val) {

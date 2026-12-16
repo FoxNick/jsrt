@@ -12,8 +12,8 @@
 #include "performance.h"
 
 // Forward declare class IDs
-JSClassID JSRT_EventClassID;
-JSClassID JSRT_EventTargetClassID;
+__thread JSClassID JSRT_EventClassID;
+__thread JSClassID JSRT_EventTargetClassID;
 
 // Event implementation
 //

@@ -7,7 +7,7 @@
 #include "../../util/debug.h"
 #include "dgram_internal.h"
 
-JSClassID js_dgram_socket_class_id;
+__thread JSClassID js_dgram_socket_class_id;
 
 // Property getter: destroyed
 JSValue js_dgram_socket_get_destroyed(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {

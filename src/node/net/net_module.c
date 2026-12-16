@@ -2,8 +2,8 @@
 #include "net_internal.h"
 
 // Class IDs for networking classes (exported, not static)
-JSClassID js_server_class_id;
-JSClassID js_socket_class_id;
+__thread JSClassID js_server_class_id;
+__thread JSClassID js_socket_class_id;
 
 // Deferred cleanup list for handles with embedded structs
 // These will be freed after uv_loop_close to avoid use-after-free during uv_walk

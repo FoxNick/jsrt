@@ -9,7 +9,7 @@
 #include "../util/debug.h"
 
 // Forward declare class ID
-JSClassID JSRT_FormDataClassID;
+__thread JSClassID JSRT_FormDataClassID;
 
 // FormData entry
 typedef struct JSRT_FormDataEntry {

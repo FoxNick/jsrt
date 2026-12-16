@@ -7,7 +7,7 @@
 // Uses OpenSSL EVP streaming API directly for true streaming support
 //==============================================================================
 
-JSClassID js_node_cipher_class_id;
+__thread JSClassID js_node_cipher_class_id;
 
 static void js_node_cipher_finalizer(JSRuntime* rt, JSValue val) {
   JSNodeCipher* cipher = JS_GetOpaque(val, js_node_cipher_class_id);

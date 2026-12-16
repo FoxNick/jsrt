@@ -10,7 +10,7 @@
 #include <string.h>
 
 // QuickJS class ID for WASI instances
-static JSClassID jsrt_wasi_class_id = 0;
+static __thread JSClassID jsrt_wasi_class_id = 0;
 
 static const char* jsrt_wasi_error_labels[] = {
     [JSRT_WASI_ERROR_INVALID_ARGUMENT] = "ERR_WASI_INVALID_ARGUMENT",

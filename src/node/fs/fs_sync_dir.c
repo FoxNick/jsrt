@@ -197,7 +197,7 @@ typedef struct {
 } FsDir;
 
 // Dir class ID and definition
-static JSClassID js_dir_class_id = 0;
+static __thread JSClassID js_dir_class_id = 0;
 
 // Dir class finalizer
 static void fs_dir_finalizer(JSRuntime* rt, JSValue val) {

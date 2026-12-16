@@ -15,7 +15,7 @@ typedef struct {
   JSValue crypto_key;  // WebCrypto CryptoKey object
 } JSNodeKeyObject;
 
-static JSClassID js_node_keyobject_class_id;
+static __thread JSClassID js_node_keyobject_class_id;
 
 // KeyObject finalizer
 static void js_node_keyobject_finalizer(JSRuntime* rt, JSValue val) {

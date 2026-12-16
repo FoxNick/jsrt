@@ -7,7 +7,7 @@ static JSClassDef js_child_process_class = {
     .finalizer = js_child_process_finalizer,
 };
 
-JSClassID js_child_process_class_id;
+__thread JSClassID js_child_process_class_id;
 
 // CommonJS module initialization
 JSValue JSRT_InitNodeChildProcess(JSContext* ctx) {

@@ -4,8 +4,19 @@
 
 /* 当前 JSRuntime，由 JSRT_RuntimeNew 在 JS_NewRuntime() 之后设置。
  * NG 的 JS_NewClassID(rt, &id) 需要真实 rt 分配 class_id（写入 rt->class_array），
- * 而 jsrt 源码里所有调用点都是 Bellard 单参数形式且多在初始化函数中无法直接取 rt。 */
-static JSRuntime *jsrt_compat_rt = NULL;
+ * 而 jsrt 源码里所有调用点都是 Bellard 单参数形式且多在初始化函数中无法直接取 rt。
+ *
+ * thread-local: 每个线程有自己的 runtime 绑定。worker 线程创建独立 runtime 时
+ * 不会覆盖主线程的绑定，避免多线程 JSRT_RuntimeNew 时 class_id 分配到错误的 rt。
+ * 每个 runtime 只在其创建线程上做初始化，所以 thread-local 语义正确。 */
+#if defined(_MSC_VER)
+  #define JSRT_COMPAT_TLS __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+  #define JSRT_COMPAT_TLS __thread
+#else
+  #define JSRT_COMPAT_TLS
+#endif
+static JSRT_COMPAT_TLS JSRuntime *jsrt_compat_rt = NULL;
 
 void jsrt_compat_set_runtime(JSRuntime *rt) {
     jsrt_compat_rt = rt;

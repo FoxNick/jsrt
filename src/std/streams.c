@@ -10,13 +10,13 @@
 #include "../util/debug.h"
 
 // Forward declare class IDs
-JSClassID JSRT_ReadableStreamClassID;
-JSClassID JSRT_ReadableStreamDefaultReaderClassID;
-JSClassID JSRT_ReadableStreamDefaultControllerClassID;
-JSClassID JSRT_WritableStreamClassID;
-JSClassID JSRT_WritableStreamDefaultControllerClassID;
-JSClassID JSRT_WritableStreamDefaultWriterClassID;
-JSClassID JSRT_TransformStreamClassID;
+__thread JSClassID JSRT_ReadableStreamClassID;
+__thread JSClassID JSRT_ReadableStreamDefaultReaderClassID;
+__thread JSClassID JSRT_ReadableStreamDefaultControllerClassID;
+__thread JSClassID JSRT_WritableStreamClassID;
+__thread JSClassID JSRT_WritableStreamDefaultControllerClassID;
+__thread JSClassID JSRT_WritableStreamDefaultWriterClassID;
+__thread JSClassID JSRT_TransformStreamClassID;
 
 // Forward declare structures
 typedef struct JSRT_ReadableStreamDefaultReader JSRT_ReadableStreamDefaultReader;

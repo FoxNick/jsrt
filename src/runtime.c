@@ -208,6 +208,10 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   uv_loop_init(rt->uv_loop);
   rt->uv_loop->data = rt;
 
+  // Per-runtime timer registry (see std/timer.c); IDs start at 1 per HTML spec.
+  rt->timers_head = NULL;
+  rt->next_timer_id = 1;
+
   rt->compact_node_mode = false;
 
   // Initialize protocol registry for new module system
@@ -219,6 +223,9 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   // in the JS layer by converting to absolute file paths.
   jsrt_file_handler_init();
   jsrt_data_handler_init();
+
+  // Per-runtime builtin module cache (must be per-runtime for workers).
+  jsrt_node_modules_cache_init(rt->ctx);
 
   // Create and initialize new module loader
   rt->module_loader = jsrt_module_loader_create(rt->ctx);
@@ -349,6 +356,8 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // nextTick entries hold JSValue refs in a global C array; QuickJS GC cannot
   // see them, so release any leftovers explicitly while the runtime is alive.
   jsrt_process_node_cleanup(rt->rt);
+  // Release this runtime's cached builtin module objects while ctx is valid.
+  jsrt_node_modules_cache_cleanup(rt->ctx);
   // Join and release all live worker threads before GC: their WorkerState holds
   // C-side JS refs (worker_obj) that GC cannot see, and their parent async
   // handles must be uv_close'd while the loop is still alive.

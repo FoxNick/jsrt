@@ -136,8 +136,8 @@ typedef struct {
   bool microtask_after_eval;   // If true, run microtasks after each script eval
 } JSVMContext;
 
-static JSClassID js_vm_context_class_id;
-static JSClassID js_vm_cross_fn_class_id;
+static __thread JSClassID js_vm_context_class_id;
+static __thread JSClassID js_vm_cross_fn_class_id;
 
 /* [node-standard] Node 的 vm.createContext(sandbox) 会"就地 contextify"并返回
  * sandbox 对象本身：createContext 的返回值与传入的 sandbox 是同一个对象，

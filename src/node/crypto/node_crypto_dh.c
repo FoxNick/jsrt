@@ -21,7 +21,7 @@ typedef struct {
 } JSNodeECDH;
 
 // ECDH class ID
-JSClassID js_node_ecdh_class_id;
+__thread JSClassID js_node_ecdh_class_id;
 
 // ECDH finalizer
 static void js_node_ecdh_finalizer(JSRuntime* rt, JSValue val) {
@@ -490,7 +490,7 @@ typedef struct {
 } JSNodeDH;
 
 // DH class ID
-static JSClassID js_node_dh_class_id;
+static __thread JSClassID js_node_dh_class_id;
 
 // DH finalizer
 static void js_node_dh_finalizer(JSRuntime* rt, JSValue val) {

@@ -61,7 +61,7 @@ static uint16_t get_exception_code(const char* name) {
   return 0;  // Default for unknown exceptions
 }
 
-static JSClassID JSRT_DOMExceptionClassID;
+static __thread JSClassID JSRT_DOMExceptionClassID;
 
 typedef struct {
   char* name;

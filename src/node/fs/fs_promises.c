@@ -26,7 +26,7 @@ typedef struct {
 } fs_promise_work_t;
 
 // Forward declaration for FileHandle class
-static JSClassID filehandle_class_id;
+static __thread JSClassID filehandle_class_id;
 
 // FileHandle structure
 typedef struct {

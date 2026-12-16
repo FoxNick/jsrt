@@ -16,12 +16,12 @@
 #include "../../util/debug.h"
 
 // Forward declarations for class IDs
-extern JSClassID js_node_hash_class_id;
-extern JSClassID js_node_hmac_class_id;
-extern JSClassID js_node_cipher_class_id;
-extern JSClassID js_node_sign_class_id;
-extern JSClassID js_node_verify_class_id;
-extern JSClassID js_node_ecdh_class_id;
+extern __thread JSClassID js_node_hash_class_id;
+extern __thread JSClassID js_node_hmac_class_id;
+extern __thread JSClassID js_node_cipher_class_id;
+extern __thread JSClassID js_node_sign_class_id;
+extern __thread JSClassID js_node_verify_class_id;
+extern __thread JSClassID js_node_ecdh_class_id;
 
 // Hash class structure
 typedef struct {

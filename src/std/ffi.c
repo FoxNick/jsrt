@@ -536,8 +536,8 @@ static JSValue create_function_resolve_error(JSContext* ctx, const char* func_na
 }
 
 // Forward declare class IDs
-static JSClassID JSRT_FFILibraryClassID;
-static JSClassID JSRT_FFIFunctionClassID;
+static __thread JSClassID JSRT_FFILibraryClassID;
+static __thread JSClassID JSRT_FFIFunctionClassID;
 
 // Forward declare function call handler
 static JSValue ffi_function_call(JSContext* ctx, JSValueConst func_obj, JSValueConst this_val, int argc,

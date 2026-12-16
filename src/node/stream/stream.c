@@ -6,12 +6,12 @@
 #include "stream_internal.h"
 
 // Define class IDs (not static - shared across modules)
-JSClassID js_readable_class_id;
-JSClassID js_writable_class_id;
-JSClassID js_duplex_class_id;
-JSClassID js_transform_class_id;
-JSClassID js_passthrough_class_id;
-JSClassID js_stream_class_id;
+__thread JSClassID js_readable_class_id;
+__thread JSClassID js_writable_class_id;
+__thread JSClassID js_duplex_class_id;
+__thread JSClassID js_transform_class_id;
+__thread JSClassID js_passthrough_class_id;
+__thread JSClassID js_stream_class_id;
 
 static JSAtom stream_impl_atom = JS_ATOM_NULL;
 

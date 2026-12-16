@@ -25,9 +25,6 @@ typedef struct JSRT_Timer {
   struct JSRT_Timer* next;
 } JSRT_Timer;
 
-// Static counter for generating unique timer IDs
-static uint64_t next_timer_id = 1;
-
 static void jsrt_timer_free(JSRT_Timer* timer);
 static void jsrt_timer_close_callback(uv_handle_t* handle);
 
@@ -38,29 +35,33 @@ static JSValue jsrt_stop_timer(JSContext* ctx, JSValueConst this_val, int argc, 
 static void jsrt_on_timer_callback(uv_timer_t* timer);
 
 // ---------------------------------------------------------------------------
-// Active timer registry
+// Active timer registry — PER RUNTIME.
 //
 // The HTML Living Standard requires setTimeout/setInterval to return an
 // integer timer id and clearTimeout/clearInterval to accept that integer id.
-// We keep a doubly-linked list of active timers keyed by timer_id so that the
-// clear* functions can look up and cancel a timer by its integer id.
+// Each JSRT_Runtime owns its own doubly-linked list of active timers keyed by
+// timer_id. This is essential for worker_threads: multiple runtimes coexist in
+// one process, and a single global list caused cross-runtime teardown to stop
+// another runtime's uv_timer (heap corruption / SIGSEGV).
 // ---------------------------------------------------------------------------
-static JSRT_Timer* jsrt_active_timers_head = NULL;
-
-static void jsrt_timer_registry_add(JSRT_Timer* timer) {
-  timer->prev = NULL;
-  timer->next = jsrt_active_timers_head;
-  if (jsrt_active_timers_head != NULL) {
-    jsrt_active_timers_head->prev = timer;
-  }
-  jsrt_active_timers_head = timer;
+static JSRT_Timer** timers_head_of(JSRT_Runtime* rt) {
+  return (JSRT_Timer**)&rt->timers_head;
 }
 
-static void jsrt_timer_registry_remove(JSRT_Timer* timer) {
+static void jsrt_timer_registry_add(JSRT_Runtime* rt, JSRT_Timer* timer) {
+  JSRT_Timer** head = timers_head_of(rt);
+  timer->prev = NULL;
+  timer->next = *head;
+  if (*head != NULL) (*head)->prev = timer;
+  *head = timer;
+}
+
+static void jsrt_timer_registry_remove(JSRT_Runtime* rt, JSRT_Timer* timer) {
+  JSRT_Timer** head = timers_head_of(rt);
   if (timer->prev != NULL) {
     timer->prev->next = timer->next;
   } else {
-    jsrt_active_timers_head = timer->next;
+    *head = timer->next;
   }
   if (timer->next != NULL) {
     timer->next->prev = timer->prev;
@@ -69,28 +70,32 @@ static void jsrt_timer_registry_remove(JSRT_Timer* timer) {
   timer->next = NULL;
 }
 
-static JSRT_Timer* jsrt_timer_registry_find(uint64_t timer_id) {
-  JSRT_Timer* cur = jsrt_active_timers_head;
+static JSRT_Timer* jsrt_timer_registry_find(JSRT_Runtime* rt, uint64_t timer_id) {
+  JSRT_Timer* cur = *timers_head_of(rt);
   while (cur != NULL) {
-    if (cur->timer_id == timer_id) {
-      return cur;
-    }
+    if (cur->timer_id == timer_id) return cur;
     cur = cur->next;
   }
   return NULL;
 }
 
-static JSClassID timer_class_id;
+static __thread JSClassID timer_class_id;
 static void jsrt_timer_finalizer(JSRuntime* rt, JSValue val) {
   JSRT_Timer* timer = JS_GetOpaque(val, timer_class_id);
   if (timer) {
     // Prevent double-free: clear opaque pointer immediately
     JS_SetOpaque(val, NULL);
 
-    // Stop and close the timer handle
-    // The close callback will check if runtime is still valid before freeing JSValues
-    uv_timer_stop(&timer->uv_timer);
+    // Only touch a live handle. During runtime teardown JSRT_RuntimeFree's
+    // uv_walk() may already have closed (and removed from libuv's timer heap)
+    // this handle; calling uv_timer_stop on a closing/closed handle performs
+    // heap_remove on an invalid node -> SIGSEGV (si_addr=0x0). The close
+    // callback still frees the JSValues / allocation.
     if (!uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
+      uv_timer_stop(&timer->uv_timer);
+      /* Remove from the per-runtime id registry so a stray clearTimeout can
+       * no longer find a timer whose opaque was just cleared. */
+      if (timer->rt) jsrt_timer_registry_remove(timer->rt, timer);
       uv_close((uv_handle_t*)&timer->uv_timer, jsrt_timer_close_callback);
     }
   }
@@ -164,7 +169,7 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
   timer->uv_timer.data = timer;
   timer->timeout = (uint64_t)timeout;
   timer->is_interval = is_interval;
-  timer->timer_id = next_timer_id++;  // Assign our own timer ID
+  timer->timer_id = rt->next_timer_id++;  // Per-runtime timer ID
   // Pre-initialize timer_obj/registry links so the uv close callback and the
   // registry stay safe if we have to bail out before the internal Timer object
   // is created (e.g. uv_timer_start failure).
@@ -198,7 +203,7 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
 
   // Register the started timer so clearTimeout/clearInterval can look it up by
   // the integer id returned to JavaScript.
-  jsrt_timer_registry_add(timer);
+  jsrt_timer_registry_add(rt, timer);
 
   // HTML Living Standard: setTimeout/setInterval return an integer timer id.
   // We still create the internal Timer class object (held only by timer_obj) to
@@ -224,6 +229,8 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
 
 static JSValue jsrt_stop_timer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)this_val;
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  if (!rt) return JS_UNDEFINED;
 
   // HTML Living Standard: clearTimeout/clearInterval accept an integer timer
   // id returned by setTimeout/setInterval. Look the timer up by id and cancel
@@ -231,10 +238,10 @@ static JSValue jsrt_stop_timer(JSContext* ctx, JSValueConst this_val, int argc, 
   if (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
     int32_t id = 0;
     if (JS_ToInt32(ctx, &id, argv[0]) == 0 && id > 0) {
-      JSRT_Timer* timer = jsrt_timer_registry_find((uint64_t)id);
+      JSRT_Timer* timer = jsrt_timer_registry_find(rt, (uint64_t)id);
       if (timer != NULL) {
         // Remove from the id registry first so it can no longer be found.
-        jsrt_timer_registry_remove(timer);
+        jsrt_timer_registry_remove(rt, timer);
         // Clear opaque on the internal Timer object so its finalizer becomes a
         // no-op (prevents double-close of the uv handle during cleanup).
         JS_SetOpaque(timer->timer_obj, NULL);
@@ -279,7 +286,7 @@ void jsrt_on_timer_callback(uv_timer_t* uv_timer) {
   if (!timer->is_interval && !uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
     // One-shot timer has fired: remove it from the id registry before freeing
     // so a late clearTimeout(id) cannot find a timer that is already gone.
-    jsrt_timer_registry_remove(timer);
+    jsrt_timer_registry_remove(timer->rt, timer);
     // Clear opaque pointer BEFORE freeing to prevent finalizer from accessing freed memory
     JS_SetOpaque(timer->timer_obj, NULL);
     jsrt_timer_free(timer);

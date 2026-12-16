@@ -8,8 +8,8 @@
 // Uses buffering strategy: accumulate data in update(), sign/verify in final
 //==============================================================================
 
-JSClassID js_node_sign_class_id;
-JSClassID js_node_verify_class_id;
+__thread JSClassID js_node_sign_class_id;
+__thread JSClassID js_node_verify_class_id;
 
 //==============================================================================
 // Sign Class Implementation

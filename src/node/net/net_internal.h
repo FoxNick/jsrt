@@ -8,8 +8,8 @@
 #include "../node_modules.h"
 
 // Class IDs for networking classes
-extern JSClassID js_server_class_id;
-extern JSClassID js_socket_class_id;
+extern __thread JSClassID js_server_class_id;
+extern __thread JSClassID js_socket_class_id;
 
 // Type tags for cleanup callback to distinguish structs
 #define NET_TYPE_SOCKET 0x534F434B  // 'SOCK' in hex

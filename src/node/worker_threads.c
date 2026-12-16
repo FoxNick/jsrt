@@ -86,7 +86,8 @@ typedef struct WorkerState {
   MsgQueue to_worker;          /* parent -> worker messages */
   uv_async_t worker_async;     /* on worker loop; data = this */
   uv_loop_t* worker_loop;      /* set by worker thread */
-  JSContext* worker_ctx;       /* worker thread's (bare) QuickJS context */
+  JSContext* worker_ctx;       /* worker thread's QuickJS context */
+  JSRT_Runtime* full_rt;       /* full Node runtime (NULL if bare fallback) */
   JSValue worker_port;         /* worker thread's parentPort object */
   atomic_bool worker_async_ready;  /* worker-side uv_async initialized (cross-thread) */
   uint64_t thread_id;          /* logical Node-style thread id */
@@ -372,23 +373,29 @@ static int worker_interrupt_handler(JSContext* ctx, void* opaque) {
 static void worker_thread_entry(void* arg) {
   WorkerState* ws = (WorkerState*)arg;
 
-  // Use a bare QuickJS runtime (NOT JSRT_RuntimeNew): the full node runtime
-  // installs process-global state (signal handlers / class-id tables / atom
-  // caches) that cannot be initialized/freed concurrently in a second thread.
-  // A bare runtime is fully thread-isolated and is enough for worker scripts
-  // that do CPU work and exchange messages via parentPort.
-  JSRuntime* jrt = JS_NewRuntime();
-  if (!jrt) { atomic_store(&ws->finished, true); uv_async_send(ws->parent_async); return; }
-  /* turbo engine: bind compat layer to this runtime for class-id/atom setup */
-  extern void jsrt_compat_set_runtime(JSRuntime* rt);
-  jsrt_compat_set_runtime(jrt);
-  JSContext* ctx = JS_NewContext(jrt);
-  if (!ctx) { JS_FreeRuntime(jrt); atomic_store(&ws->finished, true); uv_async_send(ws->parent_async); return; }
+  // Use the full Node runtime so worker scripts get the standard globals
+  // (require, Buffer, process, timers, fetch, ...) — matching Node semantics.
+  // Initialization/teardown of process-global state (signal handlers, class-id
+  // tables, atom caches, protocol registry) is serialized with g_rt_init_mutex;
+  // execution still runs concurrently on each worker's own thread/runtime.
+  // jsrt_compat_rt is thread-local (see quickjs-compat.c) so each thread binds
+  // its own runtime during init.
+  if (!g_rt_init_mutex_ready) {
+    uv_mutex_init(&g_rt_init_mutex);
+    g_rt_init_mutex_ready = 1;
+  }
+  uv_mutex_lock(&g_rt_init_mutex);
+  JSRT_Runtime* wrt = JSRT_RuntimeNew();
+  uv_mutex_unlock(&g_rt_init_mutex);
+  if (!wrt) { atomic_store(&ws->finished, true); uv_async_send(ws->parent_async); return; }
+  ws->full_rt = wrt;
+  JSRuntime* jrt = wrt->rt;
+  JSContext* ctx = wrt->ctx;
   ws->worker_ctx = ctx;
   /* Install the interrupt handler so parent terminate() can abort busy JS. */
   JS_SetInterruptHandler(jrt, worker_interrupt_handler, ws);
 
-  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue global = wrt->global;
 
   // parentPort: postMessage + on/emit (minimal EventEmitter via _events map).
   JSValue port = JS_NewObject(ctx);
@@ -417,36 +424,42 @@ static void worker_thread_entry(void* arg) {
   JS_SetPropertyStr(ctx, console, "log", JS_NewCFunction(ctx, worker_console_log, "log", 1));
   JS_SetPropertyStr(ctx, global, "console", console);
 
-  // Dedicated libuv loop for parent->worker message delivery.
-  uv_loop_t* loop = (uv_loop_t*)malloc(sizeof(uv_loop_t));
-  uv_loop_init(loop);
+  // Use the full runtime's own libuv loop so worker scripts' async operations
+  // (setTimeout, fetch, fs, ...) and parent->worker message delivery share one
+  // loop. This matches txiki.js (worker runs TJS_Run on its own runtime loop).
+  uv_loop_t* loop = wrt->uv_loop;
   ws->worker_loop = loop;
   uv_async_init(loop, &ws->worker_async, worker_async_cb);
   ws->worker_async.data = ws;
-  atomic_store(&ws->worker_async_ready, true);  /* messages queued before this are drained after script eval */
+  atomic_store(&ws->worker_async_ready, true);
 
-  // Evaluate the worker script.
-  JSValue res = JS_Eval(ctx, ws->script, strlen(ws->script), "worker", JS_EVAL_TYPE_GLOBAL);
-  if (JS_IsException(res)) {
-    JSValue ex = JS_GetException(ctx);
-    const char* msg = JS_ToCString(ctx, ex);
-    if (msg) JS_FreeCString(ctx, msg);
-    JS_FreeValue(ctx, ex);
+  // Evaluate the worker script using the full runtime eval path so require()
+  // and CJS modules work. JSRT_RuntimeEval handles module resolution; we then
+  // await its result (microtasks / dynamic import) as a normal script run does.
+  JSRT_EvalResult er = JSRT_RuntimeEval(wrt, "worker", ws->script, strlen(ws->script));
+  if (er.is_error && er.error) {
+    fprintf(stderr, "[worker] script error: %s\n", er.error);
+    fflush(stderr);
   }
-  JS_FreeValue(ctx, res);
+  JSRT_EvalResultFree(&er);
 
   // Deliver messages that the parent queued before/while the script ran (its
   // 'message' listeners are registered by now).
   worker_async_cb(&ws->worker_async);
 
-  // Pump the loop so parent messages posted during startup are delivered.
-  // Stop early if terminate() was requested (atomic, cross-thread).
-  for (int i = 0; i < 16 && !atomic_load(&ws->terminating); i++) uv_run(loop, UV_RUN_NOWAIT);
+  // Run the worker runtime loop until it goes idle or terminate() is requested.
+  // A script with pending timers/network keeps the loop alive; a pure-compute
+  // script drains immediately. The interrupt handler aborts busy JS loops.
+  int guard = 0;
+  while (!atomic_load(&ws->terminating) && guard++ < 100000) {
+    if (uv_run(loop, UV_RUN_NOWAIT) == 0) {
+      // No active handles; check once more then stop.
+      if (uv_run(loop, UV_RUN_NOWAIT) == 0) break;
+    }
+  }
 
   uv_close((uv_handle_t*)&ws->worker_async, NULL);
   uv_run(loop, UV_RUN_NOWAIT);  /* process the close callback */
-  uv_loop_close(loop);
-  free(loop);
 
   atomic_store(&ws->finished, true);
   uv_async_send(ws->parent_async);
@@ -455,11 +468,15 @@ static void worker_thread_entry(void* arg) {
   free(ws->script);
   ws->script = NULL;
 
-  JS_FreeValue(ctx, ws->worker_port);
-  JS_FreeValue(ctx, port);
-  JS_FreeValue(ctx, global);
-  JS_FreeContext(ctx);
-  JS_FreeRuntime(jrt);
+  JS_FreeValue(ctx, ws->worker_port);  /* C-side handle ref */
+  JS_FreeValue(ctx, port);             /* local creation ref (global holds its own dup) */
+  /* global is owned by wrt->global; JSRT_RuntimeFree releases it. */
+  /* Tear down the full runtime under the same lock used for creation: its
+   * teardown touches process-global state (module caches, signal handlers). */
+  uv_mutex_lock(&g_rt_init_mutex);
+  JSRT_RuntimeFree(wrt);
+  uv_mutex_unlock(&g_rt_init_mutex);
+  ws->full_rt = NULL;
 }
 
 /* ---- Worker.postMessage (parent -> worker) ---- */

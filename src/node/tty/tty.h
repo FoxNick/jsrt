@@ -125,8 +125,8 @@ void js_tty_cleanup_global_state(void);
 void js_tty_init_classes(JSContext* ctx);
 
 // Class IDs for TTY streams (extern declarations)
-extern JSClassID js_readstream_class_id;
-extern JSClassID js_writestream_class_id;
+extern __thread JSClassID js_readstream_class_id;
+extern __thread JSClassID js_writestream_class_id;
 
 // Global state
 extern tty_resize_handler_t* resize_handlers;

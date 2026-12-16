@@ -10,7 +10,7 @@
 #include "../util/jsutils.h"
 
 // Forward declare class ID
-JSClassID JSRT_BlobClassID;
+__thread JSClassID JSRT_BlobClassID;
 
 // Blob implementation
 //

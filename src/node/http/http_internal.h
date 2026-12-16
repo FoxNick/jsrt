@@ -77,16 +77,16 @@ extern JSValue JSRT_InitNodeQueryString(JSContext* ctx);
  */
 
 /** @brief Class ID for http.Server objects */
-extern JSClassID js_http_server_class_id;
+extern __thread JSClassID js_http_server_class_id;
 
 /** @brief Class ID for http.IncomingMessage objects */
-extern JSClassID js_http_request_class_id;
+extern __thread JSClassID js_http_request_class_id;
 
 /** @brief Class ID for http.ServerResponse objects */
-extern JSClassID js_http_response_class_id;
+extern __thread JSClassID js_http_response_class_id;
 
 /** @brief Class ID for http.ClientRequest objects */
-extern JSClassID js_http_client_request_class_id;
+extern __thread JSClassID js_http_client_request_class_id;
 
 /** @} */
 

@@ -5,7 +5,7 @@
 // HMAC Class Implementation (Node.js createHmac API)
 //==============================================================================
 
-JSClassID js_node_hmac_class_id;
+__thread JSClassID js_node_hmac_class_id;
 
 static void js_node_hmac_finalizer(JSRuntime* rt, JSValue val) {
   JSNodeHmac* hmac = JS_GetOpaque(val, js_node_hmac_class_id);

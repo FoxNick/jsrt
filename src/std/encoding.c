@@ -536,8 +536,8 @@ static int validate_utf8_sequence(const uint8_t* data, size_t len, const uint8_t
 }
 
 // Forward declare class IDs so they can be used in finalizers
-static JSClassID JSRT_TextEncoderClassID;
-static JSClassID JSRT_TextDecoderClassID;
+static __thread JSClassID JSRT_TextEncoderClassID;
+static __thread JSClassID JSRT_TextDecoderClassID;
 
 // TextEncoder implementation
 typedef struct {

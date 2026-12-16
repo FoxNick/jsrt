@@ -14,9 +14,9 @@
 #include "../util/user_agent.h"
 
 // Forward declare class IDs
-static JSClassID JSRT_HeadersClassID;
-static JSClassID JSRT_RequestClassID;
-static JSClassID JSRT_ResponseClassID;
+static __thread JSClassID JSRT_HeadersClassID;
+static __thread JSClassID JSRT_RequestClassID;
+static __thread JSClassID JSRT_ResponseClassID;
 
 // Headers structure
 typedef struct JSRT_HeaderItem {

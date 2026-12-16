@@ -1,9 +1,9 @@
 #include "url.h"
 
 // Class IDs
-JSClassID JSRT_URLClassID;
-JSClassID JSRT_URLSearchParamsClassID;
-JSClassID JSRT_URLSearchParamsIteratorClassID;
+__thread JSClassID JSRT_URLClassID;
+__thread JSClassID JSRT_URLSearchParamsClassID;
+__thread JSClassID JSRT_URLSearchParamsIteratorClassID;
 
 // Class definitions
 static void JSRT_URLFinalize(JSRuntime* rt, JSValue val) {

@@ -13,8 +13,8 @@
 #include "event.h"
 
 // Forward declare class IDs
-static JSClassID JSRT_AbortControllerClassID;
-static JSClassID JSRT_AbortSignalClassID;
+static __thread JSClassID JSRT_AbortControllerClassID;
+static __thread JSClassID JSRT_AbortSignalClassID;
 
 // Forward declare internal functions
 static void JSRT_AbortSignal_DoAbort(JSContext* ctx, JSValue signal_val, JSValue reason);
@@ -164,7 +164,7 @@ static JSValue JSRT_AbortSignalDispatchEvent(JSContext* ctx, JSValueConst this_v
 
   // Set the event's internal target field to this AbortSignal before dispatching
   if (argc > 0 && !JS_IsUndefined(argv[0])) {
-    extern JSClassID JSRT_EventClassID;
+    extern __thread JSClassID JSRT_EventClassID;
 
     typedef struct {
       char* type;
@@ -528,7 +528,7 @@ static void JSRT_AbortSignal_FireEvent(JSContext* ctx, JSValue signal_val) {
   JS_FreeValue(ctx, event_ctor);
 
   // Set the event's internal target field to this signal
-  extern JSClassID JSRT_EventClassID;  // Declare the class ID from event.c
+  extern __thread JSClassID JSRT_EventClassID;  // Declare the class ID from event.c
 
   // Get the Event structure and set its target field
   typedef struct {

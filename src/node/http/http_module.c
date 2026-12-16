@@ -7,11 +7,11 @@
 #include "http_internal.h"
 
 // Global variables
-JSClassID js_http_server_class_id;
-JSClassID js_http_request_class_id;
-JSClassID js_http_response_class_id;
-JSClassID js_http_client_request_class_id;
-JSClassID js_http_agent_class_id;
+__thread JSClassID js_http_server_class_id;
+__thread JSClassID js_http_request_class_id;
+__thread JSClassID js_http_response_class_id;
+__thread JSClassID js_http_client_request_class_id;
+__thread JSClassID js_http_agent_class_id;
 
 // Helper function to add EventEmitter methods and proper inheritance
 void setup_event_emitter_inheritance(JSContext* ctx, JSValue obj) {

@@ -8,7 +8,7 @@
 #include "../node_modules.h"
 
 // Class ID for Socket
-extern JSClassID js_dgram_socket_class_id;
+extern __thread JSClassID js_dgram_socket_class_id;
 
 // Type tag for cleanup callback identification (same pattern as net module)
 #define DGRAM_TYPE_SOCKET 0x44475241  // 'DGRA' in hex

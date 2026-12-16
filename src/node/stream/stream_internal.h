@@ -7,12 +7,12 @@
 #include <stdlib.h>
 
 // Forward declare class IDs (defined in stream.c)
-extern JSClassID js_stream_class_id;
-extern JSClassID js_readable_class_id;
-extern JSClassID js_writable_class_id;
-extern JSClassID js_duplex_class_id;
-extern JSClassID js_transform_class_id;
-extern JSClassID js_passthrough_class_id;
+extern __thread JSClassID js_stream_class_id;
+extern __thread JSClassID js_readable_class_id;
+extern __thread JSClassID js_writable_class_id;
+extern __thread JSClassID js_duplex_class_id;
+extern __thread JSClassID js_transform_class_id;
+extern __thread JSClassID js_passthrough_class_id;
 
 // Stream options structure
 typedef struct {

@@ -33,7 +33,7 @@ typedef struct {
   bool is_utf8;              // true when the active encoding is the UTF-8 family
 } StringDecoder;
 
-static JSClassID js_string_decoder_class_id;
+static __thread JSClassID js_string_decoder_class_id;
 
 static void js_string_decoder_finalizer(JSRuntime* rt, JSValue val);
 static void jsrt_string_decoder_init_classes(JSContext* ctx);

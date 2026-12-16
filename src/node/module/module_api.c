@@ -19,7 +19,7 @@
 #include "sourcemap.h"
 
 // Module class ID for opaque data
-static JSClassID jsrt_module_class_id;
+static __thread JSClassID jsrt_module_class_id;
 
 // Forward declarations
 static void jsrt_module_finalizer(JSRuntime* rt, JSValue val);

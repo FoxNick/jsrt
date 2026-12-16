@@ -33,12 +33,12 @@
 static M3Result qjs_wasm_js_error = "JS error was thrown";
 
 /* --- Class IDs --- */
-static JSClassID js_wasm_memory_class_id;
-static JSClassID js_wasm_table_class_id;
-static JSClassID js_wasm_func_class_id;
-static JSClassID js_wasm_module_class_id;
-static JSClassID js_wasm_global_class_id;
-static JSClassID js_wasm_instance_class_id;
+static __thread JSClassID js_wasm_memory_class_id;
+static __thread JSClassID js_wasm_table_class_id;
+static __thread JSClassID js_wasm_func_class_id;
+static __thread JSClassID js_wasm_module_class_id;
+static __thread JSClassID js_wasm_global_class_id;
+static __thread JSClassID js_wasm_instance_class_id;
 
 /* --- Type conversion helpers --- */
 

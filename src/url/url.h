@@ -12,12 +12,12 @@
 #include "../util/debug.h"
 
 // Forward declare class IDs
-extern JSClassID JSRT_URLClassID;
-extern JSClassID JSRT_URLSearchParamsClassID;
-extern JSClassID JSRT_URLSearchParamsIteratorClassID;
+extern __thread JSClassID JSRT_URLClassID;
+extern __thread JSClassID JSRT_URLSearchParamsClassID;
+extern __thread JSClassID JSRT_URLSearchParamsIteratorClassID;
 
 // External class ID from formdata.c
-extern JSClassID JSRT_FormDataClassID;
+extern __thread JSClassID JSRT_FormDataClassID;
 
 // Forward declare structures
 struct JSRT_URL;
