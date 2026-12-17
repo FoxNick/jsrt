@@ -31,6 +31,15 @@ typedef struct {
   bool completer;
 } ReadlineInterface;
 
+/* Dedicated JS class for ReadlineInterface objects. The old code used a
+ * hardcoded class id of 1 (never registered) for JS_NewObjectClass / SetOpaque /
+ * GetOpaque, so the engine invoked whichever class happened to own id 1 — an
+ * unrelated type — during GC finalization, dereferencing our ReadlineInterface
+ * as that other type and crashing in js_hybrid_free_object_root. Register a real
+ * per-runtime class (TLS id, matching the project convention) with a matching
+ * finalizer and gc_mark. */
+__thread JSClassID readline_class_id = 0;
+
 // Readline constructor
 static JSValue js_readline_createInterface(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue options = JS_UNDEFINED;
@@ -69,7 +78,7 @@ static JSValue js_readline_createInterface(JSContext* ctx, JSValueConst this_val
     JS_FreeValue(ctx, completer);
   }
 
-  JSValue obj = JS_NewObjectClass(ctx, 1);
+  JSValue obj = JS_NewObjectClass(ctx, readline_class_id);
   if (JS_IsException(obj)) {
     if (!JS_IsUndefined(rl->input))
       JS_FreeValue(ctx, rl->input);
@@ -113,18 +122,35 @@ static JSValue js_readline_createInterface(JSContext* ctx, JSValueConst this_val
   return obj;
 }
 
-// Readline interface finalizer
+// Readline interface finalizer / gc_mark. The JSValues held inside the opaque
+// are invisible to GC unless marked, and must be explicitly freed here.
 static void js_readline_finalizer(JSRuntime* rt, JSValue val) {
-  ReadlineInterface* rl = JS_GetOpaque(val, 1);
-  if (rl) {
-    // Note: We don't free JS values here as they'll be handled by GC
-    js_free_rt(rt, rl);
-  }
+  ReadlineInterface* rl = JS_GetOpaque(val, readline_class_id);
+  if (!rl) return;
+  JS_SetOpaque(val, NULL);  /* prevent re-entry */
+  JS_FreeValueRT(rt, rl->input);
+  JS_FreeValueRT(rt, rl->output);
+  JS_FreeValueRT(rt, rl->terminal);
+  JS_FreeValueRT(rt, rl->history);
+  js_free_rt(rt, rl);
 }
+static void js_readline_mark(JSRuntime* rt, JSValue val, JS_MarkFunc* mark_func) {
+  ReadlineInterface* rl = JS_GetOpaque(val, readline_class_id);
+  if (!rl) return;
+  JS_MarkValue(rt, rl->input, mark_func);
+  JS_MarkValue(rt, rl->output, mark_func);
+  JS_MarkValue(rt, rl->terminal, mark_func);
+  JS_MarkValue(rt, rl->history, mark_func);
+}
+static JSClassDef js_readline_class_def = {
+  "ReadlineInterface",
+  .finalizer = js_readline_finalizer,
+  .gc_mark = js_readline_mark,
+};
 
 // Close readline interface
 static JSValue js_readline_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  ReadlineInterface* rl = JS_GetOpaque(this_val, 1);
+  ReadlineInterface* rl = JS_GetOpaque(this_val, readline_class_id);
   if (!rl) {
     return JS_ThrowTypeError(ctx, "Invalid ReadlineInterface object");
   }
@@ -159,7 +185,7 @@ static JSValue js_readline_prompt(JSContext* ctx, JSValueConst this_val, int arg
     preserve_cursor = argv[1];
   }
 
-  ReadlineInterface* rl = JS_GetOpaque(this_val, 1);
+  ReadlineInterface* rl = JS_GetOpaque(this_val, readline_class_id);
   if (!rl) {
     return JS_ThrowTypeError(ctx, "Invalid ReadlineInterface object");
   }
@@ -200,7 +226,7 @@ static JSValue js_readline_question(JSContext* ctx, JSValueConst this_val, int a
     return JS_ThrowTypeError(ctx, "question() requires a callback function");
   }
 
-  ReadlineInterface* rl = JS_GetOpaque(this_val, 1);
+  ReadlineInterface* rl = JS_GetOpaque(this_val, readline_class_id);
   if (!rl) {
     return JS_ThrowTypeError(ctx, "Invalid ReadlineInterface object");
   }
@@ -228,7 +254,7 @@ static JSValue js_readline_question(JSContext* ctx, JSValueConst this_val, int a
 
 // Pause input
 static JSValue js_readline_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  ReadlineInterface* rl = JS_GetOpaque(this_val, 1);
+  ReadlineInterface* rl = JS_GetOpaque(this_val, readline_class_id);
   if (!rl) {
     return JS_ThrowTypeError(ctx, "Invalid ReadlineInterface object");
   }
@@ -239,7 +265,7 @@ static JSValue js_readline_pause(JSContext* ctx, JSValueConst this_val, int argc
 
 // Resume input
 static JSValue js_readline_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  ReadlineInterface* rl = JS_GetOpaque(this_val, 1);
+  ReadlineInterface* rl = JS_GetOpaque(this_val, readline_class_id);
   if (!rl) {
     return JS_ThrowTypeError(ctx, "Invalid ReadlineInterface object");
   }
@@ -259,7 +285,7 @@ static JSValue js_readline_addHistory(JSContext* ctx, JSValueConst this_val, int
     return JS_UNDEFINED;
   }
 
-  ReadlineInterface* rl = JS_GetOpaque(this_val, 1);
+  ReadlineInterface* rl = JS_GetOpaque(this_val, readline_class_id);
   if (!rl) {
     return JS_ThrowTypeError(ctx, "Invalid ReadlineInterface object");
   }
@@ -320,23 +346,22 @@ static JSValue js_readline_emitKeypressEvents(JSContext* ctx, JSValueConst this_
 
 // Readline module initialization (CommonJS)
 JSValue JSRT_InitNodeReadline(JSContext* ctx) {
+  /* Register the dedicated class once per runtime (TLS id). */
+  if (readline_class_id == 0) {
+    JS_NewClassID(&readline_class_id);
+    JS_NewClass(JS_GetRuntime(ctx), readline_class_id, &js_readline_class_def);
+  }
   JSValue readline_obj = JS_NewObject(ctx);
 
-  // Interface constructor
-  JSValue ctor = JS_NewCFunction(ctx, js_readline_createInterface, "createInterface", 1);
-  JS_SetPropertyStr(ctx, readline_obj, "createInterface", ctor);
-
-  // Interface prototype methods
-  JSValue proto = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, proto, "close", JS_NewCFunction(ctx, js_readline_close, "close", 0));
-  JS_SetPropertyStr(ctx, proto, "prompt", JS_NewCFunction(ctx, js_readline_prompt, "prompt", 2));
-  JS_SetPropertyStr(ctx, proto, "question", JS_NewCFunction(ctx, js_readline_question, "question", 2));
-  JS_SetPropertyStr(ctx, proto, "pause", JS_NewCFunction(ctx, js_readline_pause, "pause", 0));
-  JS_SetPropertyStr(ctx, proto, "resume", JS_NewCFunction(ctx, js_readline_resume, "resume", 0));
-  JS_SetPropertyStr(ctx, proto, "addHistory", JS_NewCFunction(ctx, js_readline_addHistory, "addHistory", 1));
-
-  // Set prototype on constructor
-  JS_SetPropertyStr(ctx, ctor, "prototype", proto);
+  // Interface factory. createInterface() is a plain factory function (not a
+  // `new` constructor): it installs close/prompt/question/pause/resume/addHistory
+  // directly on each instance. Do NOT attach a "prototype" property to a plain
+  // JS_NewCFunction object — turbo's hybrid GC crashes at runtime teardown when
+  // a non-constructor C function carries one (this was a reproducible SIGSEGV
+  // in js_hybrid_free_object_root). Only true JS_CFUNC_constructor functions
+  // may have a prototype.
+  JS_SetPropertyStr(ctx, readline_obj, "createInterface",
+                    JS_NewCFunction(ctx, js_readline_createInterface, "createInterface", 1));
 
   // Module-level functions
   JS_SetPropertyStr(ctx, readline_obj, "createCompleter",
@@ -349,7 +374,6 @@ JSValue JSRT_InitNodeReadline(JSContext* ctx) {
   JS_SetPropertyStr(ctx, readline_obj, "emitKeypressEvents",
                     JS_NewCFunction(ctx, js_readline_emitKeypressEvents, "emitKeypressEvents", 1));
 
-  JS_FreeValue(ctx, proto);
   return readline_obj;
 }
 
