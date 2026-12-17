@@ -354,8 +354,18 @@ JSValue js_fs_read_file(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     JS_FreeCString(ctx, path);
     return JS_UNDEFINED;
   }
+  if (size > 2147483647L) {  // 2 GiB cap: avoid huge/overflowing malloc
+    fclose(file);
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "EFBIG"));
+    JSValue callback_args[] = {error, JS_UNDEFINED};
+    JS_Call(ctx, argv[1], JS_UNDEFINED, 2, callback_args);
+    JS_FreeValue(ctx, error);
+    JS_FreeCString(ctx, path);
+    return JS_UNDEFINED;
+  }
 
-  char* buffer = malloc(size + 1);
+  char* buffer = malloc((size_t)size + 1);
   if (!buffer) {
     fclose(file);
     JSValue error = JS_NewError(ctx);

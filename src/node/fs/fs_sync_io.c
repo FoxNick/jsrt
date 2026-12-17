@@ -35,9 +35,21 @@ JSValue js_fs_read_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JS
     JS_FreeCString(ctx, path);
     return JS_Throw(ctx, error);
   }
+  /* Guard against a corrupted/huge ftell result overflowing size+1 and
+   * triggering a giant malloc (ASan allocation-size-too-big / OOM abort).
+   * Cap at 2 GiB, well above any file this embedder reasonably reads; larger
+   * files get a clean EFBIG error instead of a crash. */
+  if (size > 2147483647L) {
+    fclose(file);
+    JS_FreeCString(ctx, path);
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "file too large"));
+    JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "EFBIG"));
+    return JS_Throw(ctx, error);
+  }
 
   // Read file content
-  char* buffer = malloc(size + 1);
+  char* buffer = malloc((size_t)size + 1);
   if (!buffer) {
     fclose(file);
     JS_FreeCString(ctx, path);

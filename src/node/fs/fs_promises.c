@@ -1054,6 +1054,16 @@ static void filehandle_readfile_fstat_cb(uv_fs_t* req) {
     return;
   }
 
+  // Reject absurd sizes (corrupt stat / >2GiB) before a giant malloc.
+  if (file_size > 2147483647u) {
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "EFBIG"));
+    JSValue ret = JS_Call(ctx, work->reject, JS_UNDEFINED, 1, &error);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, error);
+    fs_promise_work_free(work);
+    return;
+  }
   // Allocate buffer
   work->buffer = malloc(file_size);
   if (!work->buffer) {

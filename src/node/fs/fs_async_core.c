@@ -84,6 +84,19 @@ static void readfile_fstat_cb(uv_fs_t* req) {
   uv_stat_t* statbuf = uv_fs_get_statbuf(req);
   size_t file_size = (size_t)statbuf->st_size;
 
+  // Reject absurd sizes (corrupt stat / >2GiB) before a giant malloc.
+  if (file_size > 2147483647u) {
+    JSValue args[1];
+    JSValue error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "EFBIG"));
+    args[0] = error;
+    JSValue ret = JS_Call(ctx, work->callback, JS_UNDEFINED, 1, args);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, error);
+    fs_async_work_free(work);
+    return;
+  }
+
   // Allocate buffer for file data
   work->buffer = malloc(file_size + 1);  // +1 for null terminator (text files)
   work->buffer_size = file_size;
