@@ -1376,9 +1376,10 @@ class UnifiedBenchAndChartTests(unittest.TestCase):
             )
             self.assertEqual(res3.returncode, 0, res3.stderr)
             notes_text = notes_out.read_text(encoding="utf-8")
-            self.assertIn("v0.18.0-turbo.2", notes_text)
+            self.assertIn("v0.18.0-turbo.3", notes_text)
             self.assertIn("d7215b0ad3fc2c562e8317fd9bca058fd4863804", notes_text)
             self.assertIn("QJS_SetGCScheduler", notes_text)
+            self.assertIn("QJS_WriteLazyBytecodeEntries", notes_text)
 
         dbg_wf = (repo_root / ".github" / "workflows" / "debugger.yml").read_text(encoding="utf-8")
         self.assertIn("wasm32-wasi-debugger:", dbg_wf)
@@ -1808,7 +1809,11 @@ class DockerBenchEnvTests(unittest.TestCase):
         qjs_cfg_in = (repo_root / "vm/cmake/common/qjsConfig.cmake.in").read_text(encoding="utf-8")
         self.assertIn("find_dependency(Threads)", qjs_cfg_in)
         self.assertIn("qjsTargets.cmake", qjs_cfg_in)
-        self.assertIn("-c -o /work/app.c /work/app.js", readme)
+        self.assertIn("-o /work/app.c /work/app.js", readme)
+        self.assertNotIn("-c -o /work/app.c", readme)
+        dockerfile_text = (repo_root / "vm/docker/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("-o /work/app.c /work/app.js", dockerfile_text)
+        self.assertNotIn("-c -o /work/app.c", dockerfile_text)
         cmake_bin = shutil.which("cmake")
         if cmake_bin:
             with tempfile.TemporaryDirectory() as tmp:
@@ -1837,7 +1842,7 @@ class DockerBenchEnvTests(unittest.TestCase):
         self.assertIn("trusted, integrity-verified writer", prod_doc)
         self.assertIn("verify bytecode origin", prod_doc)
         self.assertIn("qjs_lre_compile_cached", prod_doc)
-        self.assertIn("v0.18.0-turbo.2", prod_doc)
+        self.assertIn("v0.18.0-turbo.3", prod_doc)
 
         bs_path = bench_dir / "bootstrap.py"
         spec = importlib.util.spec_from_file_location("qjs_bench_bootstrap", bs_path)
@@ -2398,7 +2403,7 @@ class DockerBenchEnvTests(unittest.TestCase):
 
         # P2-01 in InterpreterTests.cmake: negative ASan traps must pass --expect-nonzero.
         self.assertIn("--expect-nonzero", tests_cmake)
-        self.assertIn("FUZZ_GC_GRAPH_OK runs=131 curated_steps=18", tests_cmake)
+        self.assertIn("FUZZ_GC_GRAPH_OK runs=132 curated_steps=24", tests_cmake)
 
         # P1 WASI UBSan-trap pinned subset manifest must exist, point to 14 real files with
         # matching pinned SHA-256 digests, reject mismatched build identity (PORTABLE / UBSan OFF),

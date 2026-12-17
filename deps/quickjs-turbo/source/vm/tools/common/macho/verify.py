@@ -37,6 +37,10 @@ FAST_OPT_LEAVES = (
     "JS_FastDefinePrivateField",
     "JS_FastGetArrayElStrObj",
     "JS_FastPutArrayElStrObj",
+    "JS_FastDefineArrayElStrObj",
+    "JS_FastRest",
+    "JS_FastAppend",
+    "JS_FastApply",
 )
 
 FDE_BLOCK_RE = re.compile(
@@ -389,6 +393,19 @@ def verify_compact_unwind_entry(
                 f"inside DWARF function {sym_name} [{hex(addr)}..{hex(end_addr)})"
             )
     return encoding, (fde_offset, fde_lo, fde_hi)
+
+
+def is_cmake_option_on(build, option):
+    prefix = f"{option}:"
+    for directory in (Path(build), *Path(build).parents):
+        cache = directory / "CMakeCache.txt"
+        if cache.is_file():
+            for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith(prefix):
+                    _, _, val = line.partition("=")
+                    return val.strip().upper() in {"1", "ON", "TRUE", "YES", "Y"}
+            return False
+    return False
 
 
 def collect_git_metadata(source, git_root):

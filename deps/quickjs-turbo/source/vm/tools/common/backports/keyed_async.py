@@ -388,7 +388,7 @@ def value_fast_paths(text):
     text = replace_exact_lines(
         text,
         "    void *libc_opaque;\n    JSRuntimeFinalizerState *finalizers;\n};",
-        "    void *libc_opaque;\n    JSRuntimeFinalizerState *finalizers; uint8_t fast_pool_ok; struct QJSFastValuePools *fast_pools; struct QJSSharedSource *shared_source_list, *shared_source_root; const char *compile_input_start, *compile_input_end, *compile_source_base; struct QJSSharedSource *compile_source_owner;\n}; typedef struct QJSFastValuePools { struct JSBigInt *bigint_pool[19][8]; uint8_t bigint_count[19]; JSString *small_int_strings[90]; JSString *ascii_chars[128]; void *job2_pool[16]; uint8_t job2_count; void *promise_data_pool[16]; uint8_t promise_data_count; void *reaction_pool[16]; uint8_t reaction_count; JSShape *iter_result_shape; } QJSFastValuePools;",
+        "    void *libc_opaque;\n    JSRuntimeFinalizerState *finalizers; uint8_t fast_pool_ok; uint8_t default_libc_alloc; struct QJSFastValuePools *fast_pools; struct QJSSharedSource *shared_source_list, *shared_source_root; const char *compile_input_start, *compile_input_end, *compile_source_base; struct QJSSharedSource *compile_source_owner;\n}; extern int qjs_turbo_default_fast_value_pools(void); typedef struct QJSFastValuePools { struct JSBigInt *bigint_pool[19][8]; uint8_t bigint_count[19]; JSString *small_int_strings[90]; JSString *ascii_chars[128]; void *job2_pool[16]; uint8_t job2_count; void *promise_data_pool[16]; uint8_t promise_data_count; void *reaction_pool[16]; uint8_t reaction_count; JSShape *iter_result_shape; JSShape *dyn_trans_shapes[256]; uint32_t dyn_trans_cursor; } QJSFastValuePools;",
     )
     text = replace_exact_lines(
         text,
@@ -415,15 +415,49 @@ def value_fast_paths(text):
     )
     text = replace_exact_lines(
         text,
+        "    JS_REF_COUNT(ctx) = 1;\n    add_gc_object(rt, &ctx->header, JS_GC_OBJ_TYPE_JS_CONTEXT);",
+        "    JS_REF_COUNT(ctx) = 1; ctx->ext_ref_count = 1;\n    add_gc_object(rt, &ctx->header, JS_GC_OBJ_TYPE_JS_CONTEXT);",
+    )
+    text = replace_exact_lines(
+        text,
+        "JSContext *JS_DupContext(JSContext *ctx)\n{\n    JS_REF_COUNT(ctx)++;\n    return ctx;\n}",
+        "static void qjs_evict_context_fast_shapes(JSRuntime *rt, JSContext *ctx); JSContext *JS_DupContext(JSContext *ctx)\n{\n    JS_REF_COUNT(ctx)++; ctx->ext_ref_count++;\n    return ctx;\n}",
+    )
+    text = replace_exact_lines(
+        text,
+        "void JS_FreeContext(JSContext *ctx)\n{\n    JSRuntime *rt = ctx->rt;\n    int i;\n\n    if (--JS_REF_COUNT(ctx) > 0)",
+        "void JS_FreeContext(JSContext *ctx)\n{\n    JSRuntime *rt = ctx->rt;\n    int i;\n    if (ctx->ext_ref_count > 1) { ctx->ext_ref_count--; JS_REF_COUNT(ctx)--; return; } if (ctx->ext_ref_count == 1) { ctx->ext_ref_count = 0; qjs_evict_context_fast_shapes(rt, ctx); }\n    if (--JS_REF_COUNT(ctx) > 0)",
+    )
+    text = replace_exact_lines(
+        text,
+        "    js_free_rt(ctx->rt, ctx);\n}\n\nJSRuntime *JS_GetRuntime(JSContext *ctx)\n{\n    return ctx->rt;\n}",
+        "    js_free_rt(ctx->rt, ctx);\n}\n"
+        "static inline JSContext *qjs_dup_context_internal(JSContext *ctx) { JS_REF_COUNT(ctx)++; return ctx; } static void qjs_free_context_internal(JSContext *ctx) { if (--JS_REF_COUNT(ctx) == 0) { JS_REF_COUNT(ctx) = 1; JS_FreeContext(ctx); } } JSRuntime *JS_GetRuntime(JSContext *ctx) { return ctx->rt; }\n"
+        "#define JS_DupContext(ctx) qjs_dup_context_internal(ctx)\n"
+        "#define JS_FreeContext(ctx) qjs_free_context_internal(ctx)\n"
+        "\n",
+    )
+    text = replace_exact_lines(
+        text,
+        "    JS_FreeValue(ctx, val);\n    JS_FreeContext(ctx);\n    JS_FreeRuntime(rt);",
+        "    JS_FreeValue(ctx, val);\n    (JS_FreeContext)(ctx);\n    JS_FreeRuntime(rt);",
+    )
+    text = replace_exact_lines(
+        text,
+        "    rt->current_exception = JS_UNINITIALIZED;\n\n    return rt;",
+        "    rt->current_exception = JS_UNINITIALIZED;\n    if (qjs_turbo_default_fast_value_pools() == 1) rt->fast_pool_ok = 1;\n    return rt;",
+    )
+    text = replace_exact_lines(
+        text,
         "JSRuntime *JS_NewRuntime(void)\n{\n    return JS_NewRuntime2(&def_malloc_funcs, NULL);\n}",
-        "JSRuntime *JS_NewRuntime(void)\n{\n    JSRuntime *rt = JS_NewRuntime2(&def_malloc_funcs, NULL); if (rt) rt->fast_pool_ok = 1; return rt;\n}",
+        "JSRuntime *JS_NewRuntime(void)\n{\n    JSRuntime *rt = JS_NewRuntime2(&def_malloc_funcs, NULL); if (rt) { rt->default_libc_alloc = 1; rt->fast_pool_ok = (qjs_turbo_default_fast_value_pools() == 0) ? 0 : 1; } return rt;\n}",
     )
     text = replace_exact_lines(
         text,
         "/* return < 0 if exception, 0 if no job pending, 1 if a job was\n"
         "   executed successfully. the context of the job is stored in '*pctx' */\n"
         "int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)",
-        "static JSValue js_async_func_fast_resume_job(JSContext *, int, JSValueConst *); static void qjs_runtime_drain_fast_pools(JSRuntime *rt);\n"
+        "static JSValue js_async_func_fast_resume_job(JSContext *, int, JSValueConst *); static void qjs_runtime_drain_fast_pools(JSRuntime *rt); static void qjs_clear_dyn_trans_shapes(JSRuntime *rt); static void qjs_clear_fast_shape_caches(JSRuntime *rt);\n"
         "static inline JSJobEntry *qjs_job2_alloc_fast(JSContext *ctx) { QJSFastValuePools *fp = ctx->rt->fast_pools; if (likely(fp && fp->job2_count)) return (JSJobEntry *)fp->job2_pool[--fp->job2_count]; return js_malloc(ctx, sizeof(JSJobEntry) + 2 * sizeof(JSValue)); }\n"
         "int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)",
     )
@@ -468,12 +502,17 @@ def value_fast_paths(text):
         "    assert(class_id < ctx->rt->class_count);",
         "void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)\n"
         "{\n"
-        "    assert(class_id < ctx->rt->class_count); if (unlikely(class_id == JS_CLASS_OBJECT && ctx->rt->fast_pools && ctx->rt->fast_pools->iter_result_shape)) { JSShape *_ish = ctx->rt->fast_pools->iter_result_shape; ctx->rt->fast_pools->iter_result_shape = NULL; js_free_shape(ctx->rt, _ish); }",
+        "    assert(class_id < ctx->rt->class_count); if (unlikely(class_id == JS_CLASS_OBJECT && ctx->rt->fast_pools)) { if (ctx->rt->fast_pools->iter_result_shape) { JSShape *_ish = ctx->rt->fast_pools->iter_result_shape; ctx->rt->fast_pools->iter_result_shape = NULL; js_free_shape(ctx->rt, _ish); } qjs_clear_dyn_trans_shapes(ctx->rt); }",
     )
     text = replace_exact_lines(
         text,
         "    js_free_modules(ctx, JS_FREE_MODULE_ALL);",
-        "    js_free_modules(ctx, JS_FREE_MODULE_ALL); if (rt->fast_pools && rt->fast_pools->iter_result_shape) { JSShape *_ish = rt->fast_pools->iter_result_shape; rt->fast_pools->iter_result_shape = NULL; js_free_shape(rt, _ish); }",
+        "    js_free_modules(ctx, JS_FREE_MODULE_ALL); qjs_clear_fast_shape_caches(rt);",
+    )
+    text = replace_exact_lines(
+        text,
+        "static void gc_decref(JSRuntime *rt)\n{\n    struct list_head *el, *el1;\n    JSGCObjectHeader *p;\n\n    init_list_head(&rt->tmp_obj_list);",
+        "static void gc_decref(JSRuntime *rt)\n{\n    struct list_head *el, *el1;\n    JSGCObjectHeader *p;\n    qjs_clear_fast_shape_caches(rt);\n    init_list_head(&rt->tmp_obj_list);",
     )
     text = replace_exact_lines(
         text,
@@ -1020,7 +1059,20 @@ def shared_source_and_compile_trim(text):
     text = replace_exact_lines(
         text,
         "    memory_used_count++;\n    js_func_size += b->source_len + 1;",
-        "    if (b->source && !js_shared_source_find(b->realm ? b->realm->rt : NULL, b->source)) { memory_used_count++; js_func_size += b->source_len + 1; }",
+        "    if (b->source && !js_source_is_immutable(b->realm ? b->realm->rt : NULL, b->source) && !js_shared_source_find(b->realm ? b->realm->rt : NULL, b->source)) { memory_used_count++; js_func_size += b->source_len + 1; }",
+    )
+    text = replace_exact_lines(
+        text,
+        "    if (b->pc2line_len) {\n"
+        "        memory_used_count++;\n"
+        "        hp->js_func_pc2line_count += 1;\n"
+        "        hp->js_func_pc2line_size += b->pc2line_len;\n"
+        "    }",
+        "    qjs_lazy_account_bytecode_memory(b, &memory_used_count, &js_func_size);\n"
+        "    if (b->pc2line_len && !qjs_lazy_pc2line_is_borrowed(b)) {\n"
+        "        if (b->pc2line_buf && b->byte_code_buf && b->pc2line_buf + b->pc2line_len == b->byte_code_buf) memory_used_count--;\n"
+        "        hp->js_func_pc2line_count += 1;\n"
+        "        hp->js_func_pc2line_size += b->pc2line_len; }",
     )
     text = replace_exact_lines(
         text,
@@ -1157,7 +1209,7 @@ def shared_source_and_compile_trim(text):
     text = replace_exact_lines(
         text,
         "\nstatic JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)",
-        "static int js_func_materialize_source(JSContext *ctx, JSFunctionDef *fd) { JSRuntime *rt = ctx->rt; if (!fd->source || !js_source_is_borrowed(rt, fd->source)) return 0; const char *raw = fd->source; size_t len = (size_t)fd->source_len; if (rt->compile_source_owner && rt->compile_source_owner->ref_count < UINT32_MAX) { uintptr_t ur = (uintptr_t)raw, ub = (uintptr_t)rt->compile_source_base; if (ur >= ub && (ur - ub) + len <= (size_t)rt->compile_source_owner->len && !(list_empty(&fd->child_list) && len <= 64 && rt->compile_source_owner->len >= 1024)) { QJSSharedSource *sh = rt->compile_source_owner; sh->ref_count++; sh->live_bytes += (uint64_t)len + 1u; fd->source = sh->buf + (ur - ub); return 0; } } if (!list_empty(&fd->child_list) && len >= 512 && len <= UINT32_MAX) { QJSSharedSource *sh = js_shared_source_create(ctx, raw, len); if (!sh) return -1; fd->source = sh->buf; rt->compile_source_owner = sh; rt->compile_source_base = raw; return 0; } char *copy = js_strndup(ctx, raw, len); if (!copy) return -1; fd->source = copy; return 0; }\n"
+        "static int js_func_materialize_source(JSContext *ctx, JSFunctionDef *fd) { JSRuntime *rt = ctx->rt; if (!fd->source || js_source_is_active_immutable(rt, fd->source) || !js_source_is_borrowed(rt, fd->source)) return 0; const char *raw = fd->source; size_t len = (size_t)fd->source_len; if (rt->compile_source_owner && rt->compile_source_owner->ref_count < UINT32_MAX) { uintptr_t ur = (uintptr_t)raw, ub = (uintptr_t)rt->compile_source_base; if (ur >= ub && (ur - ub) + len <= (size_t)rt->compile_source_owner->len && !(list_empty(&fd->child_list) && len <= 64 && rt->compile_source_owner->len >= 1024)) { QJSSharedSource *sh = rt->compile_source_owner; sh->ref_count++; sh->live_bytes += (uint64_t)len + 1u; fd->source = sh->buf + (ur - ub); return 0; } } if (!list_empty(&fd->child_list) && len >= 512 && len <= UINT32_MAX) { QJSSharedSource *sh = js_shared_source_create(ctx, raw, len); if (!sh) return -1; fd->source = sh->buf; rt->compile_source_owner = sh; rt->compile_source_base = raw; return 0; } char *copy = js_strndup(ctx, raw, len); if (!copy) return -1; fd->source = copy; return 0; }\n"
         "static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)",
     )
     text = replace_exact_lines(
@@ -1189,8 +1241,24 @@ def shared_source_and_compile_trim(text):
     )
     text = replace_exact_lines(
         text,
-        "    js_free_rt(rt, b->source);",
-        "    js_func_free_source(rt, b->source, (size_t)b->source_len);",
+        "    byte_code_offset = function_size;\n    function_size += fd->byte_code.size;",
+        "    if ((size_t)fd->pc2line.size + 3u > (size_t)INT32_MAX - (size_t)function_size || (size_t)fd->byte_code.size > (size_t)INT32_MAX - (size_t)(((size_t)function_size + (size_t)fd->pc2line.size + 3u) & ~(size_t)3u)) { JS_ThrowOutOfMemory(ctx); goto fail; } byte_code_offset = (function_size + (int)fd->pc2line.size + 3) & ~3;\n    function_size = byte_code_offset + fd->byte_code.size;",
+    )
+    text = replace_exact_lines(
+        text,
+        "    b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);\n"
+        "    if (!b->pc2line_buf)\n"
+        "        b->pc2line_buf = fd->pc2line.buf;\n"
+        "    b->pc2line_len = fd->pc2line.size;",
+        "    b->pc2line_len = fd->pc2line.size;\n"
+        "    if (fd->pc2line.size > 0) {\n"
+        "        b->pc2line_buf = b->byte_code_buf - fd->pc2line.size;\n"
+        "        memcpy(b->pc2line_buf, fd->pc2line.buf, fd->pc2line.size); } js_free(ctx, fd->pc2line.buf); fd->pc2line.buf = NULL;",
+    )
+    text = replace_exact_lines(
+        text,
+        "    js_free_rt(rt, b->pc2line_buf);\n    js_free_rt(rt, b->source);",
+        "    if (b->pc2line_buf && !(b->byte_code_buf && b->pc2line_buf + b->pc2line_len == b->byte_code_buf)) js_free_rt(rt, b->pc2line_buf);\n    js_func_free_source(rt, b->source, (size_t)b->source_len);",
     )
     text = replace_exact_lines(
         text,
@@ -1224,7 +1292,7 @@ def shared_source_and_compile_trim(text):
         "    }",
         "    ctx->rt->compile_input_start = _prev_is; ctx->rt->compile_input_end = _prev_ie;\n"
         "#if defined(__GLIBC__)\n"
-        "    if (unlikely(input_len >= 65536 && ctx->rt->fast_pool_ok && ctx->rt->malloc_state.malloc_size >= _prev_ms + 65536)) { extern int malloc_trim(size_t); malloc_trim(0); }\n"
+        "    if (unlikely(input_len >= 65536 && ctx->rt->default_libc_alloc && ctx->rt->malloc_state.malloc_size >= _prev_ms + 65536)) { extern int malloc_trim(size_t); malloc_trim(0); }\n"
         "#endif\n"
         "    if (m) { m->func_obj = fun_obj; if (js_resolve_module(ctx, m) < 0) goto fail1; fun_obj = JS_NewModuleValue(ctx, m); }",
     )

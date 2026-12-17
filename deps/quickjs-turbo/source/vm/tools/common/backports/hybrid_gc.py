@@ -55,7 +55,7 @@ def core_overlay(text):
         " size_t hybrid_gc_full_malloc;"
         " uint64_t hybrid_gc_full_count, hybrid_gc_minor_count, hybrid_gc_skipped_count, hybrid_gc_fast_frees, hybrid_last_pruned_ic_epoch;"
         " uint32_t hybrid_gc_mode, hybrid_gc_minor_since_full, hybrid_deferred_free_count, hybrid_sync_free_budget, hybrid_max_deferred_objs, hybrid_full_gc_ema_us;"
-        " uint8_t hybrid_gc_boundary_linked, hybrid_gc_report, drc_ok, hybrid_free_active, hybrid_gc_in_frame, hybrid_gc_full_pending, hybrid_draining_deferred;"
+        " uint8_t hybrid_gc_boundary_linked, hybrid_gc_report, drc_ok, hybrid_free_active, hybrid_gc_in_frame, hybrid_gc_full_pending, hybrid_draining_deferred, startup_gc_window_depth, startup_gc_prev_in_frame;"
     )
     rt_part = rt_final_re.sub(r"\1" + rt_fields + r"\n\2", rt_part, count=1)
 
@@ -372,8 +372,8 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
     )
     text = replace_exact_lines(
         text,
-        "void JS_FreeContext(JSContext *ctx)\n{\n    JSRuntime *rt = ctx->rt;\n    int i;\n\n    if (--JS_REF_COUNT(ctx) > 0)",
-        "void JS_FreeContext(JSContext *ctx)\n{\n    JSRuntime *rt = ctx->rt;\n    int i;\n    if (unlikely(rt->hybrid_deferred_free_stack && !rt->hybrid_draining_deferred)) js_hybrid_drain_deferred_free(rt, 0);\n    if (--JS_REF_COUNT(ctx) > 0)",
+        "    if (ctx->ext_ref_count > 1) { ctx->ext_ref_count--; JS_REF_COUNT(ctx)--; return; } if (ctx->ext_ref_count == 1) { ctx->ext_ref_count = 0; qjs_evict_context_fast_shapes(rt, ctx); }",
+        "    if (ctx->ext_ref_count > 1) { ctx->ext_ref_count--; JS_REF_COUNT(ctx)--; return; } if (ctx->ext_ref_count == 1) { ctx->ext_ref_count = 0; if (unlikely(rt->hybrid_deferred_free_stack && !rt->hybrid_draining_deferred)) js_hybrid_drain_deferred_free(rt, 0); qjs_evict_context_fast_shapes(rt, ctx); }",
     )
     text = replace_exact_lines(
         text,

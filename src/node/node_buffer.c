@@ -89,14 +89,14 @@ static uint8_t* buffer_utf16le_encode(JSContext* ctx, JSValueConst str_val, size
   if (!u16) return NULL;
   uint8_t* out = (uint8_t*)malloc(u16_len * 2 + 1);
   if (!out) {
-    JS_FreeCString(ctx, u16);
+    JS_FreeCStringUTF16(ctx, u16);
     return NULL;
   }
   for (size_t i = 0; i < u16_len; i++) {
     out[i * 2] = (uint8_t)(u16[i] & 0xFF);
     out[i * 2 + 1] = (uint8_t)(u16[i] >> 8);
   }
-  JS_FreeCString(ctx, u16);
+  JS_FreeCStringUTF16(ctx, u16);
   *out_len = u16_len * 2;
   return out;
 }
@@ -1368,7 +1368,7 @@ static JSValue js_buffer_byte_length(JSContext* ctx, JSValueConst this_val, int 
         const uint16_t* u16 = JS_ToCStringLenUTF16(ctx, &u16_len, arg);
         if (!u16) { JS_FreeCString(ctx, str); return JS_EXCEPTION; }
         byte_length = u16_len * 2;
-        JS_FreeCString(ctx, u16);
+        JS_FreeCStringUTF16(ctx, u16);
         break;
       }
       default:

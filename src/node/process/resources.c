@@ -227,7 +227,7 @@ JSValue js_process_constrained_memory(JSContext* ctx, JSValueConst this_val, int
   FILE* f = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r");
   if (f) {
     uint64_t limit;
-    if (fscanf(f, "%llu", &limit) == 1) {
+    if (fscanf(f, "%lu", (unsigned long*)&limit) == 1) {
       fclose(f);
       // Check if it's a real limit (not max value)
       if (limit < UINT64_MAX / 2) {

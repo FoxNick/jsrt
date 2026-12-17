@@ -1572,6 +1572,24 @@ if patched.count(arr_every_old) != 1:
     raise ValueError("js_array_every anchor changed")
 patched = patched.replace(arr_every_old, arr_every_new, 1)
 
+# Dense fast-array HOF fast path in js_array_find (find/findIndex/findLast/findLastIndex).
+arr_find_old = (
+    "static JSValue js_array_find(JSContext *ctx, JSValueConst this_val,\n"
+    "                             int argc, JSValueConst *argv, int mode)\n"
+    "{\n"
+    "    JSValueConst func, this_arg;"
+)
+arr_find_new = (
+    "static JSValue qjs_array_find_fast(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int mode);\n"
+    "static JSValue js_array_find(JSContext *ctx, JSValueConst this_val,\n"
+    "                             int argc, JSValueConst *argv, int mode) {\n"
+    "    JSValueConst func, this_arg; { JSValue _fh = qjs_array_find_fast(ctx, this_val, argc, argv, mode); if (!JS_IsUninitialized(_fh)) return _fh; }"
+)
+assert arr_find_old.count("\n") == arr_find_new.count("\n")
+if patched.count(arr_find_old) != 1:
+    raise ValueError("js_array_find anchor changed")
+patched = patched.replace(arr_find_old, arr_find_new, 1)
+
 # Cut B: O(1) Object.prototype.hasOwnProperty fast path for ordinary objects + string keys.
 has_own_old = (
     "static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val,\n"
@@ -1623,7 +1641,7 @@ if len(list(_hu_rt_re.finditer(patched))) != 1:
     raise ValueError("JSRuntime finalizers anchor changed for hard-unwind fields")
 patched = _hu_rt_re.sub(
     r"\1 JSValue oom_interrupt_error; JSValue oom_module_interrupt_error; uint8_t hard_unwind_active; uint8_t suppress_debug_throw_depth; uint32_t hard_unwind_deferred_modules; "
-    r"struct { int has_frame; int has_line_info; int pc_captured; uint32_t script_id; int line_num; int col_num; JSAtom filename; } last_hard_unwind_loc;\n\2",
+    r"struct { int has_frame; int has_line_info; int pc_captured; uint32_t script_id; int line_num; int col_num; JSAtom filename; } last_hard_unwind_loc; const char *ro_source_base; const char *ro_source_end; struct { const char *base; const char *end; } ro_source_spans[4]; uint32_t ro_source_span_count; uint32_t ro_source_extra_cap; struct { const char *base; const char *end; } *ro_source_extra;\n\2",
     patched,
     count=1,
 )
@@ -1676,6 +1694,19 @@ assert mod_rc_tag_old.count("\n") == mod_rc_tag_new.count("\n")
 if patched.count(mod_rc_tag_old) != 1:
     raise ValueError("js_free_value_rt JS_TAG_MODULE anchor changed")
 patched = patched.replace(mod_rc_tag_old, mod_rc_tag_new, 1)
+
+atom_null_old = (
+    "            JS_REF_COUNT(p) = 1;  /* not refcounted */\n"
+    "            p->atom_type = JS_ATOM_TYPE_SYMBOL;"
+)
+atom_null_new = (
+    "            JS_REF_COUNT(p) = 1;  /* not refcounted */\n"
+    "            p->atom_type = JS_ATOM_TYPE_SYMBOL; p->is_wide_char = 1;"
+)
+assert atom_null_old.count("\n") == atom_null_new.count("\n")
+if patched.count(atom_null_old) != 1:
+    raise ValueError("__JS_NewAtom JS_ATOM_NULL sentinel anchor changed")
+patched = patched.replace(atom_null_old, atom_null_new, 1)
 
 if not args.portable_regexp:
     read_mod_replacements = [
@@ -1855,7 +1886,7 @@ hu_jobpend_old = (
     "}"
 )
 hu_jobpend_new = (
-    "static JSModuleDef *qjs_find_next_deferred_module(JSRuntime *rt, JSContext **out_ctx); static JSValue qjs_async_module_resume_deferred(JSContext *ctx, JSModuleDef *m); bool JS_IsJobPending(JSRuntime *rt)\n"
+    "static JSModuleDef *qjs_find_next_deferred_module(JSRuntime *rt, JSContext **out_ctx); static JSValue qjs_async_module_resume_deferred(JSContext *ctx, JSModuleDef *m); static void qjs_free_context_internal(JSContext *ctx); bool JS_IsJobPending(JSRuntime *rt)\n"
     "{\n"
     "    return !list_empty(&rt->job_list) || (unlikely(rt->hard_unwind_deferred_modules != 0) && qjs_find_next_deferred_module(rt, NULL) != NULL);\n"
     "}\n"
@@ -1877,7 +1908,7 @@ hu_execjob_old = (
     "    if (list_empty(&rt->job_list)) {\n        *pctx = NULL;\n        return 0;\n    }"
 )
 hu_execjob_new = (
-    "    if (unlikely(rt->hard_unwind_deferred_modules != 0)) { JSContext *dctx = NULL; JSModuleDef *dm = qjs_find_next_deferred_module(rt, &dctx); if (dm) { dm->hard_unwind_deferred = 0; if (rt->hard_unwind_deferred_modules > 0) rt->hard_unwind_deferred_modules--; res = qjs_async_module_resume_deferred(dctx, dm); ret = JS_IsException(res) ? -1 : 1; JS_FreeValue(dctx, res); *pctx = dctx; JS_FreeContext(dctx); return ret; } }\n"
+    "    if (unlikely(rt->hard_unwind_deferred_modules != 0)) { JSContext *dctx = NULL; JSModuleDef *dm = qjs_find_next_deferred_module(rt, &dctx); if (dm) { dm->hard_unwind_deferred = 0; if (rt->hard_unwind_deferred_modules > 0) rt->hard_unwind_deferred_modules--; res = qjs_async_module_resume_deferred(dctx, dm); ret = JS_IsException(res) ? -1 : 1; JS_FreeValue(dctx, res); *pctx = dctx; qjs_free_context_internal(dctx); return ret; } }\n"
     "    if (list_empty(&rt->job_list)) {\n"
     "        *pctx = NULL; return 0;\n"
     "    }"
@@ -2803,6 +2834,61 @@ if patched.count(append_old) != 1:
     raise ValueError("js_append_enumerate anchor changed")
 patched = patched.replace(append_old, append_new, 1)
 
+arr_from_old = (
+    "static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,\n"
+    "                             int argc, JSValueConst *argv)\n"
+    "{\n"
+)
+arr_from_new = (
+    "static JSValue qjs_array_from_fast(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);\n"
+    "static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,\n"
+    "                             int argc, JSValueConst *argv) { { JSValue _af = qjs_array_from_fast(ctx, this_val, argc, argv); if (!JS_IsUninitialized(_af)) return _af; }\n"
+)
+assert arr_from_old.count("\n") == arr_from_new.count("\n")
+if patched.count(arr_from_old) != 1:
+    raise ValueError("js_array_from anchor changed")
+patched = patched.replace(arr_from_old, arr_from_new, 1)
+
+# Unified QBC v2 (lazy mmap .qbc) overlay hooks: tail fields (ABI-neutral) + materialize/free hooks.
+# Must run BEFORE debugger_overlay so JS_CallInternalDebug inherits qjs_lazy_materialize_func!
+_lazy_hooks = [
+    (
+        "} JSFunctionBytecode;",
+        "struct QJSLazyFuncState *lazy_state; } JSFunctionBytecode;",
+        "JSFunctionBytecode lazy_state tail field",
+    ),
+    (
+        "    JSRuntimeFinalizerState *finalizers;",
+        "    JSRuntimeFinalizerState *finalizers; uint32_t lazy_funcs_total, lazy_funcs_materialized, lazy_atoms_total, lazy_atoms_interned;",
+        "JSRuntime lazy stats fields",
+    ),
+    (
+        "int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)",
+        "static __maybe_unused int qjs_lazy_materialize_func(JSContext *ctx, JSFunctionBytecode *b); static __maybe_unused void qjs_lazy_free_func(JSRuntime *rt, JSFunctionBytecode *b); static __maybe_unused int qjs_lazy_pc2line_is_borrowed(const JSFunctionBytecode *b); static __maybe_unused void qjs_lazy_account_bytecode_memory(const JSFunctionBytecode *b, int *pmemory_used_count, int *pjs_func_size); static __maybe_unused uint8_t *qjs_qbc_write_lazy(JSContext *ctx, size_t *psize, JSValueConst obj, int flags); static __maybe_unused JSValue qjs_qbc_read_owned(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags); int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)",
+        "lazy forward declarations",
+    ),
+    (
+        "    b = p->u.func.function_bytecode;\n\n    if (unlikely(argc < b->arg_count",
+        "    b = p->u.func.function_bytecode; if (unlikely(!b->byte_code_buf && b->lazy_state)) { if (unlikely(qjs_lazy_materialize_func(caller_ctx, b) < 0)) return JS_EXCEPTION; }\n\n    if (unlikely(argc < b->arg_count",
+        "JS_CallInternal lazy materialization hook",
+    ),
+    (
+        "    b = p->u.func.function_bytecode;\n    sf->is_strict_mode = b->is_strict_mode;",
+        "    b = p->u.func.function_bytecode; if (unlikely(!b->byte_code_buf && b->lazy_state)) { if (unlikely(qjs_lazy_materialize_func(ctx, b) < 0)) return -1; }\n    sf->is_strict_mode = b->is_strict_mode;",
+        "async_func_init lazy materialization hook",
+    ),
+    (
+        "    if (b->pc2line_buf && !(b->byte_code_buf && b->pc2line_buf + b->pc2line_len == b->byte_code_buf)) js_free_rt(rt, b->pc2line_buf);",
+        "    qjs_lazy_free_func(rt, b); if (b->pc2line_buf && !(b->byte_code_buf && b->pc2line_buf + b->pc2line_len == b->byte_code_buf)) js_free_rt(rt, b->pc2line_buf);",
+        "free_function_bytecode lazy cleanup hook",
+    ),
+]
+for _lo, _ln, _ld in _lazy_hooks:
+    assert _lo.count("\n") == _ln.count("\n"), _ld
+    if patched.count(_lo) != 1:
+        raise ValueError(f"expected 1 {_ld} site, got {patched.count(_lo)}")
+    patched = patched.replace(_lo, _ln, 1)
+
 if args.debugger:
     from debugger import core_overlay as debugger_overlay
 
@@ -2832,6 +2918,224 @@ _af_new = """        JS_FreeValue(ctx, val); val = JS_UNDEFINED;
 if patched.count(_af_old) != 1:
     raise ValueError(f"expected 1 js_array_find cleanup site, got {patched.count(_af_old)}")
 patched = patched.replace(_af_old, _af_new, 1)
+
+# Capsid density & embedder absorption: inline JSArrayIteratorData, QJS_SetAllowDynamicCode,
+# and QJS_GetErrorSourceLocation (zero JSObject/JSContext existing-offset shifts).
+_density_hooks = [
+    (
+        "const char *filename, int line, int flags, int scope_idx);\n    void *user_opaque;",
+        "const char *filename, int line, int flags, int scope_idx);\n    void *user_opaque; uint8_t disallow_dynamic_code; uint32_t ext_ref_count;",
+        "JSContext disallow_dynamic_code and ext_ref_count tail fields",
+    ),
+    (
+        "} JSIteratorKindEnum;",
+        "} JSIteratorKindEnum; typedef struct JSArrayIteratorData { JSValue obj; JSIteratorKindEnum kind; uint32_t idx; } JSArrayIteratorData;",
+        "hoist JSArrayIteratorData",
+    ),
+    (
+        "        JSValue object_data;    /* for JS_SetObjectData(): 8/16/16 bytes */",
+        "        JSValue object_data; struct { JSValue stack; struct JSErrorSourceLocation *source; } error_data; /* 8/16/24 bytes */",
+        "JSObject error_data union member",
+    ),
+    (
+        "typedef struct JSCallSiteData {",
+        "typedef struct JSErrorSourceLocation { JSAtom filename; int line; int column; } JSErrorSourceLocation; typedef struct JSCallSiteData {",
+        "JSErrorSourceLocation typedef",
+    ),
+    (
+        "static JSClassShortDef const js_std_class_def[] = {",
+        "static __maybe_unused void js_error_finalizer(JSRuntime *rt, JSValueConst val); "
+        "static __maybe_unused void qjs_store_error_source(JSContext *ctx, JSValueConst error, JSAtom filename, int line, int column); "
+        "static __maybe_unused void qjs_store_error_source_cstr(JSContext *ctx, JSValueConst error, const char *filename, int line, int column); "
+        "static __maybe_unused void qjs_capture_error_source_fallback(JSContext *ctx, JSValueConst error_obj, JSStackFrame *sf_start, JSValueConst filter_func, int backtrace_flags); "
+        "static __maybe_unused JSValue JS_PRINTF_FORMAT_ATTR(2, 3) qjs_throw_eval_error(JSContext *ctx, JS_PRINTF_FORMAT const char *fmt, ...); "
+        "static __maybe_unused JSValue qjs_new_array_iterator_object(JSContext *ctx, JSClassID class_id, JSArrayIteratorData **pit); "
+        "static __maybe_unused void js_immutable_source_free_rt(JSRuntime *rt); "
+        "static JSClassShortDef const js_std_class_def[] = {",
+        "density helper forward declarations",
+    ),
+    (
+        "    { JS_ATOM_Error, js_object_data_finalizer, js_object_data_mark }, /* JS_CLASS_ERROR */",
+        "    { JS_ATOM_Error, js_error_finalizer, js_object_data_mark }, /* JS_CLASS_ERROR */",
+        "JS_CLASS_ERROR finalizer",
+    ),
+    (
+        "    case JS_CLASS_ERROR:\n    case JS_CLASS_NUMBER:",
+        "    case JS_CLASS_ERROR: p->u.error_data.stack = JS_UNDEFINED; p->u.error_data.source = NULL; goto set_exotic;\n    case JS_CLASS_NUMBER:",
+        "JS_NewObjectFromShape error_data init",
+    ),
+    (
+        "        case JS_CLASS_ERROR:             /* u.object_data */\n        case JS_CLASS_NUMBER:            /* u.object_data */",
+        "        case JS_CLASS_ERROR: compute_value_size(p->u.object_data, hp); if (p->u.error_data.source) { s->memory_used_count += 1; s->memory_used_size += sizeof(*p->u.error_data.source); } break;\n        case JS_CLASS_NUMBER:            /* u.object_data */",
+        "JS_ComputeMemoryUsage error_data",
+    ),
+    (
+        "        case JS_CLASS_FOR_IN_ITERATOR:   /* u.for_in_iterator */",
+        "        case JS_CLASS_ARRAY_ITERATOR: case JS_CLASS_STRING_ITERATOR: if (p->u.array_iterator_data) { if ((void *)p->u.array_iterator_data == (void *)(p + 1)) s->obj_size += sizeof(JSArrayIteratorData); else s->memory_used_count += 1; } break; case JS_CLASS_FOR_IN_ITERATOR:   /* u.for_in_iterator */",
+        "JS_ComputeMemoryUsage inline array iterator",
+    ),
+    (
+        "        case JS_CLASS_ARRAY_ITERATOR:    /* u.array_iterator_data */\n        case JS_CLASS_STRING_ITERATOR:   /* u.array_iterator_data */",
+        "        /* JS_CLASS_ARRAY_ITERATOR handled inline above */\n        /* JS_CLASS_STRING_ITERATOR handled inline above */",
+        "JS_ComputeMemoryUsage remove old iterator fallthrough",
+    ),
+    (
+        "    if (filename && (backtrace_flags & JS_BACKTRACE_FLAG_SINGLE_LEVEL))",
+        "    if (filename && line_num > 0) qjs_store_error_source_cstr(ctx, error_obj, filename, line_num, col_num); if (filename && (backtrace_flags & JS_BACKTRACE_FLAG_SINGLE_LEVEL))",
+        "build_backtrace syntax error source capture",
+    ),
+    (
+        "    assert(list_empty(&rt->gc_obj_list));",
+        "    assert(list_empty(&rt->gc_obj_list)); js_immutable_source_free_rt(rt);",
+        "JS_FreeRuntime immutable source span cleanup",
+    ),
+    (
+        "        if (has_prepare) {\n            js_new_callsite_data(ctx, &csd[i], sf);",
+        "        if (b && sf->cur_pc) { int _qjs_sc; uint32_t _qjs_pc = sf->cur_pc > b->byte_code_buf ? (uint32_t)(sf->cur_pc - b->byte_code_buf - 1) : 0u; int _qjs_sl = find_line_num(ctx, b, _qjs_pc, &_qjs_sc); if (_qjs_sl > 0) qjs_store_error_source(ctx, error_obj, b->filename, _qjs_sl, _qjs_sc); } if (has_prepare) {\n            js_new_callsite_data(ctx, &csd[i], sf);",
+        "build_backtrace runtime frame source capture",
+    ),
+    (
+        "    has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;",
+        "    int _qjs_orig_bt_flags = backtrace_flags; has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;",
+        "build_backtrace save original flags",
+    ),
+    (
+        " done:\n    if (has_prepare) {",
+        " done:\n    if (filename && line_num > 0) qjs_store_error_source_cstr(ctx, error_obj, filename, line_num, col_num); if (!(filename && (_qjs_orig_bt_flags & JS_BACKTRACE_FLAG_SINGLE_LEVEL))) qjs_capture_error_source_fallback(ctx, error_obj, rt->current_stack_frame, filter_func, _qjs_orig_bt_flags); if (has_prepare) {",
+        "build_backtrace source capture fallback at done",
+    ),
+    (
+        "static JSValue js_function_proto_fileName(JSContext *ctx,\n"
+        "                                          JSValueConst this_val)\n"
+        "{\n"
+        "    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);\n"
+        "    if (b) {\n"
+        "        return JS_AtomToString(ctx, b->filename);\n"
+        "    }\n"
+        "    return JS_UNDEFINED;\n"
+        "}",
+        "static JSValue js_function_proto_fileName(JSContext *ctx,\n"
+        "                                          JSValueConst this_val)\n"
+        "{\n"
+        "    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);\n"
+        "    if (b) {\n"
+        "        if (unlikely(!b->byte_code_buf && b->lazy_state && qjs_lazy_materialize_func(ctx, b) < 0)) return JS_EXCEPTION; return JS_AtomToString(ctx, b->filename);\n"
+        "    }\n"
+        "    return JS_UNDEFINED;\n"
+        "}",
+        "js_function_proto_fileName lazy materialize",
+    ),
+    (
+        "static JSValue js_function_proto_int32(JSContext *ctx,\n"
+        "                                       JSValueConst this_val,\n"
+        "                                       int magic)\n"
+        "{\n"
+        "    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);\n"
+        "    if (b) {\n"
+        "        int *field = (int *) ((char *)b + magic);\n"
+        "        return js_int32(*field);\n"
+        "    }\n"
+        "    return JS_UNDEFINED;\n"
+        "}",
+        "static JSValue js_function_proto_int32(JSContext *ctx,\n"
+        "                                       JSValueConst this_val,\n"
+        "                                       int magic)\n"
+        "{\n"
+        "    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);\n"
+        "    if (b) {\n"
+        "        if (unlikely(!b->byte_code_buf && b->lazy_state && qjs_lazy_materialize_func(ctx, b) < 0)) return JS_EXCEPTION; int *field = (int *) ((char *)b + magic);\n"
+        "        return js_int32(*field);\n"
+        "    }\n"
+        "    return JS_UNDEFINED;\n"
+        "}",
+        "js_function_proto_int32 lazy materialize",
+    ),
+    (
+        "    sh = p->shape;\n    if (sh->is_hashed) {\n        /* try to find an existing shape */",
+        "    sh = p->shape; if (unlikely(!p->prop && sh->prop_size > 0)) { assert(sh->prop_count == 0); p->prop = js_malloc(ctx, sizeof(*p->prop) * sh->prop_size); if (!p->prop) return NULL; }\n    if (sh->is_hashed) {\n        /* try to find an existing shape */",
+        "add_property lazy p->prop alloc",
+    ),
+    (
+        "    if (!JS_IsString(val))\n        return js_dup(val);",
+        '    if (!JS_IsString(val))\n        return js_dup(val); if (unlikely(ctx->disallow_dynamic_code)) return qjs_throw_eval_error(ctx, "Code generation from strings disallowed for this context");',
+        "JS_EvalObject disallow_dynamic_code",
+    ),
+    (
+        "    string_buffer_init(ctx, b, 0);\n    string_buffer_putc8(b, '(');",
+        "    if (unlikely(ctx->disallow_dynamic_code)) return qjs_throw_eval_error(ctx, \"Code generation from strings disallowed for this context\"); string_buffer_init(ctx, b, 0);\n    string_buffer_putc8(b, '(');",
+        "js_function_constructor disallow_dynamic_code",
+    ),
+    (
+        "typedef struct JSArrayIteratorData {\n    JSValue obj;\n    JSIteratorKindEnum kind;\n    uint32_t idx;\n} JSArrayIteratorData;",
+        "/* JSArrayIteratorData hoisted above */\n\n\n\n",
+        "remove duplicate JSArrayIteratorData",
+    ),
+    (
+        "    if (it) {\n        JS_FreeValueRT(rt, it->obj);\n        js_free_rt(rt, it);\n    }",
+        "    if (it) {\n        JS_FreeValueRT(rt, it->obj);\n        if ((void *)it != (void *)(p + 1)) js_free_rt(rt, it);\n    }",
+        "js_array_iterator_finalizer inline guard",
+    ),
+    (
+        "    enum_obj = JS_NewObjectClass(ctx, class_id);\n"
+        "    if (JS_IsException(enum_obj))\n"
+        "        goto fail;\n"
+        "    it = js_malloc(ctx, sizeof(*it));\n"
+        "    if (!it)\n"
+        "        goto fail1;\n"
+        "    it->obj = arr;\n"
+        "    it->kind = kind;\n"
+        "    it->idx = 0;\n"
+        "    JS_SetOpaqueInternal(enum_obj, it);\n"
+        "    return enum_obj;\n"
+        " fail1:\n"
+        "    JS_FreeValue(ctx, enum_obj);",
+        "    enum_obj = qjs_new_array_iterator_object(ctx, class_id, &it);\n"
+        "    if (JS_IsException(enum_obj))\n"
+        "        goto fail;\n"
+        "\n"
+        "\n"
+        "\n"
+        "    it->obj = arr;\n"
+        "    it->kind = kind;\n"
+        "    it->idx = 0;\n"
+        "    JS_SetOpaqueInternal(enum_obj, it);\n"
+        "    return enum_obj;\n"
+        "\n",
+        "js_create_array_iterator inline object",
+    ),
+]
+for _do, _dn, _dd in _density_hooks:
+    assert _do.count("\n") == _dn.count("\n"), _dd
+    if patched.count(_do) != 1:
+        raise ValueError(f"expected 1 {_dd} site, got {patched.count(_do)}")
+    patched = patched.replace(_do, _dn, 1)
+
+if not args.portable_regexp:
+    from portable_regexp import apply_wire_source_offsets_and_inline_pc2line
+
+    patched = apply_wire_source_offsets_and_inline_pc2line(patched, preserve_lines=True)
+    _wire_lazy_hooks = [
+        (
+            "    JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);\n    uint32_t flags;",
+            "    JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj); if (unlikely(!b->byte_code_buf && b->lazy_state && qjs_lazy_materialize_func(s->ctx, b) < 0)) return -1;\n    uint32_t flags;",
+            "JS_WriteFunctionTag lazy hook",
+        ),
+        (
+            "    memset(s, 0, sizeof(*s));\n    s->ctx = ctx;\n    s->allow_bytecode = ((flags & JS_WRITE_OBJ_BYTECODE) != 0);",
+            "    if (unlikely((flags & (JS_WRITE_OBJ_BYTECODE | (1 << 16))) == (JS_WRITE_OBJ_BYTECODE | (1 << 16)) && JS_VALUE_GET_TAG(obj) == JS_TAG_FUNCTION_BYTECODE)) { if (psab_tab) { psab_tab->tab = NULL; psab_tab->len = 0; } return qjs_qbc_write_lazy(ctx, psize, obj, flags & ~(1 << 16)); } memset(s, 0, sizeof(*s));\n    s->ctx = ctx;\n    s->allow_bytecode = ((flags & JS_WRITE_OBJ_BYTECODE) != 0);",
+            "JS_WriteObject2 QBC v2 hook",
+        ),
+        (
+            "    ctx->binary_object_count += 1;\n    ctx->binary_object_size += buf_len;",
+            "    ctx->binary_object_count += 1;\n    ctx->binary_object_size += buf_len; if (unlikely((flags & JS_READ_OBJ_BYTECODE) && buf && buf_len >= 4u && buf[0] == 'Q' && buf[1] == 'B' && buf[2] == 'C' && buf[3] == '\\0')) { if (psab_tab) { psab_tab->tab = NULL; psab_tab->len = 0; } return qjs_qbc_read_owned(ctx, buf, buf_len, flags); }",
+            "JS_ReadObject2 QBC v2 hook",
+        ),
+    ]
+    for _wo, _wn, _wd in _wire_lazy_hooks:
+        assert _wo.count("\n") == _wn.count("\n"), _wd
+        if patched.count(_wo) != 1:
+            raise ValueError(f"expected 1 {_wd} site, got {patched.count(_wo)}")
+        patched = patched.replace(_wo, _wn, 1)
 
 if text.count("\n") != patched.count("\n"):
     raise ValueError("logical line numbers changed")

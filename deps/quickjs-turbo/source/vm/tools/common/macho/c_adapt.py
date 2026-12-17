@@ -106,9 +106,57 @@ COMMON_HOT_INLINE_REWRITES = (
         1,
     ),
     (
+        "qjs_inline_property_tail_bytes",
+        "static inline size_t qjs_inline_property_tail_bytes(",
+        "static inline __attribute__((always_inline)) size_t qjs_inline_property_tail_bytes(",
+        1,
+    ),
+    (
+        "qjs_inline_property_header",
+        "static inline QJSInlinePropertyHeader *qjs_inline_property_header(",
+        "static inline __attribute__((always_inline)) QJSInlinePropertyHeader *qjs_inline_property_header(",
+        1,
+    ),
+    (
         "qjs_inline_property_current",
         "static inline int qjs_inline_property_current(",
         "static inline __attribute__((always_inline)) int qjs_inline_property_current(",
+        1,
+    ),
+    (
+        "qjs_default_array_iter_ctx_ok",
+        "static inline bool qjs_default_array_iter_ctx_ok(",
+        "static inline __attribute__((always_inline)) bool qjs_default_array_iter_ctx_ok(",
+        1,
+    ),
+    (
+        "qjs_json_is_dense_fast_array",
+        "static inline bool qjs_json_is_dense_fast_array(",
+        "static inline __attribute__((always_inline)) bool qjs_json_is_dense_fast_array(",
+        1,
+    ),
+    (
+        "qjs_array_default_iter_ok",
+        "static inline bool qjs_array_default_iter_ok(",
+        "static inline __attribute__((always_inline)) bool qjs_array_default_iter_ok(",
+        1,
+    ),
+    (
+        "qjs_arguments_default_iter_ok",
+        "static inline bool qjs_arguments_default_iter_ok(",
+        "static inline __attribute__((always_inline)) bool qjs_arguments_default_iter_ok(",
+        1,
+    ),
+    (
+        "qjs_fast_spread_source_ok",
+        "static inline bool qjs_fast_spread_source_ok(",
+        "static inline __attribute__((always_inline)) bool qjs_fast_spread_source_ok(",
+        1,
+    ),
+    (
+        "qjs_retain_dyn_trans_shape",
+        "static inline void qjs_retain_dyn_trans_shape(",
+        "static inline __attribute__((always_inline)) void qjs_retain_dyn_trans_shape(",
         1,
     ),
 )

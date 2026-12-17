@@ -3,6 +3,7 @@
 #include "src/common/internal/turbo-config.h"
 #include "src/common/internal/interpreter-env.h"
 #include "src/common/internal/framework-fastpaths.inc"
+#include "src/common/wire/lazy-qbc.inc"
 #include "src/common/internal/hard-unwind.inc"
 
 #ifndef QJS_TURBO_FRAME_STATE_PTR
@@ -15,8 +16,19 @@ static int qjs_turbo_valid_tristate_rt(int32_t v)
     return v == QJS_TURBO_DEFAULT || v == QJS_TURBO_OFF || v == QJS_TURBO_ON;
 }
 
+static int qjs_turbo_valid_flags_rt(uint32_t flags)
+{
+    uint32_t fp_bits = flags & QJS_TURBO_OPT_VALID_MASK;
+    if ((flags & ~QJS_TURBO_OPT_VALID_MASK) != 0u)
+        return 0;
+    if ((fp_bits & (fp_bits - 1u)) != 0u)
+        return 0;
+    return 1;
+}
+
 JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *opts)
 {
+    uint32_t fp_flag;
     if (!rt || !opts)
         return -1;
     if (opts->struct_size != 0 && opts->struct_size != sizeof(*opts))
@@ -26,11 +38,19 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         !qjs_turbo_valid_tristate_rt(opts->frame_backend) ||
         !qjs_turbo_valid_tristate_rt(opts->hybrid_gc) ||
         !qjs_turbo_valid_tristate_rt(opts->binding_cell) ||
-        opts->property_ic_warmup < QJS_TURBO_DEFAULT)
+        opts->property_ic_warmup < QJS_TURBO_DEFAULT || !qjs_turbo_valid_flags_rt(opts->flags))
         return -1;
 
     if (opts->own_bytecode_tail != QJS_TURBO_DEFAULT)
         return -1; /* Process-wide allocator option; configure via QJS_SetTurboDefaults(). */
+    fp_flag = opts->flags & QJS_TURBO_OPT_VALID_MASK;
+    if (fp_flag != 0u && (rt->gc_phase != JS_GC_PHASE_NONE || rt->in_free
+#ifdef QJS_HYBRID_GC_OVERLAY
+                          || rt->hybrid_draining_deferred
+#endif
+                          )) {
+        return -1;
+    }
 #ifdef QJS_HYBRID_GC_OVERLAY
     if ((opts->hybrid_gc == QJS_TURBO_OFF || opts->hybrid_gc == QJS_TURBO_ON) &&
         (rt->gc_phase != JS_GC_PHASE_NONE || rt->in_free || rt->hybrid_draining_deferred)) {
@@ -90,7 +110,11 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         if (rt->hybrid_deferred_free_stack)
             js_hybrid_drain_deferred_free(rt, 0);
         rt->hybrid_gc_in_frame = 0;
+        rt->startup_gc_window_depth = 0;
+        rt->startup_gc_prev_in_frame = 0;
         rt->hybrid_gc_full_pending = 0;
+        rt->hybrid_sync_free_budget = 0;
+        rt->hybrid_max_deferred_objs = 0;
         js_hybrid_unlink_boundary(rt);
         rt->hybrid_gc_mode = 0;
         rt->drc_ok = 0;
@@ -99,6 +123,24 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         rt->drc_ok = 1;
     }
 #endif
+
+    if (fp_flag == QJS_TURBO_OPT_FAST_POOLS_ON) {
+        if (!rt->fast_pool_ok)
+            rt->fast_pool_ok = 1;
+    } else if (fp_flag == QJS_TURBO_OPT_FAST_POOLS_OFF) {
+        rt->fast_pool_ok = 0;
+        qjs_runtime_drain_fast_pools(rt);
+    } else if (fp_flag == QJS_TURBO_OPT_FAST_POOLS_DEFAULT) {
+        int def_fp = qjs_turbo_default_fast_value_pools();
+        int want_on = rt->default_libc_alloc ? (def_fp != QJS_TURBO_OFF) : (def_fp == QJS_TURBO_ON);
+        if (want_on) {
+            if (!rt->fast_pool_ok)
+                rt->fast_pool_ok = 1;
+        } else {
+            rt->fast_pool_ok = 0;
+            qjs_runtime_drain_fast_pools(rt);
+        }
+    }
 
     return 0;
 }
@@ -121,6 +163,9 @@ JS_EXTERN size_t JS_PurgePropertyIC(JSRuntime *rt)
         }
         if (has_fast_cache)
             js_property_ic_free_mega(rt);
+#ifdef QJS_HAS_DYN_TRANS_SHAPE_CACHE
+        qjs_clear_fast_shape_caches(rt);
+#endif
     } else {
         js_len_cache_clear(rt);
     }
@@ -181,6 +226,11 @@ JS_EXTERN int QJS_GetTurboInfo(JSRuntime *rt, QJSTurboInfo *info)
     local.hybrid_gc_compiled = 1u;
 #endif
     local.pregenerated_asm = (QJS_TURBO_PREGEN_ASM != 0) ? 1u : 0u;
+    if (rt)
+        local.fast_value_pools_enabled = (rt->fast_pool_ok != 0) ? 1u : 0u;
+    else
+        local.fast_value_pools_enabled =
+            (qjs_turbo_default_fast_value_pools() != QJS_TURBO_OFF) ? 1u : 0u;
     memcpy(info, &local, copy_size);
     return 0;
 }
@@ -390,6 +440,20 @@ static void js_hybrid_compute_deferred_memory_usage(JSRuntime *rt, JSMemoryUsage
                     }
                 }
             }
+        } else if (p->class_id == JS_CLASS_ARRAY_ITERATOR ||
+                   p->class_id == JS_CLASS_STRING_ITERATOR) {
+            if (p->u.array_iterator_data) {
+                if ((void *)p->u.array_iterator_data == (void *)(p + 1))
+                    s->obj_size += sizeof(JSArrayIteratorData);
+                else
+                    s->memory_used_count += 1;
+            }
+        } else if (p->class_id == JS_CLASS_ERROR) {
+            compute_value_size(p->u.object_data, hp);
+            if (p->u.error_data.source) {
+                s->memory_used_count += 1;
+                s->memory_used_size += sizeof(*p->u.error_data.source);
+            }
         }
     }
     s->obj_size += def_objs * sizeof(JSObject);
@@ -407,17 +471,24 @@ JS_EXTERN int QJS_SetGCScheduler(JSRuntime *rt, const QJSGCSchedulerConfig *cfg)
 #ifdef QJS_HYBRID_GC_OVERLAY
     if (rt->gc_phase != JS_GC_PHASE_NONE || rt->in_free || rt->hybrid_draining_deferred)
         return -1;
+    if (cfg->sync_free_budget > 0 && !(rt->hybrid_gc_mode & JS_HYBRID_MODE_FAST_RC))
+        return -1;
     rt->hybrid_sync_free_budget = cfg->sync_free_budget;
     rt->hybrid_max_deferred_objs = cfg->max_deferred_objs ? cfg->max_deferred_objs : 65536u;
     if (cfg->sync_free_budget == 0) {
         if (rt->hybrid_deferred_free_stack)
             js_hybrid_drain_deferred_free(rt, 0);
-    } else if (rt->hybrid_deferred_free_count > rt->hybrid_max_deferred_objs) {
-        uint32_t excess = rt->hybrid_deferred_free_count - rt->hybrid_max_deferred_objs;
-        js_hybrid_drain_deferred_free(rt, excess);
+    } else {
+        while (rt->hybrid_deferred_free_count > rt->hybrid_max_deferred_objs) {
+            uint32_t excess = rt->hybrid_deferred_free_count - rt->hybrid_max_deferred_objs;
+            if (js_hybrid_drain_deferred_free(rt, excess) == 0)
+                break;
+        }
     }
-#endif
     return 0;
+#else
+    return (cfg->sync_free_budget > 0) ? -1 : 0;
+#endif
 }
 
 JS_EXTERN void QJS_SetGCFrameMode(JSRuntime *rt, int in_frame)
@@ -425,6 +496,13 @@ JS_EXTERN void QJS_SetGCFrameMode(JSRuntime *rt, int in_frame)
     if (!rt)
         return;
 #ifdef QJS_HYBRID_GC_OVERLAY
+    if (rt->startup_gc_window_depth > 0) {
+        if (!in_frame || (rt->hybrid_gc_mode & JS_HYBRID_MODE_PARTIAL))
+            rt->startup_gc_prev_in_frame = in_frame ? 1u : 0u;
+        return;
+    }
+    if (in_frame && !(rt->hybrid_gc_mode & JS_HYBRID_MODE_PARTIAL))
+        return;
     rt->hybrid_gc_in_frame = in_frame ? 1u : 0u;
 #else
     (void)in_frame;
@@ -441,4 +519,206 @@ JS_EXTERN QJSGCIdleStatus QJS_RunGCIdle(JSRuntime *rt, uint64_t budget_us)
     (void)budget_us;
     return QJS_GC_IDLE_DONE;
 #endif
+}
+
+/* Single-allocation inline JSArrayIteratorData object creator (co-locates
+ * JSArrayIteratorData directly after JSObject, with optional inline properties). */
+static JSValue qjs_new_array_iterator_object(JSContext *ctx, JSClassID class_id,
+                                             JSArrayIteratorData **pit)
+{
+    JSObject *proto = object_or_null(ctx->class_proto[class_id]);
+    JSShape *sh = find_hashed_shape_proto(ctx->rt, proto);
+    if (likely(sh)) {
+        sh = js_dup_shape(sh);
+    } else {
+        sh = js_new_shape(ctx, proto);
+        if (!sh)
+            return JS_EXCEPTION;
+    }
+    _Static_assert(_Alignof(JSObject) >= _Alignof(JSArrayIteratorData), "iterator state alignment");
+#ifdef QJS_HYBRID_INLINE_PROPERTIES
+    size_t inline_bytes = qjs_inline_property_plan(sh, sizeof(JSArrayIteratorData), 0);
+    size_t object_size =
+        inline_bytes ? inline_bytes : (sizeof(JSObject) + sizeof(JSArrayIteratorData));
+#else
+    size_t object_size = sizeof(JSObject) + sizeof(JSArrayIteratorData);
+#endif
+    js_trigger_gc(ctx->rt, object_size);
+    JSObject *p = js_mallocz(ctx, object_size);
+    if (unlikely(!p)) {
+        js_free_shape(ctx->rt, sh);
+        return JS_EXCEPTION;
+    }
+    p->class_id = class_id;
+    p->extensible = true;
+    p->shape = sh;
+#ifdef QJS_HYBRID_INLINE_PROPERTIES
+    p->turbo_obj_flags = 64;
+    if (inline_bytes) {
+        p->prop = qjs_inline_property_initialize(p, sh, sizeof(JSArrayIteratorData), inline_bytes);
+    } else if (sh->prop_size > 0) {
+        p->prop = js_malloc(ctx, sizeof(*p->prop) * sh->prop_size);
+        if (unlikely(!p->prop)) {
+            js_free(ctx, p);
+            js_free_shape(ctx->rt, sh);
+            return JS_EXCEPTION;
+        }
+    }
+#else
+    if (sh->prop_size > 0) {
+        p->prop = js_malloc(ctx, sizeof(*p->prop) * sh->prop_size);
+        if (unlikely(!p->prop)) {
+            js_free(ctx, p);
+            js_free_shape(ctx->rt, sh);
+            return JS_EXCEPTION;
+        }
+    }
+#endif
+    JS_REF_COUNT(p) = 1;
+    add_gc_object(ctx->rt, &p->header, JS_GC_OBJ_TYPE_JS_OBJECT);
+    *pit = (JSArrayIteratorData *)(p + 1);
+    return JS_MKPTR(JS_TAG_OBJECT, p);
+}
+
+static void js_error_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(val);
+    if (p->u.error_data.source) {
+        JS_FreeAtomRT(rt, p->u.error_data.source->filename);
+        js_free_rt(rt, p->u.error_data.source);
+        p->u.error_data.source = NULL;
+    }
+    js_object_data_finalizer(rt, val);
+}
+
+static void qjs_store_error_source(JSContext *ctx, JSValueConst error, JSAtom filename, int line,
+                                   int column)
+{
+    if (JS_VALUE_GET_TAG(error) != JS_TAG_OBJECT || filename == JS_ATOM_NULL || line <= 0)
+        return;
+    JSObject *p = JS_VALUE_GET_OBJ(error);
+    if (p->class_id != JS_CLASS_ERROR || p->u.error_data.source)
+        return;
+    /* Backtrace construction must never replace the original exception on OOM. */
+    JSErrorSourceLocation *source = js_malloc_rt(ctx->rt, sizeof(*source));
+    if (!source)
+        return;
+    source->filename = JS_DupAtom(ctx, filename);
+    source->line = line;
+    source->column = column;
+    p->u.error_data.source = source;
+}
+
+static void qjs_store_error_source_cstr(JSContext *ctx, JSValueConst error, const char *filename,
+                                        int line, int column)
+{
+    if (!filename || filename[0] == '\0' || line <= 0 || JS_VALUE_GET_TAG(error) != JS_TAG_OBJECT)
+        return;
+    JSObject *p = JS_VALUE_GET_OBJ(error);
+    if (p->class_id != JS_CLASS_ERROR || p->u.error_data.source || ctx->rt->hard_unwind_active)
+        return;
+    JSValue saved = ctx->rt->current_exception;
+    ctx->rt->current_exception = JS_UNINITIALIZED;
+    JSAtom atom = JS_NewAtom(ctx, filename);
+    if (unlikely(atom == JS_ATOM_NULL)) {
+        if (!JS_IsUninitialized(ctx->rt->current_exception))
+            JS_FreeValueRT(ctx->rt, ctx->rt->current_exception);
+        ctx->rt->current_exception = saved;
+        return;
+    }
+    ctx->rt->current_exception = saved;
+    qjs_store_error_source(ctx, error, atom, line, column);
+    JS_FreeAtom(ctx, atom);
+}
+
+static void qjs_capture_error_source_fallback(JSContext *ctx, JSValueConst error_obj,
+                                              JSStackFrame *sf_start, JSValueConst filter_func,
+                                              int backtrace_flags)
+{
+    if (!ctx || !sf_start || JS_VALUE_GET_TAG(error_obj) != JS_TAG_OBJECT)
+        return;
+    JSObject *errp = JS_VALUE_GET_OBJ(error_obj);
+    if (errp->class_id != JS_CLASS_ERROR || errp->u.error_data.source ||
+        ctx->rt->hard_unwind_active)
+        return;
+    if ((backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) && !JS_IsUndefined(filter_func)) {
+        for (JSStackFrame *sf = sf_start; sf != NULL; sf = sf->prev_frame) {
+            if (js_same_value(ctx, sf->cur_func, filter_func)) {
+                sf_start = sf;
+                break;
+            }
+        }
+    }
+    int skip_first = (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) != 0;
+    for (JSStackFrame *sf = sf_start; sf != NULL; sf = sf->prev_frame) {
+        if (skip_first) {
+            skip_first = 0;
+            continue;
+        }
+        JSObject *fp = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(fp->class_id)) {
+            JSFunctionBytecode *b = fp->u.func.function_bytecode;
+            if (b && sf->cur_pc) {
+                int sc = 0;
+                uint32_t pc = sf->cur_pc > b->byte_code_buf
+                                  ? (uint32_t)(sf->cur_pc - b->byte_code_buf - 1)
+                                  : 0u;
+                int sl = find_line_num(ctx, b, pc, &sc);
+                if (sl > 0) {
+                    qjs_store_error_source(ctx, error_obj, b->filename, sl, sc);
+                    return;
+                }
+            }
+            if (b && b->backtrace_barrier)
+                break;
+        }
+    }
+}
+
+JS_EXTERN void QJS_GetErrorSourceLocation(JSContext *ctx, JSValueConst error, JSValue *filename,
+                                          int *line, int *column)
+{
+    if (filename)
+        *filename = JS_UNDEFINED;
+    if (line)
+        *line = 0;
+    if (column)
+        *column = -1;
+    if (!ctx || JS_VALUE_GET_TAG(error) != JS_TAG_OBJECT)
+        return;
+    JSObject *p = JS_VALUE_GET_OBJ(error);
+    if (p->class_id != JS_CLASS_ERROR || !p->u.error_data.source)
+        return;
+    if (filename)
+        *filename = JS_AtomToString(ctx, p->u.error_data.source->filename);
+    if (line)
+        *line = p->u.error_data.source->line;
+    if (column) {
+        /* QuickJS source columns are 1-based; expose 0-based (-1 if absent, matching header). */
+        int c = p->u.error_data.source->column;
+        *column = c > 0 ? c - 1 : -1;
+    }
+}
+
+JS_EXTERN void QJS_SetAllowDynamicCode(JSContext *ctx, bool allow)
+{
+    if (!ctx)
+        return;
+    ctx->disallow_dynamic_code = allow ? 0u : 1u;
+}
+
+JS_EXTERN bool QJS_GetAllowDynamicCode(JSContext *ctx)
+{
+    return ctx ? (ctx->disallow_dynamic_code == 0u) : true;
+}
+
+static JSValue JS_PRINTF_FORMAT_ATTR(2, 3)
+    qjs_throw_eval_error(JSContext *ctx, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue val;
+    va_list ap;
+    va_start(ap, fmt);
+    val = JS_ThrowError(ctx, JS_EVAL_ERROR, fmt, ap);
+    va_end(ap);
+    return val;
 }

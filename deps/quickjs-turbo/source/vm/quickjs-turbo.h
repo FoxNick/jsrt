@@ -32,6 +32,28 @@ typedef enum QJSTurboBackend {
     QJS_TURBO_BACKEND_WASM32_TURBO = 7,
 } QJSTurboBackend;
 
+/* Optional bitmask flags for QJSTurboOptions.flags (0 = leave setting unchanged).
+ * Fast value pools (QJSFastValuePools, warm empty-arena retention, and pre-sized
+ * string/array/JSON buffers) default to ON for JS_NewRuntime() and OFF for
+ * JS_NewRuntime2() custom allocators (preserving strict OOM/accounting harnesses).
+ * At most one QJS_TURBO_OPT_FAST_POOLS_* bit may be set in a single call:
+ *   - QJS_TURBO_OPT_FAST_POOLS_ON:      enable fast pools even on JS_NewRuntime2()
+ *                                       custom allocators (e.g. snmalloc, mimalloc,
+ *                                       jemalloc). Never invokes glibc malloc_trim(0)
+ *                                       on custom allocators.
+ *   - QJS_TURBO_OPT_FAST_POOLS_OFF:     disable fast pools (drains cached pool
+ *                                       entries when toggled on a live runtime).
+ *   - QJS_TURBO_OPT_FAST_POOLS_DEFAULT: reset process default policy (in
+ *                                       QJS_SetTurboDefaults) or restore the
+ *                                       effective default policy for rt (in
+ *                                       JS_SetRuntimeTurboOptions, honoring process
+ *                                       defaults, env overrides, and allocator type). */
+#define QJS_TURBO_OPT_FAST_POOLS_ON (1u << 0)
+#define QJS_TURBO_OPT_FAST_POOLS_OFF (1u << 1)
+#define QJS_TURBO_OPT_FAST_POOLS_DEFAULT (1u << 2)
+#define QJS_TURBO_OPT_VALID_MASK                                                                   \
+    (QJS_TURBO_OPT_FAST_POOLS_ON | QJS_TURBO_OPT_FAST_POOLS_OFF | QJS_TURBO_OPT_FAST_POOLS_DEFAULT)
+
 typedef struct QJSTurboOptions {
     uint32_t struct_size;       /* sizeof(QJSTurboOptions) or 0 */
     int32_t own_bytecode_tail;  /* QJS_TURBO_DEFAULT(-1), OFF(0 = PIC-only), ON(1) */
@@ -40,7 +62,8 @@ typedef struct QJSTurboOptions {
     int32_t frame_backend;      /* QJS_TURBO_DEFAULT(-1), OFF(0 = C VM), ON(1 = native if built) */
     int32_t hybrid_gc;          /* QJS_TURBO_DEFAULT(-1), OFF(0), ON(1) */
     int32_t binding_cell;       /* QJS_TURBO_DEFAULT(-1), OFF(0), ON(1) */
-    uint32_t reserved[4];
+    uint32_t flags;             /* bitmask of QJS_TURBO_OPT_* (0 = leave unchanged) */
+    uint32_t reserved[3];
 } QJSTurboOptions;
 
 typedef struct QJSTurboInfo {
@@ -60,7 +83,8 @@ typedef struct QJSTurboInfo {
         property_ic_enabled; /* 1 if property_ic active for rt (or process default if rt==NULL) */
     uint8_t hybrid_gc_compiled; /* 1 if QJS_HYBRID_GC compiled in */
     uint8_t pregenerated_asm;   /* 1 if built from pre-generated assembly */
-    uint8_t reserved_flags;
+    /* 1 if fast value pools are enabled for rt, or for JS_NewRuntime() default when rt == NULL */
+    uint8_t fast_value_pools_enabled;
     uint32_t property_ic_warmup;     /* effective warmup threshold (0 = eager) */
     uint32_t property_ic_slab_count; /* live IC slabs in rt (0 if rt==NULL) */
     uint32_t reserved_u32;
@@ -78,11 +102,56 @@ static inline void QJS_TurboOptionsInit(QJSTurboOptions *opts)
     opts->frame_backend = QJS_TURBO_DEFAULT;
     opts->hybrid_gc = QJS_TURBO_DEFAULT;
     opts->binding_cell = QJS_TURBO_DEFAULT;
+    opts->flags = 0;
     opts->reserved[0] = 0;
     opts->reserved[1] = 0;
     opts->reserved[2] = 0;
-    opts->reserved[3] = 0;
 }
+
+/* Write (source_len, source_offset) relative to the runtime's immutable source
+ * buffer (registered via QJS_SetImmutableSource) instead of duplicating function
+ * source strings into serialized bytecode (both standard wire and QBC v2).
+ * In standard wire format, also enables 4-byte-aligned inline pc2line headers. */
+#ifndef JS_WRITE_OBJ_SOURCE_OFFSETS
+#define JS_WRITE_OBJ_SOURCE_OFFSETS (1 << 6)
+#endif
+
+/* Opt-in standard wire format flag to emit pc2line_len in the function header
+ * so JS_ReadObject allocates pc2line_buf inline with JSFunctionBytecode.
+ * Kept opt-in so default JS_WriteObject stays 100% QuickJS-NG 0.18.0 wire-compatible. */
+#ifndef JS_WRITE_OBJ_INLINE_PC2LINE
+#define JS_WRITE_OBJ_INLINE_PC2LINE (1 << 7)
+#endif
+
+/* Register a process-owned read-only source mapping whose lifetime outlives
+ * JS_FreeRuntime(rt). Functions whose source lies in [base, base + len] skip
+ * heap duplication at compile/load time and never free the borrowed pointer.
+ * Bytecode deserialization (JS_ReadObject / QJS_ReadLazyBytecode) safely accepts
+ * exact-length non-NUL-terminated mmap mappings; buffers passed directly to
+ * JS_Eval() must still satisfy quickjs.h's base[len] == '\0' sentinel contract.
+ * Pass (NULL, 0) to clear the active offset-resolution mapping (previously
+ * registered spans remain tracked for safe function teardown until JS_FreeRuntime). */
+JS_EXTERN void QJS_SetImmutableSource(JSRuntime *rt, const char *base, size_t len);
+
+/* Enable or disable dynamic code generation (eval / Function / AsyncFunction /
+ * GeneratorFunction / AsyncGeneratorFunction constructors) for ctx.
+ * Default is allowed (true). When disallowed, dynamic code throws EvalError.
+ * Requires the Turbo core overlay (QJS_ENABLE_TURBO_CORE_OVERLAY=ON, the default).
+ * When built with QJS_TURBO_NO_CORE_OVERLAY, QJS_SetAllowDynamicCode(ctx, false)
+ * raises an InternalError on ctx and leaves QJS_GetAllowDynamicCode(ctx) == true.
+ * Because JS_Eval() does not halt on a pre-existing pending exception, security-critical
+ * sandboxes MUST check !QJS_GetAllowDynamicCode(ctx) (and clear/abort on failure)
+ * immediately after calling QJS_SetAllowDynamicCode(ctx, false). */
+JS_EXTERN void QJS_SetAllowDynamicCode(JSContext *ctx, bool allow);
+JS_EXTERN bool QJS_GetAllowDynamicCode(JSContext *ctx);
+
+/* Query the original native Error creation location captured at backtrace time,
+ * independent of user mutations to Error.prototype.stack or err.stack.
+ * Skips frames without debug line info (e.g. stripped bootstrap bytecode).
+ * *filename receives a caller-owned JSValue string (or JS_UNDEFINED if absent),
+ * *line is 1-based (0 if absent), *column is 0-based (-1 if absent). */
+JS_EXTERN void QJS_GetErrorSourceLocation(JSContext *ctx, JSValueConst error, JSValue *filename,
+                                          int *line, int *column);
 
 /* Set/query process-wide defaults without getenv() or constructor priority races.
  * Returns 0 on success, < 0 on invalid arguments. */
@@ -90,7 +159,7 @@ JS_EXTERN int QJS_SetTurboDefaults(const QJSTurboOptions *opts);
 JS_EXTERN void QJS_GetTurboDefaults(QJSTurboOptions *opts);
 
 /* Configure per-runtime turbo options (property_ic, property_ic_warmup, frame_backend,
- * hybrid_gc, binding_cell). Process-wide own_bytecode_tail must be left as
+ * hybrid_gc, binding_cell, flags). Process-wide own_bytecode_tail must be left as
  * QJS_TURBO_DEFAULT here and configured via QJS_SetTurboDefaults().
  * Note on hot-toggling binding_cell: ON->OFF invalidates cached cells immediately and
  * OFF->ON re-learns global read sites on subsequent calls; however, already-warmed global
@@ -183,19 +252,92 @@ static inline void QJS_GCSchedulerConfigInit(QJSGCSchedulerConfig *cfg)
 }
 
 /* Configure per-runtime GUI frame-budget GC scheduler.
+ * Requires QJS_HYBRID_GC=ON with Hybrid GC / Fast RC active on the runtime.
  * Setting sync_free_budget == 0 immediately drains any pending deferred_free_stack.
- * Returns 0 on success, < 0 on invalid arguments. */
+ * Lowering max_deferred_objs drains excess queued nodes down to the new cap.
+ * Disabling hybrid_gc via JS_SetRuntimeTurboOptions(..., QJS_TURBO_OFF) drains pending
+ * deferred nodes and symmetrically resets sync_free_budget, max_deferred_objs, and in_frame.
+ * Returns 0 on success, < 0 on invalid arguments, re-entrant GC/finalizer call, or if
+ * sync_free_budget > 0 while Hybrid GC / Fast RC is disabled. */
 JS_EXTERN int QJS_SetGCScheduler(JSRuntime *rt, const QJSGCSchedulerConfig *cfg);
 
 /* Mark start (in_frame != 0) or end (in_frame == 0) of a latency-critical render frame.
+ * Requires QJS_HYBRID_GC=ON with Hybrid GC active (no-op when disabled).
  * While in_frame != 0, automatic GC stays on Minor GC and defers Full GC escalation
  * (unless near malloc_limit or hitting the emergency heap safety ceiling). */
 JS_EXTERN void QJS_SetGCFrameMode(JSRuntime *rt, int in_frame);
 
 /* Drive deferred subtree teardown + Minor/Full GC within a monotonic microsecond budget.
+ * Requires QJS_HYBRID_GC=ON with Hybrid GC active (returns QJS_GC_IDLE_DONE when disabled).
  * budget_us > 0: VSync idle slice (e.g., 1500 us); skips Full GC when estimate > remaining budget.
  * budget_us == 0: Unbounded quiescent idle sweep (drains all deferred frees + runs pending Full GC). */
 JS_EXTERN QJSGCIdleStatus QJS_RunGCIdle(JSRuntime *rt, uint64_t budget_us);
+
+/* Unified QBC v2 (lazy mmap-friendly .qbc bytecode container):
+ * - Header magic 'Q','B','C','\0' + version=2 (disjoint from legacy .qbc single-byte BC_VERSION).
+ * - Functions and atoms stay in the mapped image until actually called/referenced.
+ * - JS_WriteObject(..., JS_WRITE_OBJ_BYTECODE | QJS_WRITE_OBJ_LAZY) writes QBC v2 for compiled
+ *   function bytecode while keeping default JS_WriteObject 100% QuickJS-NG wire-compatible.
+ * - JS_ReadObject(..., JS_READ_OBJ_BYTECODE) transparently reads both legacy .qbc and QBC v2
+ *   (making a runtime-owned copy of QBC v2 so callers may free buf immediately).
+ * - QJS_ReadLazyBytecode() supports zero-copy mmap for QBC v2 AND transparently falls back to
+ *   JS_ReadObject() for legacy .qbc (invoking release_fn once).
+ * - Scope: QBC v2 supports compiled classic scripts (JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY)
+ *   and non-capturing bytecode closures (closure_var_count == 0). Top-level ES Modules
+ *   (JS_TAG_MODULE from JS_EVAL_TYPE_MODULE) are not wrapped in QBC v2: QJS_WriteLazyBytecode*
+ *   rejects JS_TAG_MODULE with TypeError, while JS_WriteObject(..., JS_WRITE_OBJ_BYTECODE |
+ *   QJS_WRITE_OBJ_LAZY) transparently falls back to standard QuickJS-NG .qbc (BC_VERSION).
+ * - Intended for trusted local compilation caches (same trust boundary as JS_ReadObject);
+ *   Function.prototype.toString() source text is stripped unless written with
+ *   JS_WRITE_OBJ_SOURCE_OFFSETS against a QJS_SetImmutableSource() mapping. */
+#define QJS_WRITE_OBJ_LAZY (1 << 16)
+
+typedef void QJSBufferReleaseFunc(void *opaque, const uint8_t *buf, size_t len);
+
+typedef struct QJSLazyBytecodeStats {
+    uint32_t funcs_total;
+    uint32_t funcs_materialized;
+    uint32_t atoms_total;
+    uint32_t atoms_interned;
+} QJSLazyBytecodeStats;
+
+typedef struct QJSLazyImage QJSLazyImage;
+
+/* Serialize a compiled script or non-capturing bytecode closure into a QBC v2 buffer.
+ * The returned buffer is allocated via the runtime allocator (js_malloc); caller owns it
+ * and MUST release it with js_free(ctx, buf) / js_free_rt(rt, buf) (never libc free()). */
+JS_EXTERN uint8_t *QJS_WriteLazyBytecode(JSContext *ctx, size_t *psize, JSValueConst obj,
+                                         int flags);
+/* Serialize one or more compiled functions / non-capturing bytecode closures into a single shared
+ * QBC v2 image (funcs[0] becomes the primary root returned by QJS_ReadLazyBytecode;
+ * out_func_ids[0..count-1], if non-NULL, receives each entry's func_id for on-demand instantiation
+ * via QJS_NewLazyClosure). Top-level entry functions must have closure_var_count == 0 (JS_TAG_MODULE
+ * is rejected with TypeError). The returned buffer is allocated via the runtime allocator
+ * (js_malloc); caller owns it and MUST release it with js_free(ctx, buf) / js_free_rt(rt, buf)
+ * (never libc free()).
+ * Call QJS_RetainLazyImage() on the unmaterialized root (or closure) returned by
+ * QJS_ReadLazyBytecode() before JS_EvalFunction(), and release the retained handle via
+ * QJS_ReleaseLazyImage() before JS_FreeRuntime(). Note: QJS_RetainLazyImage() returns NULL when
+ * QJS_ReadLazyBytecode() transparently loaded a legacy .qbc blob, and QJS_NewLazyClosure()
+ * allocates a fresh lazy closure per call (module loaders should invoke it once per func_id). */
+JS_EXTERN uint8_t *QJS_WriteLazyBytecodeEntries(JSContext *ctx, size_t *psize, uint32_t count,
+                                                const JSValueConst *funcs, uint32_t *out_func_ids,
+                                                int flags);
+JS_EXTERN JSValue QJS_ReadLazyBytecode(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                       QJSBufferReleaseFunc *release_fn, void *opaque, int flags);
+JS_EXTERN QJSLazyImage *QJS_RetainLazyImage(JSContext *ctx, JSValueConst lazy_func);
+JS_EXTERN void QJS_ReleaseLazyImage(JSRuntime *rt, QJSLazyImage *img);
+JS_EXTERN JSValue QJS_NewLazyClosure(JSContext *ctx, QJSLazyImage *img, uint32_t func_id);
+JS_EXTERN void QJS_GetLazyBytecodeStats(JSRuntime *rt, QJSLazyBytecodeStats *out);
+
+/* Cold-start working-set window: suppresses redundant intermediate GC sweeps while monotonically
+ * building the initial heap (up to budget_bytes, clamped safely below malloc_limit) and restores
+ * normal dynamic 1.5x GC threshold in O(1) time upon completion.
+ * Temporarily enables frame-mode Full-GC suppression (QJS_SetGCFrameMode(rt, 1)) while active;
+ * nested calls are reference-counted and QJS_EndStartupGCWindow(rt) restores the prior in_frame
+ * state captured by the outermost QJS_BeginStartupGCWindow(rt, ...) rather than forcing it to 0. */
+JS_EXTERN void QJS_BeginStartupGCWindow(JSRuntime *rt, size_t budget_bytes);
+JS_EXTERN void QJS_EndStartupGCWindow(JSRuntime *rt);
 
 #ifdef __cplusplus
 }

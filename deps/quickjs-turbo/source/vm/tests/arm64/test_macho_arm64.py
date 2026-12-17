@@ -28,6 +28,7 @@ from arm64.macos.record_native import (
     ARM64_VM_EPILOGUE_BYTES,
     ARM64_VM_FP_LR_REGS,
     ARM64_VM_PROLOGUE_BYTES,
+    FAST_OPT_LEAVES,
     UNWIND_ARM64_MODE_DWARF,
     UNWIND_ARM64_MODE_FRAMELESS,
     verify_alias_identity,
@@ -38,6 +39,7 @@ from arm64.macos.record_native import (
 )
 from common.macho.verify import (
     has_unwind_coverage,
+    is_cmake_option_on,
     lookup_compact_unwind,
     parse_compact_unwind,
 )
@@ -706,6 +708,29 @@ rejects(
     ),
     match="ends early at 0x10018fd00",
 )
+
+# Verify ARM64 ld64 hot-order.txt stays 1:1 aligned with every FAST_OPT_LEAVES symbol.
+hot_order_syms = {
+    line.strip()
+    for line in (Path(__file__).resolve().parents[2] / "cmake/arm64/macos/hot-order.txt")
+    .read_text(encoding="utf-8")
+    .splitlines()
+    if line.strip() and not line.strip().startswith("#")
+}
+missing_hot_order = [sym for sym in FAST_OPT_LEAVES if ("_" + sym) not in hot_order_syms]
+assert not missing_hot_order, f"FAST_OPT_LEAVES missing from hot-order.txt: {missing_hot_order}"
+
+import tempfile
+
+with tempfile.TemporaryDirectory() as _cache_tmp:
+    _sub = Path(_cache_tmp) / "sub"
+    _sub.mkdir()
+    assert not is_cmake_option_on(_sub, "QJS_DISABLE_PARSER")
+    (Path(_cache_tmp) / "CMakeCache.txt").write_text(
+        "QJS_DISABLE_PARSER:BOOL=ON\nQJS_HYBRID_GC:BOOL=OFF\n", encoding="utf-8"
+    )
+    assert is_cmake_option_on(_sub, "QJS_DISABLE_PARSER")
+    assert not is_cmake_option_on(_sub, "QJS_HYBRID_GC")
 
 print(
     f"MACHO_ARM64_POLICY_OK cputype={hex(CPU_TYPE_ARM64)} "

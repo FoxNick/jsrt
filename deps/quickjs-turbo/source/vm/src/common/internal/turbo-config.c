@@ -44,6 +44,7 @@ static QJS_TURBO_ATOMIC_I32 g_property_ic_warmup = -1;
 static QJS_TURBO_ATOMIC_I32 g_frame_backend = QJS_TURBO_DEFAULT;
 static QJS_TURBO_ATOMIC_I32 g_hybrid_gc = QJS_TURBO_DEFAULT;
 static QJS_TURBO_ATOMIC_I32 g_binding_cell = QJS_TURBO_DEFAULT;
+static QJS_TURBO_ATOMIC_I32 g_fast_value_pools = QJS_TURBO_DEFAULT;
 static QJS_TURBO_ATOMIC_U32 g_runtime_mega_serial = 0;
 #if defined(__STDC_NO_ATOMICS__) && !defined(_WIN32) && !defined(__GNUC__) && !defined(__clang__)
 static pthread_mutex_t g_runtime_mega_serial_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -66,6 +67,16 @@ void qjs_turbo_register_own_bytecode_hooks(qjs_turbo_tail_apply_fn apply_fn,
 static int valid_tristate(int32_t v)
 {
     return v == QJS_TURBO_DEFAULT || v == QJS_TURBO_OFF || v == QJS_TURBO_ON;
+}
+
+static int valid_options_flags(uint32_t flags)
+{
+    uint32_t fp_bits = flags & QJS_TURBO_OPT_VALID_MASK;
+    if ((flags & ~QJS_TURBO_OPT_VALID_MASK) != 0u)
+        return 0;
+    if ((fp_bits & (fp_bits - 1u)) != 0u)
+        return 0;
+    return 1;
 }
 
 int qjs_turbo_own_bytecode_tail_disabled(void)
@@ -147,6 +158,18 @@ int qjs_turbo_default_binding_cell_disabled(void)
     return getenv("QJS_DISABLE_FRAME_BINDING_CELL") != NULL;
 }
 
+int qjs_turbo_default_fast_value_pools(void)
+{
+    int32_t v = QJS_TURBO_LOAD_I32(&g_fast_value_pools);
+    if (v == QJS_TURBO_OFF || v == QJS_TURBO_ON)
+        return v;
+    if (getenv("QJS_DISABLE_FAST_VALUE_POOLS") != NULL)
+        return QJS_TURBO_OFF;
+    if (getenv("QJS_ENABLE_CUSTOM_ALLOC_FAST_POOLS") != NULL)
+        return QJS_TURBO_ON;
+    return QJS_TURBO_DEFAULT;
+}
+
 JS_EXTERN int QJS_SetTurboDefaults(const QJSTurboOptions *opts)
 {
     if (!opts)
@@ -155,7 +178,8 @@ JS_EXTERN int QJS_SetTurboDefaults(const QJSTurboOptions *opts)
         return -1;
     if (!valid_tristate(opts->own_bytecode_tail) || !valid_tristate(opts->property_ic) ||
         !valid_tristate(opts->frame_backend) || !valid_tristate(opts->hybrid_gc) ||
-        !valid_tristate(opts->binding_cell) || opts->property_ic_warmup < QJS_TURBO_DEFAULT)
+        !valid_tristate(opts->binding_cell) || opts->property_ic_warmup < QJS_TURBO_DEFAULT ||
+        !valid_options_flags(opts->flags))
         return -1;
 
     if (opts->own_bytecode_tail != QJS_TURBO_DEFAULT) {
@@ -179,11 +203,18 @@ JS_EXTERN int QJS_SetTurboDefaults(const QJSTurboOptions *opts)
         QJS_TURBO_STORE_I32(&g_hybrid_gc, opts->hybrid_gc);
     if (opts->binding_cell != QJS_TURBO_DEFAULT)
         QJS_TURBO_STORE_I32(&g_binding_cell, opts->binding_cell);
+    if (opts->flags & QJS_TURBO_OPT_FAST_POOLS_ON)
+        QJS_TURBO_STORE_I32(&g_fast_value_pools, QJS_TURBO_ON);
+    else if (opts->flags & QJS_TURBO_OPT_FAST_POOLS_OFF)
+        QJS_TURBO_STORE_I32(&g_fast_value_pools, QJS_TURBO_OFF);
+    else if (opts->flags & QJS_TURBO_OPT_FAST_POOLS_DEFAULT)
+        QJS_TURBO_STORE_I32(&g_fast_value_pools, QJS_TURBO_DEFAULT);
     return 0;
 }
 
 JS_EXTERN void QJS_GetTurboDefaults(QJSTurboOptions *opts)
 {
+    int32_t fp;
     if (!opts)
         return;
     QJS_TurboOptionsInit(opts);
@@ -193,6 +224,11 @@ JS_EXTERN void QJS_GetTurboDefaults(QJSTurboOptions *opts)
     opts->frame_backend = QJS_TURBO_LOAD_I32(&g_frame_backend);
     opts->hybrid_gc = QJS_TURBO_LOAD_I32(&g_hybrid_gc);
     opts->binding_cell = QJS_TURBO_LOAD_I32(&g_binding_cell);
+    fp = QJS_TURBO_LOAD_I32(&g_fast_value_pools);
+    if (fp == QJS_TURBO_ON)
+        opts->flags |= QJS_TURBO_OPT_FAST_POOLS_ON;
+    else if (fp == QJS_TURBO_OFF)
+        opts->flags |= QJS_TURBO_OPT_FAST_POOLS_OFF;
 }
 
 JS_EXTERN int QJS_DebugIsSupported(void)
@@ -319,6 +355,15 @@ JS_EXTERN int JS_SetRuntimeTurboOptions(JSRuntime *rt, const QJSTurboOptions *op
         return -1;
     if (opts->struct_size != 0 && opts->struct_size != sizeof(*opts))
         return -1;
+    if (!valid_tristate(opts->own_bytecode_tail) || !valid_tristate(opts->property_ic) ||
+        !valid_tristate(opts->frame_backend) || !valid_tristate(opts->hybrid_gc) ||
+        !valid_tristate(opts->binding_cell) || opts->property_ic_warmup < QJS_TURBO_DEFAULT ||
+        !valid_options_flags(opts->flags))
+        return -1;
+    if (opts->own_bytecode_tail != QJS_TURBO_DEFAULT)
+        return -1;
+    if ((opts->flags & QJS_TURBO_OPT_FAST_POOLS_ON) != 0u)
+        return -1;
     return 0;
 }
 
@@ -353,6 +398,68 @@ JS_EXTERN int QJS_GetTurboInfo(JSRuntime *rt, QJSTurboInfo *info)
     return 0;
 }
 
+JS_EXTERN int QJS_GetDateValue(JSContext *ctx, JSValueConst v, double *epoch_ms)
+{
+    uint8_t *bc;
+    size_t bc_len = 0;
+    JSValue num;
+    double d = 0.0;
+
+    if (!ctx || !epoch_ms)
+        return -1;
+    if (!JS_IsDate(v)) {
+        JS_ThrowTypeError(ctx, "not a Date object");
+        return -1;
+    }
+    /* Pure-C internal [[DateValue]] extraction via wire format without invoking any JS or
+     * user-overridable Date.prototype / globalThis.Date lookups:
+     * JS_WriteObject emits [BC_VERSION(1), csum(4), atom_count=0(1), BC_TAG_DATE(1), <Number>]. */
+    bc = JS_WriteObject(ctx, &bc_len, v, 0);
+    if (!bc)
+        return -1;
+    if (bc_len < 8u || bc[5] != 0u) {
+        js_free(ctx, bc);
+        JS_ThrowTypeError(ctx, "not a Date object");
+        return -1;
+    }
+    memset(bc + 1, 0xFF, 4);
+    memmove(bc + 6, bc + 7, bc_len - 7u);
+    num = JS_ReadObject(ctx, bc, bc_len - 1u, 0);
+    js_free(ctx, bc);
+    if (JS_IsException(num))
+        return -1;
+    if (!JS_IsNumber(num) || JS_ToFloat64(ctx, &d, num) < 0) {
+        JS_FreeValue(ctx, num);
+        JS_ThrowTypeError(ctx, "not a Date object");
+        return -1;
+    }
+    JS_FreeValue(ctx, num);
+    *epoch_ms = d;
+    return 0;
+}
+
+JS_EXTERN JSValue QJS_NewArrayBufferAlias(JSContext *ctx, JSValueConst obj)
+{
+    (void)obj;
+    return ctx ? JS_ThrowTypeError(ctx, "ArrayBuffer alias requires turbo core overlay")
+               : JS_EXCEPTION;
+}
+
+JS_EXTERN int JS_IsHardUnwindActive(JSRuntime *rt)
+{
+    (void)rt;
+    return 0;
+}
+
+JS_EXTERN int JS_ConsumeHardUnwindException(JSContext *ctx, JSHardUnwindDiag *out_diag)
+{
+    if (!ctx)
+        return -1;
+    if (out_diag)
+        memset(out_diag, 0, sizeof(*out_diag));
+    return 0;
+}
+
 JS_EXTERN int QJS_SetGCScheduler(JSRuntime *rt, const QJSGCSchedulerConfig *cfg)
 {
     if (!rt || !cfg)
@@ -361,7 +468,7 @@ JS_EXTERN int QJS_SetGCScheduler(JSRuntime *rt, const QJSGCSchedulerConfig *cfg)
         return -1;
     if (cfg->reserved[0] != 0 || cfg->reserved[1] != 0)
         return -1;
-    return 0;
+    return (cfg->sync_free_budget > 0) ? -1 : 0;
 }
 
 JS_EXTERN void QJS_SetGCFrameMode(JSRuntime *rt, int in_frame)
@@ -375,5 +482,123 @@ JS_EXTERN QJSGCIdleStatus QJS_RunGCIdle(JSRuntime *rt, uint64_t budget_us)
     (void)rt;
     (void)budget_us;
     return QJS_GC_IDLE_DONE;
+}
+
+JS_EXTERN uint8_t *QJS_WriteLazyBytecode(JSContext *ctx, size_t *psize, JSValueConst obj, int flags)
+{
+    if (psize)
+        *psize = 0;
+    if (!ctx)
+        return NULL;
+    return JS_WriteObject(ctx, psize, obj,
+                          JS_WRITE_OBJ_BYTECODE |
+                              (flags & (JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_STRIP_DEBUG |
+                                        JS_WRITE_OBJ_SOURCE_OFFSETS)));
+}
+
+JS_EXTERN uint8_t *QJS_WriteLazyBytecodeEntries(JSContext *ctx, size_t *psize, uint32_t count,
+                                                const JSValueConst *funcs, uint32_t *out_func_ids,
+                                                int flags)
+{
+    if (psize)
+        *psize = 0;
+    if (!ctx)
+        return NULL;
+    if (count == 1u && funcs) {
+        if (out_func_ids)
+            out_func_ids[0] = 0u;
+        return QJS_WriteLazyBytecode(ctx, psize, funcs[0], flags);
+    }
+    JS_ThrowTypeError(ctx, "multi-entry lazy bytecode requires turbo core overlay");
+    return NULL;
+}
+
+JS_EXTERN JSValue QJS_ReadLazyBytecode(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                       QJSBufferReleaseFunc *release_fn, void *opaque, int flags)
+{
+    if (!ctx) {
+        if (release_fn)
+            release_fn(opaque, buf, buf_len);
+        return JS_EXCEPTION;
+    }
+    JSValue res = JS_ReadObject(
+        ctx, buf, buf_len,
+        JS_READ_OBJ_BYTECODE |
+            (flags & (JS_READ_OBJ_ROM_DATA | JS_READ_OBJ_SAB | JS_READ_OBJ_REFERENCE)));
+    if (release_fn)
+        release_fn(opaque, buf, buf_len);
+    return res;
+}
+
+JS_EXTERN QJSLazyImage *QJS_RetainLazyImage(JSContext *ctx, JSValueConst lazy_func)
+{
+    (void)ctx;
+    (void)lazy_func;
+    return NULL;
+}
+
+JS_EXTERN void QJS_ReleaseLazyImage(JSRuntime *rt, QJSLazyImage *img)
+{
+    (void)rt;
+    (void)img;
+}
+
+JS_EXTERN JSValue QJS_NewLazyClosure(JSContext *ctx, QJSLazyImage *img, uint32_t func_id)
+{
+    (void)img;
+    (void)func_id;
+    return ctx ? JS_ThrowTypeError(ctx, "lazy bytecode overlay disabled") : JS_EXCEPTION;
+}
+
+JS_EXTERN void QJS_GetLazyBytecodeStats(JSRuntime *rt, QJSLazyBytecodeStats *out)
+{
+    (void)rt;
+    if (out)
+        memset(out, 0, sizeof(*out));
+}
+
+JS_EXTERN void QJS_BeginStartupGCWindow(JSRuntime *rt, size_t budget_bytes)
+{
+    (void)rt;
+    (void)budget_bytes;
+}
+
+JS_EXTERN void QJS_EndStartupGCWindow(JSRuntime *rt)
+{
+    (void)rt;
+}
+
+JS_EXTERN void QJS_SetImmutableSource(JSRuntime *rt, const char *base, size_t len)
+{
+    (void)rt;
+    (void)base;
+    (void)len;
+}
+
+JS_EXTERN void QJS_SetAllowDynamicCode(JSContext *ctx, bool allow)
+{
+    if (ctx && !allow) {
+        (void)JS_ThrowInternalError(
+            ctx, "QJS_SetAllowDynamicCode(false) requires QJS_ENABLE_TURBO_CORE_OVERLAY=ON");
+    }
+}
+
+JS_EXTERN bool QJS_GetAllowDynamicCode(JSContext *ctx)
+{
+    (void)ctx;
+    return true;
+}
+
+JS_EXTERN void QJS_GetErrorSourceLocation(JSContext *ctx, JSValueConst error, JSValue *filename,
+                                          int *line, int *column)
+{
+    (void)ctx;
+    (void)error;
+    if (filename)
+        *filename = JS_UNDEFINED;
+    if (line)
+        *line = 0;
+    if (column)
+        *column = -1;
 }
 #endif

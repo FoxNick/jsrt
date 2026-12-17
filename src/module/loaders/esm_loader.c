@@ -665,7 +665,7 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     MODULE_DEBUG_LOADER("Loaded content for %s (%zu bytes)", resolved_path, file_result.size);
 
     // Normalize path (remove ./ components that confuse package.json lookup)
-    char* normalized_path = resolved_path;
+    char* normalized_path = (char*)resolved_path;  // resolved_path is const; we never mutate it here
     if (strstr(resolved_path, "/./")) {
       char* clean = malloc(strlen(resolved_path) + 1);
       if (clean) {

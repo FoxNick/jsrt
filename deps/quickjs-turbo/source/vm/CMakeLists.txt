@@ -455,6 +455,7 @@ if(QJS_BACKPORT_PORTABLE_REGEXP
     # Native workers share this common engine and its wire translation;
     # the portable backend selects the same ordinary C through its option.
     set(qjs_use_turbo_regexp ON)
+    list(APPEND qjs_defines QJS_USE_TURBO_REGEXP)
     list(REMOVE_ITEM qjs_sources "${QJS_UPSTREAM_DIR}/libregexp.c")
     list(APPEND qjs_sources src/common/regexp/libregexp.c
          src/common/regexp/unicode/regexp-unicode.c)
@@ -1261,7 +1262,14 @@ if(QJS_BUILD_CLI)
     # Test262 runner
     #
 
-    if(NOT EMSCRIPTEN)
+    if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        add_executable(run-test262 tests/wasm/wasi_run_test262.c)
+        add_qjs_libc_if_needed(run-test262)
+        target_include_directories(run-test262 PRIVATE "${QJS_UPSTREAM_DIR}")
+        target_compile_definitions(run-test262 PRIVATE ${qjs_defines})
+        target_link_libraries(run-test262 PRIVATE qjs)
+        target_link_options(run-test262 PRIVATE -Wl,-z,stack-size=1048576)
+    elseif(NOT EMSCRIPTEN)
         add_executable(run-test262 "${QJS_UPSTREAM_DIR}/run-test262.c")
         add_qjs_libc_if_needed(run-test262)
         target_compile_definitions(run-test262 PRIVATE ${qjs_defines})
