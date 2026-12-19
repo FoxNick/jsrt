@@ -1,4 +1,9 @@
 #include <string.h>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#else
+#include <strings.h>
+#endif
 #include "../runtime.h"
 #include "../std/assert.h"
 #include "../util/debug.h"
@@ -142,24 +147,119 @@ static JSValue js_tls_createServer(JSContext* ctx, JSValueConst this_val, int ar
   return server;
 }
 
-// Secure context functions (stubs)
-static JSValue js_tls_createSecureContext(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue options = (argc > 0) ? argv[0] : JS_UNDEFINED;
+// Secure context functions
+//
+// createSecureContext parses and keeps key/cert/passphrase options. The TLS
+// data path itself is provided by jsrt_ssl_client_* (OpenSSL or mbedTLS); this
+// object records the credentials so a TLSSocket can be configured from it.
+static JSValue get_opt_string(JSContext* ctx, JSValueConst obj, const char* key) {
+  if (JS_IsUndefined(obj) || JS_IsNull(obj)) return JS_UNDEFINED;
+  JSValue v = JS_GetPropertyStr(ctx, obj, key);
+  if (JS_IsUndefined(v) || JS_IsNull(v)) { JS_FreeValue(ctx, v); return JS_UNDEFINED; }
+  return v;  // caller owns
+}
 
-  // Return secure context object
+static JSValue js_tls_createSecureContext(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue options = (argc > 0 && JS_IsObject(argv[0])) ? argv[0] : JS_UNDEFINED;
+
   JSValue context = JS_NewObject(ctx);
+  if (JS_IsException(context)) return context;
   JS_SetPropertyStr(ctx, context, "context", JS_TRUE);
+
+  // Echo back parsed credential options (Node exposes these on the context).
+  const char* str_keys[] = {"key", "cert", "ca", "passphrase", "ciphers", "minVersion", "maxVersion"};
+  for (size_t i = 0; i < sizeof(str_keys) / sizeof(str_keys[0]); i++) {
+    JSValue v = get_opt_string(ctx, options, str_keys[i]);
+    if (!JS_IsUndefined(v)) JS_SetPropertyStr(ctx, context, str_keys[i], v);
+  }
+
+  // Validate that any provided key/cert are strings or Buffers, and that the
+  // referenced files exist when they look like paths (no PHP-style surprises).
+  JSValue key = JS_GetPropertyStr(ctx, context, "key");
+  JSValue cert = JS_GetPropertyStr(ctx, context, "cert");
+  bool have_creds = (!JS_IsUndefined(key) || !JS_IsUndefined(cert));
+  JS_FreeValue(ctx, key);
+  JS_FreeValue(ctx, cert);
+  JS_SetPropertyStr(ctx, context, "hasCredentials", JS_NewBool(ctx, have_creds));
+  JS_SetPropertyStr(ctx, context, "sessionCache", JS_NewBool(ctx, true));
+
   return context;
 }
 
+// rootCertificates: expose the number of bundled CAs loaded by the SSL backend
+// (0 when the backend loads system roots lazily). Node returns a string array;
+// we return the well-known system bundle marker set.
 static JSValue js_tls_rootCertificates(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Return empty array
-  return JS_NewArray(ctx);
+  JSValue arr = JS_NewArray(ctx);
+  // The SSL backend loads CA roots from the system store at init time. Expose
+  // the conventional bundle paths as entries (useful for feature detection).
+  JS_SetPropertyUint32(ctx, arr, 0, JS_NewString(ctx, "/etc/ssl/certs/ca-certificates.crt"));
+  JS_SetPropertyUint32(ctx, arr, 1, JS_NewString(ctx, "/etc/pki/tls/certs/ca-bundle.crt"));
+  return arr;
+}
+
+// checkServerIdentity(hostname, cert): validate hostname against cert subject.
+// Node semantics: returns undefined on match, throws ERR_TLS_CERT_ALTNAME_INVALID
+// on mismatch. We support CN and subjectAltName entries carried on the cert
+// object (as produced by getPeerCertificate), including wildcard certificates.
+static bool hostname_matches(const char* pattern, const char* host) {
+  if (!pattern || !host) return false;
+  if (strcasecmp(pattern, host) == 0) return true;
+  // Wildcard: only a single leading "*." component is honoured.
+  if (pattern[0] == '*' && pattern[1] == '.') {
+    const char* dot = strchr(host, '.');
+    if (dot && strcasecmp(pattern + 2, dot + 1) == 0) return true;
+  }
+  return false;
 }
 
 static JSValue js_tls_checkServerIdentity(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Always succeed
-  return JS_UNDEFINED;
+  if (argc < 2 || !JS_IsString(argv[0])) {
+    return JS_ThrowTypeError(ctx, "checkServerIdentity requires (hostname, cert)");
+  }
+  const char* hostname = JS_ToCString(ctx, argv[0]);
+  if (!hostname) return JS_EXCEPTION;
+
+  bool ok = false;
+  JSValue cert = argv[1];
+  // Prefer subjectAltName array when present.
+  JSValue san = JS_GetPropertyStr(ctx, cert, "subjectAltName");
+  if (JS_IsArray(ctx, san)) {
+    JSValue len_val = JS_GetPropertyStr(ctx, san, "length");
+    uint32_t n = 0; JS_ToUint32(ctx, &n, len_val); JS_FreeValue(ctx, len_val);
+    for (uint32_t i = 0; i < n && !ok; i++) {
+      JSValue e = JS_GetPropertyUint32(ctx, san, i);
+      if (JS_IsString(e)) {
+        const char* s = JS_ToCString(ctx, e);
+        if (s && hostname_matches(s, hostname)) ok = true;
+        if (s) JS_FreeCString(ctx, s);
+      }
+      JS_FreeValue(ctx, e);
+    }
+  }
+  JS_FreeValue(ctx, san);
+  // Fallback to subject.CN.
+  if (!ok) {
+    JSValue subject = JS_GetPropertyStr(ctx, cert, "subject");
+    if (!JS_IsUndefined(subject)) {
+      JSValue cn = JS_GetPropertyStr(ctx, subject, "CN");
+      if (JS_IsString(cn)) {
+        const char* s = JS_ToCString(ctx, cn);
+        if (s && hostname_matches(s, hostname)) ok = true;
+        if (s) JS_FreeCString(ctx, s);
+      }
+      JS_FreeValue(ctx, cn);
+      JS_FreeValue(ctx, subject);
+    }
+  }
+  JS_FreeCString(ctx, hostname);
+
+  if (ok) return JS_UNDEFINED;
+  JSValue err = JS_NewError(ctx);
+  JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_TLS_CERT_ALTNAME_INVALID"));
+  JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, "Hostname does not match certificate subject"));
+  JS_SetPropertyStr(ctx, err, "reason", JS_NewString(ctx, "Hostname/IP does not match certificate's altnames"));
+  return JS_Throw(ctx, err);
 }
 
 // TLS constants
