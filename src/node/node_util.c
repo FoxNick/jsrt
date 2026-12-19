@@ -1181,6 +1181,57 @@ JSValue JSRT_InitNodeUtil(JSContext* ctx) {
   JS_SetPropertyStr(ctx, util_obj, "promisify", promisify_fn);
   JS_SetPropertyStr(ctx, util_obj, "callbackify", JS_NewCFunction(ctx, js_util_callbackify, "callbackify", 1));
 
+  // util.abortable(signal[, options]) -> AsyncIterator (Node 22+)
+  // Yields once on each abort event; when throwIfAborted is set, next() rejects
+  // with the signal's reason instead of completing.
+  {
+    static const char abortable_js[] =
+      "(function(util){"
+      "  util.abortable = function abortable(signal, opts){"
+      "    if (!signal) throw new TypeError('signal is required');"
+      "    opts = opts || {};"
+      "    var throwIf = !!opts.throwIfAborted;"
+      "    var done = false;"
+      "    return {"
+      "      next: function(){"
+      "        if (signal.aborted) {"
+      "          if (done) return Promise.resolve({value: undefined, done: true});"
+      "          done = true;"
+      "          if (throwIf) return Promise.reject(signal.reason !== undefined ? signal.reason : new Error('aborted'));"
+      "          return Promise.resolve({value: undefined, done: false});"
+      "        }"
+      "        return new Promise(function(resolve){"
+      "          function onAbort(){"
+      "            signal.removeEventListener('abort', onAbort);"
+      "            if (done) return resolve({value: undefined, done: true});"
+      "            done = true;"
+      "            if (throwIf) resolve({__reject: signal.reason});"
+      "            else resolve({value: undefined, done: false});"
+      "          }"
+      "          signal.addEventListener('abort', onAbort, {once: true});"
+      "        }).then(function(r){"
+      "          if (r && r.__reject !== undefined) throw r.__reject;"
+      "          return r;"
+      "        });"
+      "      },"
+      "      return: function(){ done = true; return Promise.resolve({value: undefined, done: true}); },"
+      "      throw: function(e){ done = true; return Promise.reject(e); },"
+      "      [Symbol.asyncIterator]: function(){ return this; }"
+      "    };"
+      "  };"
+      "  return util;"
+      "})";
+    JSValue fn = JS_Eval(ctx, abortable_js, strlen(abortable_js) - 1, "<util-abortable>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &util_obj);
+      if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+      JS_FreeValue(ctx, r);
+    } else {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    JS_FreeValue(ctx, fn);
+  }
+
   // Deprecation and debugging
   JS_SetPropertyStr(ctx, util_obj, "deprecate", JS_NewCFunction(ctx, js_util_deprecate, "deprecate", 2));
   JS_SetPropertyStr(ctx, util_obj, "debuglog", JS_NewCFunction(ctx, js_util_debuglog, "debuglog", 1));

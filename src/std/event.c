@@ -445,6 +445,8 @@ typedef struct JSRT_EventListener {
   bool capture;
   bool once;
   bool passive;
+  bool removed;      /* marked for removal during dispatch (deferred free) */
+  bool dispatching;  /* callback currently on the stack */
   struct JSRT_EventListener* next;
 } JSRT_EventListener;
 
@@ -542,6 +544,8 @@ static JSValue JSRT_EventTargetAddEventListener(JSContext* ctx, JSValueConst thi
   listener->capture = false;
   listener->once = false;
   listener->passive = false;
+  listener->removed = false;
+  listener->dispatching = false;
 
   // Handle options parameter
   if (argc >= 3) {
@@ -630,16 +634,21 @@ static JSValue JSRT_EventTargetRemoveEventListener(JSContext* ctx, JSValueConst 
 
   while (current) {
     if (strcmp(current->type, type) == 0 && JS_VALUE_GET_PTR(current->callback) == JS_VALUE_GET_PTR(argv[1])) {
-      // Remove this listener
-      if (prev) {
-        prev->next = current->next;
+      // If this listener is currently being dispatched, defer the free to the
+      // dispatch loop (which holds a pointer to it). Marking alone prevents a
+      // use-after-free when a callback removes itself (e.g. once/abort wiring).
+      if (current->dispatching) {
+        current->removed = true;
       } else {
-        target->listeners = current->next;
+        if (prev) {
+          prev->next = current->next;
+        } else {
+          target->listeners = current->next;
+        }
+        free(current->type);
+        JS_FreeValue(ctx, current->callback);
+        free(current);
       }
-
-      free(current->type);
-      JS_FreeValue(ctx, current->callback);
-      free(current);
       break;
     }
     prev = current;
@@ -674,74 +683,55 @@ static JSValue JSRT_EventTargetDispatchEvent(JSContext* ctx, JSValueConst this_v
   // AT_TARGET while being dispatched and returns to NONE afterwards.
   event->eventPhase = 2;  // AT_TARGET
 
-  // Find matching listeners
-  JSRT_EventListener* listener = target->listeners;
-  JSRT_EventListener* toRemove = NULL;
+  // Mark all listeners as dispatching. Any removeEventListener() call made
+  // from within a callback will then only set `removed=true` instead of freeing
+  // the node, so the linked list stays stable while we iterate it. We free the
+  // marked nodes once dispatch completes.
+  for (JSRT_EventListener* l = target->listeners; l; l = l->next) l->dispatching = true;
 
+  JSRT_EventListener* listener = target->listeners;
   while (listener) {
-    if (strcmp(listener->type, event->type) == 0) {
-      // Call the listener
+    JSRT_EventListener* next = listener->next;
+    if (!listener->removed && strcmp(listener->type, event->type) == 0) {
+      // A once listener is logically removed as soon as it is invoked.
+      if (listener->once) listener->removed = true;
       JSValue result = JS_Call(ctx, listener->callback, this_val, 1, argv);
       if (JS_IsException(result)) {
         JS_FreeValue(ctx, result);
+        // Clean up deferred removals before returning.
+        JSRT_EventListener* cur = target->listeners;
+        JSRT_EventListener* prev = NULL;
+        while (cur) {
+          JSRT_EventListener* nx = cur->next;
+          cur->dispatching = false;
+          if (cur->removed) {
+            if (prev) prev->next = nx; else target->listeners = nx;
+            free(cur->type); JS_FreeValue(ctx, cur->callback); free(cur);
+          } else prev = cur;
+          cur = nx;
+        }
         return JS_EXCEPTION;
       }
       JS_FreeValue(ctx, result);
-
-      // Remove once listeners
-      if (listener->once) {
-        toRemove = listener;
-      }
-
-      // Check if stopImmediatePropagation was called - must check immediately after calling listener
-      if (event->stopImmediatePropagationFlag) {
-        // Remove once listener if needed before breaking
-        if (toRemove) {
-          JSRT_EventListener* prev = NULL;
-          JSRT_EventListener* current = target->listeners;
-
-          while (current) {
-            if (current == toRemove) {
-              if (prev) {
-                prev->next = current->next;
-              } else {
-                target->listeners = current->next;
-              }
-              free(current->type);
-              JS_FreeValue(ctx, current->callback);
-              free(current);
-              break;
-            }
-            prev = current;
-            current = current->next;
-          }
-        }
-        break;
-      }
+      if (event->stopImmediatePropagationFlag) break;
     }
-    listener = listener->next;
+    listener = next;
+  }
 
-    // Remove once listeners after iteration
-    if (toRemove) {
-      JSRT_EventListener* prev = NULL;
-      JSRT_EventListener* current = target->listeners;
-
-      while (current) {
-        if (current == toRemove) {
-          if (prev) {
-            prev->next = current->next;
-          } else {
-            target->listeners = current->next;
-          }
-          free(current->type);
-          JS_FreeValue(ctx, current->callback);
-          free(current);
-          break;
-        }
-        prev = current;
-        current = current->next;
+  // Sweep deferred removals and clear the dispatching flag.
+  {
+    JSRT_EventListener* cur = target->listeners;
+    JSRT_EventListener* prev = NULL;
+    while (cur) {
+      JSRT_EventListener* nx = cur->next;
+      cur->dispatching = false;
+      if (cur->removed) {
+        if (prev) prev->next = nx; else target->listeners = nx;
+        free(cur->type); JS_FreeValue(ctx, cur->callback); free(cur);
+      } else {
+        prev = cur;
       }
-      toRemove = NULL;
+      cur = nx;
     }
   }
 

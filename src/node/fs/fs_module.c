@@ -38,6 +38,7 @@ extern JSValue js_fs_realpath_async(JSContext* ctx, JSValueConst this_val, int a
 extern JSValue js_fs_open_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_close_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_readdir_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+extern JSValue js_fs_opendir_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_append_file_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 extern JSValue js_fs_copy_file_async(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
@@ -169,6 +170,7 @@ JSValue JSRT_InitNodeFs(JSContext* ctx) {
 
   // Phase 1: Directory operations
   JS_SetPropertyStr(ctx, fs_module, "opendirSync", JS_NewCFunction(ctx, js_fs_opendir_sync, "opendirSync", 1));
+  JS_SetPropertyStr(ctx, fs_module, "opendir", JS_NewCFunction(ctx, js_fs_opendir_async, "opendir", 3));
 
   // Phase 1: Vectored I/O
   JS_SetPropertyStr(ctx, fs_module, "readvSync", JS_NewCFunction(ctx, js_fs_readv_sync, "readvSync", 3));
@@ -329,6 +331,95 @@ JSValue JSRT_InitNodeFs(JSContext* ctx) {
   JSValue promises = JSRT_InitNodeFsPromises(ctx);
   JS_SetPropertyStr(ctx, fs_module, "promises", promises);
 
+  // Node-compatible class exports. The engine's stream/Dir/Stats objects are
+  // plain objects, so expose constructor surfaces that produce the same shapes
+  // (lets `new fs.ReadStream(...)`, `instanceof`-style feature probes work).
+  {
+    static const char cls_js[] =
+      "(function(fs){"
+      "  fs.ReadStream = function ReadStream(path, opts){ return fs.createReadStream(path, opts); };"
+      "  fs.WriteStream = function WriteStream(path, opts){ return fs.createWriteStream(path, opts); };"
+      "  fs.Dirent = function Dirent(name, type){"
+      "    this.name = String(name == null ? '' : name);"
+      "    this.parentPath = '';"
+      "    var t = type || 0;"
+      "    var self = this;"
+      "    self.isFile = function(){ return t === 1; };"
+      "    self.isDirectory = function(){ return t === 2; };"
+      "    self.isSymbolicLink = function(){ return t === 3; };"
+      "    self.isFIFO = function(){ return t === 4; };"
+      "    self.isSocket = function(){ return t === 5; };"
+      "    self.isCharacterDevice = function(){ return t === 6; };"
+      "    self.isBlockDevice = function(){ return t === 7; };"
+      "  };"
+      "  fs.Stats = function Stats(){"
+      "    this.dev=0; this.ino=0; this.mode=0; this.nlink=0; this.uid=0; this.gid=0;"
+      "    this.rdev=0; this.size=0; this.blksize=0; this.blocks=0; this.atimeMs=0;"
+      "    this.mtimeMs=0; this.ctimeMs=0; this.birthtimeMs=0;"
+      "    this.atime=new Date(0); this.mtime=new Date(0); this.ctime=new Date(0); this.birthtime=new Date(0);"
+      "    var m=this.mode;"
+      "    this.isFile=function(){return (m & 61440)===32768;};"
+      "    this.isDirectory=function(){return (m & 61440)===16384;};"
+      "    this.isSymbolicLink=function(){return (m & 61440)===40960;};"
+      "    this.isBlockDevice=function(){return (m & 61440)===24576;};"
+      "    this.isCharacterDevice=function(){return (m & 61440)===8192;};"
+      "    this.isFIFO=function(){return (m & 61440)===4096;};"
+      "    this.isSocket=function(){return (m & 61440)===49152;};"
+      "    this.isDevice=function(){return this.isCharacterDevice()||this.isBlockDevice();};"
+      "  };"
+      "  return fs;"
+      "})";
+    JSValue fn = JS_Eval(ctx, cls_js, strlen(cls_js) - 1, "<fs-classes>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &fs_module);
+      if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+      JS_FreeValue(ctx, r);
+    } else JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, fn);
+
+    // glob / globSync (Node 22+): recursive pattern match via readdirSync.
+    static const char glob_js[] =
+      "(function(fs){"
+      "  function globToRe(p){"
+      "    var out='^', i=0;"
+      "    while(i<p.length){"
+      "      var c=p[i];"
+      "      if(c==='*'){ if(p[i+1]==='*'){ i++; if(p[i+1]==='/'){ i++; out+='(?:.*/)?'; } else out+='.*'; } else out+='[^/]*'; }"
+      "      else if(c==='?') out+='[^/]';"
+      "      else if(c==='['){ var j=p.indexOf(']',i+1); if(j<0){out+='\\\\[';} else {var cls=p.slice(i+1,j); if(cls[0]==='!')cls='^'+cls.slice(1); out+='['+cls+']'; i=j;} }"
+      "      else out+=c.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&');"
+      "      i++;"
+      "    }"
+      "    return new RegExp(out+'$');"
+      "  }"
+      "  function walk(dir, base, re, out){"
+      "    var ents; try{ ents=fs.readdirSync(dir,{withFileTypes:true}); }catch(e){ return; }"
+      "    for(var i=0;i<ents.length;i++){"
+      "      var e=ents[i]; var full=base===''?e.name:(base+'/'+e.name);"
+      "      var isDir=e.isDirectory ? e.isDirectory() : false;"
+      "      if(re.test(full)) out.push(full);"
+      "      if(isDir) walk(dir+'/'+e.name, full, re, out);"
+      "    }"
+      "  }"
+      "  fs.globSync = function(pattern, opts){"
+      "    opts=opts||{}; var cwd=opts.cwd||'.'; var re=globToRe(String(pattern)); var out=[];"
+      "    walk(cwd, '', re, out); return out;"
+      "  };"
+      "  fs.glob = function(pattern, opts, cb){"
+      "    if(typeof opts==='function'){cb=opts;opts={};}"
+      "    try{ cb(null, fs.globSync(pattern,opts)); }catch(e){ cb(e); }"
+      "  };"
+      "  return fs;"
+      "})";
+    fn = JS_Eval(ctx, glob_js, strlen(glob_js) - 1, "<fs-glob>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(fn)) {
+      JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &fs_module);
+      if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+      JS_FreeValue(ctx, r);
+    } else JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, fn);
+  }
+
   return fs_module;
 }
 
@@ -443,6 +534,7 @@ int js_node_fs_init(JSContext* ctx, JSModuleDef* m) {
 
   // Export Phase 1: Directory operations
   JS_SetModuleExport(ctx, m, "opendirSync", JS_GetPropertyStr(ctx, fs_module, "opendirSync"));
+  JS_SetModuleExport(ctx, m, "opendir", JS_GetPropertyStr(ctx, fs_module, "opendir"));
 
   // Export Phase 1: Vectored I/O
   JS_SetModuleExport(ctx, m, "readvSync", JS_GetPropertyStr(ctx, fs_module, "readvSync"));

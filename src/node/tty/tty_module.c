@@ -1034,6 +1034,26 @@ JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, 
 }
 
 // WriteStream get_window_size method implementation
+/* Module-level tty.getWindowSize(fd) - Node accepts a file descriptor. */
+JSValue js_tty_get_window_size(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  int fd = 1;
+  if (argc >= 1 && JS_IsNumber(argv[0])) JS_ToInt32(ctx, &fd, argv[0]);
+  int columns = 80, rows = 24;
+#ifndef _WIN32
+  if (isatty(fd)) {
+    struct winsize w;
+    if (ioctl(fd, TIOCGWINSZ, &w) == 0) { columns = w.ws_col; rows = w.ws_row; }
+  }
+#else
+  (void)fd;
+#endif
+  JSValue o = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, o, "columns", JS_NewInt32(ctx, columns));
+  JS_SetPropertyStr(ctx, o, "rows", JS_NewInt32(ctx, rows));
+  return o;
+}
+
 JSValue js_writestream_get_window_size(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Get fd from stream object if available, otherwise use stdout (1)
   int fd = 1;  // Default to stdout
@@ -1140,6 +1160,7 @@ JSValue JSRT_InitNodeTTY(JSContext* ctx) {
 
   // Add isatty function
   JS_SetPropertyStr(ctx, tty_obj, "isatty", JS_NewCFunction(ctx, js_tty_isatty, "isatty", 1));
+  JS_SetPropertyStr(ctx, tty_obj, "getWindowSize", JS_NewCFunction(ctx, js_tty_get_window_size, "getWindowSize", 1));
 
   // Get the prototype constructors that were created during class initialization
   JSValue readstream_proto = JS_GetClassProto(ctx, js_readstream_class_id);

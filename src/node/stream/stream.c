@@ -935,6 +935,14 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_SetPropertyStr(ctx, stream_module, "Duplex", duplex_ctor);
   JS_SetPropertyStr(ctx, stream_module, "Transform", transform_wrapper);
   JS_SetPropertyStr(ctx, stream_module, "PassThrough", passthrough_ctor);
+  // Web Streams alias: stream.WebReadableStream === globalThis.ReadableStream
+  {
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue web_rs = JS_GetPropertyStr(ctx, g, "ReadableStream");
+    if (!JS_IsUndefined(web_rs)) JS_SetPropertyStr(ctx, stream_module, "WebReadableStream", web_rs);
+    JS_FreeValue(ctx, web_rs);
+    JS_FreeValue(ctx, g);
+  }
 
   // Node.js compatibility: make the main module object behave like the Stream constructor
   // when used with `extends` or `new`. This allows packages like mute-stream to work.
@@ -946,6 +954,14 @@ JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JS_SetPropertyStr(ctx, stream_ctor, "Duplex", JS_DupValue(ctx, duplex_ctor));
   JS_SetPropertyStr(ctx, stream_ctor, "Transform", JS_DupValue(ctx, transform_wrapper));
   JS_SetPropertyStr(ctx, stream_ctor, "PassThrough", JS_DupValue(ctx, passthrough_ctor));
+  // Web Streams alias on the exported constructor (require('stream') returns this).
+  {
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue web_rs = JS_GetPropertyStr(ctx, g, "ReadableStream");
+    if (!JS_IsUndefined(web_rs)) JS_SetPropertyStr(ctx, stream_ctor, "WebReadableStream", web_rs);
+    JS_FreeValue(ctx, web_rs);
+    JS_FreeValue(ctx, g);
+  }
 
   // Copy the utility functions too (Phase 5 utilities must be initialized first)
   js_stream_init_utilities(ctx, stream_module);

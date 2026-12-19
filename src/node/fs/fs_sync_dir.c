@@ -1,5 +1,26 @@
 #include "fs_common.h"
 
+/* Wrap an open DIR* in a JS Dir object (shared with async opendir). */
+JSValue js_fs_create_dir_object(JSContext* ctx, const char* path, DIR* dir);
+
+/* Dirent.isXxx(): each method reads the hidden d_type from readdirSync. */
+static int dirent_dtype(JSContext* ctx, JSValueConst this_val) {
+  JSValue v = JS_GetPropertyStr(ctx, this_val, "_dtype");
+  int dt = 0; JS_ToInt32(ctx, &dt, v); JS_FreeValue(ctx, v);
+  return dt;
+}
+#define DIREENT_CHECK(name, want) \
+static JSValue js_fs_dirent_##name(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { \
+  (void)argc; (void)argv; return JS_NewBool(ctx, dirent_dtype(ctx, this_val) == (want)); }
+DIREENT_CHECK(is_file, 8)       /* DT_REG */
+DIREENT_CHECK(is_directory, 4)  /* DT_DIR */
+DIREENT_CHECK(is_symlink, 10)   /* DT_LNK */
+DIREENT_CHECK(is_fifo, 1)       /* DT_FIFO */
+DIREENT_CHECK(is_socket, 12)    /* DT_SOCK */
+DIREENT_CHECK(is_chr, 2)        /* DT_CHR */
+DIREENT_CHECK(is_blk, 6)        /* DT_BLK */
+#undef DIREENT_CHECK
+
 // fs.Stats.isFile() method
 JSValue js_fs_stat_is_file(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue mode_val = JS_GetPropertyStr(ctx, this_val, "_mode");
@@ -100,6 +121,14 @@ JSValue js_fs_readdir_sync(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     return JS_Throw(ctx, error);
   }
 
+  // withFileTypes: return Dirent objects instead of name strings.
+  bool with_file_types = false;
+  if (argc >= 2 && JS_IsObject(argv[1])) {
+    JSValue w = JS_GetPropertyStr(ctx, argv[1], "withFileTypes");
+    with_file_types = JS_ToBool(ctx, w);
+    JS_FreeValue(ctx, w);
+  }
+
   JSValue files = JS_NewArray(ctx);
   struct dirent* entry;
   int index = 0;
@@ -110,7 +139,24 @@ JSValue js_fs_readdir_sync(JSContext* ctx, JSValueConst this_val, int argc, JSVa
       continue;
     }
 
-    JS_SetPropertyUint32(ctx, files, index++, JS_NewString(ctx, entry->d_name));
+    if (with_file_types) {
+      JSValue d = JS_NewObject(ctx);
+      JS_SetPropertyStr(ctx, d, "name", JS_NewString(ctx, entry->d_name));
+      JS_SetPropertyStr(ctx, d, "parentPath", JS_NewString(ctx, path));
+      int t = (int)entry->d_type;
+      JS_SetPropertyStr(ctx, d, "isFile", JS_NewCFunction(ctx, js_fs_dirent_is_file, "isFile", 0));
+      JS_SetPropertyStr(ctx, d, "isDirectory", JS_NewCFunction(ctx, js_fs_dirent_is_directory, "isDirectory", 0));
+      JS_SetPropertyStr(ctx, d, "isSymbolicLink", JS_NewCFunction(ctx, js_fs_dirent_is_symlink, "isSymbolicLink", 0));
+      JS_SetPropertyStr(ctx, d, "isFIFO", JS_NewCFunction(ctx, js_fs_dirent_is_fifo, "isFIFO", 0));
+      JS_SetPropertyStr(ctx, d, "isSocket", JS_NewCFunction(ctx, js_fs_dirent_is_socket, "isSocket", 0));
+      JS_SetPropertyStr(ctx, d, "isCharacterDevice", JS_NewCFunction(ctx, js_fs_dirent_is_chr, "isCharacterDevice", 0));
+      JS_SetPropertyStr(ctx, d, "isBlockDevice", JS_NewCFunction(ctx, js_fs_dirent_is_blk, "isBlockDevice", 0));
+      // Store the d_type under a hidden key; the check CFunction reads it.
+      JS_SetPropertyStr(ctx, d, "_dtype", JS_NewInt32(ctx, t));
+      JS_SetPropertyUint32(ctx, files, index++, d);
+    } else {
+      JS_SetPropertyUint32(ctx, files, index++, JS_NewString(ctx, entry->d_name));
+    }
   }
 
   closedir(dir);
@@ -289,35 +335,26 @@ JSValue js_fs_opendir_sync(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     JS_FreeCString(ctx, path);
     return JS_Throw(ctx, error);
   }
+  JSValue result = js_fs_create_dir_object(ctx, path, dir);
+  JS_FreeCString(ctx, path);
+  return result;
+}
 
-  // Create Dir object
+/* Wrap an already-open DIR* in a JS Dir object. Shared by opendirSync and the
+ * async opendir implementation (which opens the DIR in the threadpool). */
+JSValue js_fs_create_dir_object(JSContext* ctx, const char* path, DIR* dir) {
+  ensure_dir_class_initialized(ctx);
   FsDir* fs_dir = js_mallocz(ctx, sizeof(FsDir));
-  if (!fs_dir) {
-    closedir(dir);
-    JS_FreeCString(ctx, path);
-    return JS_EXCEPTION;
-  }
-
+  if (!fs_dir) { closedir(dir); return JS_EXCEPTION; }
   fs_dir->dir = dir;
   fs_dir->path = js_strdup(ctx, path);
-  JS_FreeCString(ctx, path);
-
   JSValue dir_obj = JS_NewObjectClass(ctx, js_dir_class_id);
   if (JS_IsException(dir_obj)) {
-    js_free(ctx, fs_dir->path);
-    js_free(ctx, fs_dir);
-    closedir(dir);
+    js_free(ctx, fs_dir->path); js_free(ctx, fs_dir); closedir(dir);
     return JS_EXCEPTION;
   }
-
   JS_SetOpaque(dir_obj, fs_dir);
-
-  // Add methods
-  JSValue read_func = JS_NewCFunction(ctx, js_fs_dir_read_sync, "readSync", 0);
-  JSValue close_func = JS_NewCFunction(ctx, js_fs_dir_close_sync, "closeSync", 0);
-
-  JS_SetPropertyStr(ctx, dir_obj, "readSync", read_func);
-  JS_SetPropertyStr(ctx, dir_obj, "closeSync", close_func);
-
+  JS_SetPropertyStr(ctx, dir_obj, "readSync", JS_NewCFunction(ctx, js_fs_dir_read_sync, "readSync", 0));
+  JS_SetPropertyStr(ctx, dir_obj, "closeSync", JS_NewCFunction(ctx, js_fs_dir_close_sync, "closeSync", 0));
   return dir_obj;
 }
