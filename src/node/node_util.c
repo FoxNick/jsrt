@@ -40,12 +40,14 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
       if (placeholder == '%') {
         if (result_pos >= result_capacity - 1) {
           result_capacity *= 2;
-          result = realloc(result, result_capacity);
-          if (!result) {
+          char* grown = realloc(result, result_capacity);
+          if (!grown) {
+            free(result);
             JS_FreeCString(ctx, format);
             JS_ThrowOutOfMemory(ctx);
             return JS_EXCEPTION;
           }
+          result = grown;
         }
         result[result_pos++] = '%';
         i++;  // Skip the second %
@@ -54,17 +56,20 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
 
       // For other placeholders, check if we have arguments
       if (arg_index >= argc) {
-        // No more arguments, treat as literal
-        result[result_pos++] = '%';
-        if (result_pos >= result_capacity - 1) {
+        // No more arguments, treat as literal. Ensure room for BOTH chars
+        // before writing (the old code wrote '%' before checking capacity).
+        if (result_pos + 2 >= result_capacity) {
           result_capacity *= 2;
-          result = realloc(result, result_capacity);
-          if (!result) {
+          char* grown = realloc(result, result_capacity);
+          if (!grown) {
+            free(result);
             JS_FreeCString(ctx, format);
             JS_ThrowOutOfMemory(ctx);
             return JS_EXCEPTION;
           }
+          result = grown;
         }
+        result[result_pos++] = '%';
         result[result_pos++] = placeholder;
         i++;
         continue;
@@ -146,8 +151,9 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
         // Ensure we have enough space
         while (result_pos + repl_len >= result_capacity) {
           result_capacity *= 2;
-          result = realloc(result, result_capacity);
-          if (!result) {
+          char* grown = realloc(result, result_capacity);
+          if (!grown) {
+            free(result);
             if (should_free) {
               if (temp_str)
                 free(temp_str);
@@ -158,6 +164,7 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
             JS_ThrowOutOfMemory(ctx);
             return JS_EXCEPTION;
           }
+          result = grown;
         }
 
         strcpy(result + result_pos, replacement);
@@ -178,12 +185,14 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
       // Regular character
       if (result_pos >= result_capacity - 1) {
         result_capacity *= 2;
-        result = realloc(result, result_capacity);
-        if (!result) {
+        char* grown = realloc(result, result_capacity);
+        if (!grown) {
+          free(result);
           JS_FreeCString(ctx, format);
           JS_ThrowOutOfMemory(ctx);
           return JS_EXCEPTION;
         }
+        result = grown;
       }
       result[result_pos++] = format[i];
     }
@@ -197,13 +206,15 @@ static JSValue js_util_format(JSContext* ctx, JSValueConst this_val, int argc, J
       // Ensure space for " " + arg + null terminator
       while (result_pos + arg_len + 2 >= result_capacity) {
         result_capacity *= 2;
-        result = realloc(result, result_capacity);
-        if (!result) {
+        char* grown = realloc(result, result_capacity);
+        if (!grown) {
+          free(result);
           JS_FreeCString(ctx, arg_str);
           JS_FreeCString(ctx, format);
           JS_ThrowOutOfMemory(ctx);
           return JS_EXCEPTION;
         }
+        result = grown;
       }
 
       result[result_pos++] = ' ';

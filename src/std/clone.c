@@ -17,31 +17,55 @@ JSValue jsrt_port_transfer_same_thread(JSContext* ctx, JSValueConst port);
 #include "../util/debug.h"
 #include "../util/list.h"
 
-// Circular reference tracking
+// Circular reference tracking. The old implementation was a singly-linked
+// list with O(n) lookup, making structuredClone of a graph with n objects O(n^2).
+// Use an open-addressing hash table keyed by the JSValue object pointer instead,
+// so clone of large graphs is O(n). The table also keeps a linked list of all
+// entries purely for O(1) teardown.
 typedef struct JSRT_CloneEntry {
   JSValue original;
   JSValue clone;
-  struct JSRT_CloneEntry* next;
+  struct JSRT_CloneEntry* next;  // teardown list only
 } JSRT_CloneEntry;
 
+#define JSRT_CLONE_MAP_INIT_CAP 64u
+
 typedef struct {
-  JSRT_CloneEntry* entries;
+  JSRT_CloneEntry** buckets;  // open-addressing table (NULL = empty)
+  uint32_t cap;               // always a power of two
+  uint32_t count;
+  JSRT_CloneEntry* all;       // teardown list
   // Builtin constructors cached for one structuredClone() call. Detecting
   // Map/Set/Date/RegExp/wrappers used to walk JS_GetGlobalObject + 7
   // JS_GetPropertyStr for EVERY visited value; resolve them once per call.
   JSValue ctor_boolean, ctor_number, ctor_string;  // wrappers have no brand API
 } JSRT_CloneMap;
 
+/* Mix a pointer into a bucket index. Pointers are typically aligned and share
+ * high bits, so shift out low alignment bits before multiplying. */
+static uint32_t jsrt_clone_map_hash(void* p, uint32_t mask) {
+  uintptr_t x = (uintptr_t)p >> 3;
+  x ^= x >> 16;
+  x *= (uintptr_t)0x7feb352d;
+  x ^= x >> 15;
+  x *= (uintptr_t)0x846ca68b;
+  x ^= x >> 16;
+  return (uint32_t)x & mask;
+}
+
 static JSRT_CloneMap* JSRT_CloneMapNew() {
   JSRT_CloneMap* map = malloc(sizeof(JSRT_CloneMap));
-  map->entries = NULL;
+  map->cap = JSRT_CLONE_MAP_INIT_CAP;
+  map->buckets = (JSRT_CloneEntry**)calloc(map->cap, sizeof(JSRT_CloneEntry*));
+  map->count = 0;
+  map->all = NULL;
   map->ctor_boolean = map->ctor_number = map->ctor_string = JS_UNDEFINED;
   return map;
 }
 
 static void JSRT_CloneMapFree(JSContext* ctx, JSRT_CloneMap* map) {
   if (map) {
-    JSRT_CloneEntry* entry = map->entries;
+    JSRT_CloneEntry* entry = map->all;
     while (entry) {
       JSRT_CloneEntry* next = entry->next;
       JS_FreeValue(ctx, entry->original);
@@ -49,6 +73,7 @@ static void JSRT_CloneMapFree(JSContext* ctx, JSRT_CloneMap* map) {
       free(entry);
       entry = next;
     }
+    free(map->buckets);
     JS_FreeValue(ctx, map->ctor_boolean);
     JS_FreeValue(ctx, map->ctor_number);
     JS_FreeValue(ctx, map->ctor_string);
@@ -56,23 +81,46 @@ static void JSRT_CloneMapFree(JSContext* ctx, JSRT_CloneMap* map) {
   }
 }
 
+/* Grow the bucket array when load factor exceeds 0.75, rehashing all entries. */
+static void jsrt_clone_map_grow(JSRT_CloneMap* map) {
+  uint32_t new_cap = map->cap * 2;
+  JSRT_CloneEntry** nb = (JSRT_CloneEntry**)calloc(new_cap, sizeof(JSRT_CloneEntry*));
+  uint32_t mask = new_cap - 1;
+  for (JSRT_CloneEntry* e = map->all; e; e = e->next) {
+    uint32_t i = jsrt_clone_map_hash(JS_VALUE_GET_PTR(e->original), mask);
+    while (nb[i]) i = (i + 1) & mask;
+    nb[i] = e;
+  }
+  free(map->buckets);
+  map->buckets = nb;
+  map->cap = new_cap;
+}
+
 static JSValue JSRT_CloneMapGet(JSRT_CloneMap* map, JSContext* ctx, JSValue original) {
-  JSRT_CloneEntry* entry = map->entries;
-  while (entry) {
-    if (JS_VALUE_GET_PTR(entry->original) == JS_VALUE_GET_PTR(original)) {
-      return JS_DupValue(ctx, entry->clone);
-    }
-    entry = entry->next;
+  void* key = JS_VALUE_GET_PTR(original);
+  uint32_t mask = map->cap - 1;
+  uint32_t i = jsrt_clone_map_hash(key, mask);
+  while (map->buckets[i]) {
+    JSRT_CloneEntry* e = map->buckets[i];
+    if (JS_VALUE_GET_PTR(e->original) == key) return JS_DupValue(ctx, e->clone);
+    i = (i + 1) & mask;
   }
   return JS_UNDEFINED;
 }
 
 static void JSRT_CloneMapSet(JSRT_CloneMap* map, JSContext* ctx, JSValue original, JSValue clone) {
+  if ((map->count + 1) * 4 > map->cap * 3) jsrt_clone_map_grow(map);
   JSRT_CloneEntry* entry = malloc(sizeof(JSRT_CloneEntry));
   entry->original = JS_DupValue(ctx, original);
   entry->clone = JS_DupValue(ctx, clone);
-  entry->next = map->entries;
-  map->entries = entry;
+  entry->next = map->all;
+  map->all = entry;
+  void* key = JS_VALUE_GET_PTR(original);
+  uint32_t mask = map->cap - 1;
+  uint32_t i = jsrt_clone_map_hash(key, mask);
+  while (map->buckets[i]) i = (i + 1) & mask;
+  map->buckets[i] = entry;
+  map->count++;
 }
 
 // Clear any pending exception stored in the context. Used after a probing

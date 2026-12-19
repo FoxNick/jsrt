@@ -1634,6 +1634,9 @@ static void test_wave_f2_literals_and_string_keys(void)
     /* Keep empty null-proto shape refcount >= 2 so add_property must allocate a new shape. */
     JSValue null_anchor = eval_val(ctx, "Object.create(null)", "f2_null_anchor.js");
     assert(!JS_IsException(null_anchor));
+    /* Enter capped mode before measuring. The first limit drains idle pools,
+     * which would otherwise give add_property unexpected allocation headroom. */
+    JS_SetMemoryLimit(rt, SIZE_MAX);
     JSMemoryUsage cur;
     JS_ComputeMemoryUsage(rt, &cur);
     JS_SetMemoryLimit(rt, (size_t)cur.malloc_size);
@@ -6340,7 +6343,12 @@ static void test_audit_regressions(void)
         JSRuntime *rt = JS_NewRuntime();
         JSContext *ctx = JS_NewContext(rt);
         assert(rt && ctx);
-        JSValue v = eval_val(ctx, "JSON.parse('{\"pi\":3.14159,\"neg\":-0.25,\"exp\":1.5e2}')",
+        /* Exercise repeated calls through the native JSON worker as well as
+         * the portable parser under the host's decimal separator. */
+        JSValue v = eval_val(ctx,
+                             "(()=>{let r; for(let i=0;i<64;i++)"
+                             "r=JSON.parse('{\"pi\":3.14159,\"neg\":-0.25,\"exp\":1.5e2}');"
+                             "return r;})()",
                              "locale_json.js");
         assert(!JS_IsException(v));
         JSValue pi = JS_GetPropertyStr(ctx, v, "pi");
@@ -7033,12 +7041,95 @@ static void test_qlzy_release_cb(void *opaque, const uint8_t *buf, size_t len)
         (*called)++;
 }
 
+/* Re-serialization materializes the lazy body without running it. */
+static void check_lazy_regexp_rejection(JSContext *ctx, const uint8_t *buf, size_t len,
+                                        const char *reason)
+{
+    int released = 0;
+    JSValue root = QJS_ReadLazyBytecode(ctx, buf, len, test_qlzy_release_cb, &released, 0);
+    assert(!JS_IsException(root));
+    size_t size = 0;
+    uint8_t *copy = QJS_WriteLazyBytecode(ctx, &size, root, 0);
+    assert(copy == NULL && JS_HasException(ctx));
+    JSValue exc = JS_GetException(ctx);
+    const char *message = JS_ToCString(ctx, exc);
+    assert(message && strstr(message, reason));
+    JS_FreeCString(ctx, message);
+    JS_FreeValue(ctx, exc);
+    JS_FreeValue(ctx, root);
+    assert(released == 1);
+}
+
+static void test_lazy_regexp_constants(JSContext *ctx)
+{
+    /* Keep one valid regexp in the pool while checking a different slot. */
+    const char src[] = "[/aa/, /bb/]";
+    JSValue compiled = JS_Eval(ctx, src, sizeof(src) - 1, "regexp.js", JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(compiled));
+    size_t len = 0;
+    uint8_t *buf = QJS_WriteLazyBytecode(ctx, &len, compiled,
+                                         JS_WRITE_OBJ_STRIP_DEBUG | JS_WRITE_OBJ_STRIP_SOURCE);
+    JS_FreeValue(ctx, compiled);
+    assert(buf);
+
+    /* Locate the short pattern and its bytecode by their writer-emitted tags. */
+    enum { CP_STRING = 6, CP_REGEXP_BC = 7 };
+    const uint8_t pattern[] = {CP_STRING, 2 << 1, 'b', 'b', CP_REGEXP_BC};
+    size_t pos = 0;
+    while (pos + sizeof(pattern) < len && memcmp(buf + pos, pattern, sizeof(pattern)) != 0)
+        pos++;
+    pos += sizeof(pattern);
+    assert(pos < len);
+    uint8_t size = buf[pos];
+    assert(size > 0 && size < 64);
+
+    buf[pos] = 0;
+    check_lazy_regexp_rejection(ctx, buf, len, "invalid lazy regexp bytecode length");
+
+    /* Preserve the bytes but give the slot the ordinary narrow string encoding. */
+    buf[pos - 1] = CP_STRING;
+    buf[pos] = (uint8_t)(size << 1);
+    check_lazy_regexp_rejection(ctx, buf, len, "invalid lazy regexp constant");
+
+    buf[pos - 1] = CP_REGEXP_BC;
+    buf[pos] = size;
+    JSValue root = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    assert(!JS_IsException(root));
+    JSValue value = JS_EvalFunction(ctx, root);
+    assert(JS_IsArray(value));
+    JS_FreeValue(ctx, value);
+
+    /* Force OP_push_const rather than OP_push_const8 for the final regexp. */
+    char wide[4096] = "[";
+    size_t used = 1;
+    for (int i = 0; i < 260; i++) {
+        int n = snprintf(wide + used, sizeof(wide) - used, "'item%d',", i);
+        assert(n > 0 && (size_t)n < sizeof(wide) - used);
+        used += (size_t)n;
+    }
+    snprintf(wide + used, sizeof(wide) - used, "/end/][260].test('end')");
+    compiled = JS_Eval(ctx, wide, strlen(wide), "wide.js", JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(compiled));
+    buf = QJS_WriteLazyBytecode(ctx, &len, compiled, 0);
+    JS_FreeValue(ctx, compiled);
+    assert(buf);
+    root = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    assert(!JS_IsException(root));
+    value = JS_EvalFunction(ctx, root);
+    assert(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+    JS_FreeValue(ctx, value);
+}
+
 static void test_lazy_bytecode_roundtrip_and_execution(void)
 {
     JSRuntime *rt = JS_NewRuntime();
     assert(rt != NULL);
     JSContext *ctx = JS_NewContext(rt);
     assert(ctx != NULL);
+
+    test_lazy_regexp_constants(ctx);
 
     const char *src = "(function() {\n"
                       "  function deadColdHelper(x) { return x * 999 + 'never_called'; }\n"
@@ -8768,6 +8859,44 @@ static void test_custom_alloc_fast_value_pools(void)
                 "  s += String(10 + i).length + String.fromCharCode(65 + i).length; return s; })()",
                 "toggle_populate.js") == 60);
 
+        /* Keep each string live so allocator address reuse cannot fake a hit. */
+        JSValue held = JS_ToString(ctx, JS_NewInt32(ctx, 42));
+        JSValue hit = JS_ToString(ctx, JS_NewInt32(ctx, 42));
+        assert(JS_IsString(held) && JS_IsString(hit));
+#ifndef FORCE_GC_AT_MALLOC
+        assert(JS_VALUE_GET_PTR(held) == JS_VALUE_GET_PTR(hit));
+#endif
+        JS_FreeValue(ctx, hit);
+        JS_PurgePropertyIC(rt);
+        assert(QJS_GetTurboInfo(rt, &info) == 0 && info.fast_value_pools_enabled == 1u);
+        JSValue fresh = JS_ToString(ctx, JS_NewInt32(ctx, 42));
+        assert(JS_IsString(fresh) && JS_VALUE_GET_PTR(fresh) != JS_VALUE_GET_PTR(held));
+        JS_SetMemoryLimit(rt, 32u * 1024 * 1024);
+        assert(QJS_GetTurboInfo(rt, &info) == 0 && info.fast_value_pools_enabled == 0u);
+        assert(JS_SetRuntimeTurboOptions(rt, &opt_on) == 0);
+        assert(QJS_GetTurboInfo(rt, &info) == 0 && info.fast_value_pools_enabled == 0u);
+        /* A capped runtime must return newly emptied arenas to the allocator. */
+        size_t live_before = st.live_bytes;
+        void *blocks[32];
+        for (size_t i = 0; i < 32; i++) {
+            blocks[i] = js_malloc_rt(rt, 480);
+            assert(blocks[i]);
+        }
+        for (size_t i = 0; i < 32; i++)
+            js_free_rt(rt, blocks[i]);
+        assert(st.live_bytes <= live_before);
+        JSValue capped = JS_ToString(ctx, JS_NewInt32(ctx, 42));
+        JSValue again = JS_ToString(ctx, JS_NewInt32(ctx, 42));
+        assert(JS_IsString(capped) && JS_IsString(again));
+        assert(JS_VALUE_GET_PTR(capped) != JS_VALUE_GET_PTR(fresh));
+        assert(JS_VALUE_GET_PTR(capped) != JS_VALUE_GET_PTR(again));
+        JS_FreeValue(ctx, again);
+        JS_FreeValue(ctx, capped);
+        JS_FreeValue(ctx, fresh);
+        JS_FreeValue(ctx, held);
+        JS_SetMemoryLimit(rt, 0);
+        assert(QJS_GetTurboInfo(rt, &info) == 0 && info.fast_value_pools_enabled == 1u);
+
         /* Disable live: drains rt->fast_pools while preserving live JS references. */
         assert(JS_SetRuntimeTurboOptions(rt, &opt_off) == 0);
         assert(QJS_GetTurboInfo(rt, &info) == 0 && info.fast_value_pools_enabled == 0u);
@@ -8883,9 +9012,10 @@ static void test_custom_alloc_fast_value_pools(void)
                        "1, c: i + 2, d: i + 3})); globalThis.__base.length;",
                        "b1a_base.js") == 15000);
             JS_RunGC(rt); /* Promote base_ctx (~5 MiB) into Old Generation */
-            /* Prevent auto Minor GC during req_ctx setup so req_ctx stays in Young Gen
-             * until JS_FreeContext(req_ctx) + QJS_RunGCIdle(rt, 10000) runs. */
+#ifndef FORCE_GC_AT_MALLOC
+            /* Keep req_ctx young until the idle collection below. */
             JS_SetGCThreshold(rt, 16u * 1024u * 1024u);
+#endif
 
             JSContext *req_ctx = JS_NewContext(rt);
             assert(req_ctx != NULL);
@@ -8902,8 +9032,13 @@ static void test_custom_alloc_fast_value_pools(void)
             JSMemoryUsage mu_during = {0}, mu_after = {0};
             JS_ComputeMemoryUsage(rt, &mu_during);
             JS_FreeContext(req_ctx);
-            /* Trigger Hybrid Minor GC (budget_us > 0 does not run Full GC). */
+#ifdef FORCE_GC_AT_MALLOC
+            /* Stress collections ignore the threshold and promote req_ctx during setup.
+             * A minor collection cannot reclaim the resulting old-generation cycle. */
+            JS_RunGC(rt);
+#else
             QJS_RunGCIdle(rt, 10000u);
+#endif
             JS_ComputeMemoryUsage(rt, &mu_after);
             assert(mu_after.malloc_size + 128u * 1024u < mu_during.malloc_size);
 

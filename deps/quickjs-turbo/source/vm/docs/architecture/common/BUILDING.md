@@ -82,7 +82,6 @@ ctest --test-dir build/win-x86_64 --output-on-failure
 ```
 
 - MSVC defaults to `/MD`; pass `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` for static CRT `/MT` (`vm/ci/verify_pe_imports.py` checks `KERNEL32.dll`-only PE imports).
-- Pass `-DQJS_DEFAULT_EXPERIMENT_ALLOCATOR=256` (or `512` on Linux) when embedding into hosts that do not set `QJS_EXPERIMENT_ALLOCATOR` in the process environment.
 
 ### Portable C Fallback (`PORTABLE`)
 
@@ -91,6 +90,11 @@ cmake -S vm -B build/portable -G Ninja -DCMAKE_BUILD_TYPE=Release -DQJS_FRAME_BA
 cmake --build build/portable --parallel
 ctest --test-dir build/portable --output-on-failure
 ```
+
+To build without the Turbo core overlay, add `-DQJS_ENABLE_TURBO_CORE_OVERLAY=OFF` to the
+portable configure command above. In a fresh build directory, the property IC, portable RegExp
+backport and coroutine segments then default to off. If you reuse a build directory, CMake keeps
+the cached settings and rejects any of these options that are still on.
 
 ### WebAssembly `wasm32` (`WASM32_TURBO`)
 
@@ -123,13 +127,23 @@ target_link_libraries(your_app PRIVATE quickjs-turbo::qjs)
 
 ## Offline Python-Free Builds (`QJS_USE_PREGEN_ASM`)
 
-Export a SHA-256 verified assembly bundle once, then build with zero Python:
+For a desktop release SDK, set `<pregen-dir>` to `<sdk>/share/quickjs-turbo/pregen`. For the Android NDK SDK, use `<sdk>/pregen` with `ANDROID_ARM64`. Use the matching QuickJS-Turbo source revision. WASI requires a separate export from a `WASM32_TURBO` build.
+
+Linux x86-64 SDKs include two independently generated variants. CMake selects the one matching GCC's `__CET__` value (undefined or 0, and 3 for full protection). Keep the compiler's protection settings. For branch-only or return-only protection, export a bundle with the same flags as the offline target. All configurations sharing a build directory must use the same CET profile.
+
+To create your own bundle, run the export command once on a machine with Python after a native build. Skip this step if you already have a matching SDK bundle.
 
 ```sh
 python3 -B vm/tools/common/export-pregen.py --source vm --build <build-dir> --output <pregen-dir>
+```
+
+On the offline machine, configure and build without Python.
+
+```sh
 cmake -S vm -B build/offline -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DQJS_FRAME_BACKEND=<LINUX_X86_64|LINUX_AARCH64|ANDROID_ARM64|MACOS_X86_64|MACOS_ARM64|WIN_X86_64|WASM32_TURBO> \
   -DQJS_PROPERTY_IC=ON -DQJS_USE_PREGEN_ASM=ON -DQJS_PREGEN_DIR=<pregen-dir>
+cmake --build build/offline --target qjs_exe
 ```
 
 ## Full Test262 Verification
@@ -140,6 +154,6 @@ python3 -B vm/ci/verify_test262.py --runner build/linux/run-test262 --name linux
   --threads 8 --output build/linux/test262-report.json
 ```
 
-All five Test262 CI cohorts (Linux x86-64, Linux ARM64, Windows MSVC, Windows MinGW, and `PORTABLE`) plus native `MACOS_ARM64` pass with zero new or changed failures across `82,220` cases (`40` inherited upstream failures). See [PRODUCT-BASELINE.md](PRODUCT-BASELINE.md) and [AUDIT-SUMMARY-turbo.3.md](../../benchmarks/turbo.3/AUDIT-SUMMARY-turbo.3.md) for CI, Debugger, and Test262 run links.
+The [turbo.4 candidate](https://github.com/rowanellis-113/quickjs-turbo/actions/runs/50228009209) ran 82,220 cases on each of seven configurations (Linux x86-64 and ARM64, macOS x86-64 and ARM64, Windows MSVC and MinGW, and `PORTABLE`). Each reported 39 known failures and one passing case on the upstream failure list. The cases match [turbo.3](https://github.com/rowanellis-113/quickjs-turbo/actions/runs/49968560935). See the [turbo.3 audit](../../benchmarks/turbo.3/AUDIT-SUMMARY-turbo.3.md) for the previous benchmark results.
 
 Formatting setup and boundary checks: see [FORMAT.md](FORMAT.md).
