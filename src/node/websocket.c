@@ -2,7 +2,7 @@
  * websocket.c - Node/browser-compatible WebSocket (RFC 6455)
  *
  * Native implementation built on libuv TCP + the shared ssl_client abstraction
- * (so both ws:// and wss:// work, with OpenSSL/BoringSSL or mbedTLS backends).
+ * (so both ws:// and wss:// work via the OpenSSL/BoringSSL backend).
  * Provides the global WebSocket/MessageEvent/CloseEvent classes and the `ws`
  * CommonJS module.
  *

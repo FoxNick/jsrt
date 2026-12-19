@@ -150,7 +150,7 @@ static JSValue js_tls_createServer(JSContext* ctx, JSValueConst this_val, int ar
 // Secure context functions
 //
 // createSecureContext parses and keeps key/cert/passphrase options. The TLS
-// data path itself is provided by jsrt_ssl_client_* (OpenSSL or mbedTLS); this
+// data path itself is provided by jsrt_ssl_client_* (OpenSSL/BoringSSL); this
 // object records the credentials so a TLSSocket can be configured from it.
 static JSValue get_opt_string(JSContext* ctx, JSValueConst obj, const char* key) {
   if (JS_IsUndefined(obj) || JS_IsNull(obj)) return JS_UNDEFINED;

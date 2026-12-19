@@ -4,15 +4,6 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_FLAGS "-Wall -Wextra")
 set(CMAKE_CFLAGS "-Wall -Wextra")
 
-# SSL/TLS backend selection.
-#   OFF (default): OpenSSL/BoringSSL ssl_client.c
-#   ON            : mbedTLS ssl_client_mbedtls.c (crypto primitives still use
-#                   OpenSSL/BoringSSL libcrypto; only the TLS data path changes)
-option(JSRT_USE_MBEDTLS "Use mbedTLS for the TLS data path" OFF)
-if(JSRT_USE_MBEDTLS)
-    add_compile_definitions(JSRT_USE_MBEDTLS=1)
-endif()
-
 # On ARM32, the NDK forces Thumb mode which causes linker relocation errors
 # with string literals in crypto modules. Add linker flag to suppress the error.
 if(ANDROID AND ANDROID_ABI STREQUAL "armeabi-v7a")
@@ -882,15 +873,6 @@ list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_setup.c")
 list(APPEND JSRT_HTTP_FILES "${CMAKE_SOURCE_DIR}/src/http/fetch_static.c")
 list(APPEND JSRT_UTIL_FILES "${CMAKE_SOURCE_DIR}/src/util/http_client_static.c")
 
-# Select exactly one SSL client backend (both define the same jsrt_ssl_* API).
-if(JSRT_USE_MBEDTLS)
-    list(REMOVE_ITEM JSRT_UTIL_FILES "${CMAKE_SOURCE_DIR}/src/util/ssl_client.c")
-    message(STATUS "SSL backend: mbedTLS (ssl_client_mbedtls.c)")
-else()
-    list(REMOVE_ITEM JSRT_UTIL_FILES "${CMAKE_SOURCE_DIR}/src/util/ssl_client_mbedtls.c")
-    message(STATUS "SSL backend: OpenSSL/BoringSSL (ssl_client.c)")
-endif()
-
 # QuickJS-Turbo API 兼容层实现
 list(APPEND JSRT_UTIL_FILES "${QJS_TURBO_INC}/quickjs-compat.c")
 message(STATUS "Static OpenSSL: Using full static implementations")
@@ -986,40 +968,12 @@ else()
     message(WARNING "node:http2: nghttp2 static lib not found at lib/${NGHTTP2_LIB_DIR}; http2.connect will be unavailable")
 endif()
 
-if(JSRT_USE_MBEDTLS)
-    # Find mbedTLS (prefer pkg-config, fall back to find_library).
-    find_package(PkgConfig QUIET)
-    if(PKG_CONFIG_FOUND)
-        pkg_check_modules(MBEDTLS QUIET mbedtls)
-    endif()
-    if(MBEDTLS_FOUND)
-        # Link all three mbedTLS components explicitly: pkg-config's
-        # MBEDTLS_LIBRARIES sometimes reports only the top-level lib.
-        find_library(MBEDTLS_X509_LIB mbedx509)
-        find_library(MBEDTLS_CRYPTO_LIB mbedcrypto)
-        set(MBEDTLS_LIBRARIES mbedtls ${MBEDTLS_X509_LIB} ${MBEDTLS_CRYPTO_LIB})
-        include_directories(${MBEDTLS_INCLUDE_DIRS})
-        link_directories(${MBEDTLS_LIBRARY_DIRS})
-    else()
-        find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h)
-        find_library(MBEDTLS_TLS_LIB mbedtls)
-        find_library(MBEDTLS_X509_LIB mbedx509)
-        find_library(MBEDTLS_CRYPTO_LIB mbedcrypto)
-        if(MBEDTLS_INCLUDE_DIR)
-            include_directories(${MBEDTLS_INCLUDE_DIR})
-        endif()
-        set(MBEDTLS_LIBRARIES ${MBEDTLS_TLS_LIB} ${MBEDTLS_X509_LIB} ${MBEDTLS_CRYPTO_LIB})
-    endif()
-    message(STATUS "mbedTLS libraries: ${MBEDTLS_LIBRARIES}")
-endif()
-
 list(APPEND JSRT_LINK_LIBS
     llhttp
     wasm3
     ${JSRT_PLATFORM_LIBS}
     ${FFI_LIBRARIES}
-    ${OPENSSL_LIBRARIES}
-    ${MBEDTLS_LIBRARIES})
+    ${OPENSSL_LIBRARIES})
 
 # BoringSSL is C++ (ssl/*.cc, crypto/*.cc); the jsrt project is C-only, so the
 # NDK toolchain does not auto-link the C++ runtime. Add libc++_static + libc++abi
