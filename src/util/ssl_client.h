@@ -44,6 +44,9 @@ typedef struct {
   // freed per-connection (it is released in jsrt_ssl_global_cleanup).
   bool owns_ssl_ctx;
   bool initialized;
+  // ALPN protocol list / negotiated result (owned, for h2 over TLS).
+  char* alpn_list;      // owned copy set by jsrt_ssl_client_set_alpn
+  char alpn_selected[32];  // negotiated protocol, filled after handshake
 } jsrt_ssl_client_t;
 
 // Initialize the global SSL functions (call once at startup)
@@ -85,5 +88,14 @@ int jsrt_ssl_client_write(jsrt_ssl_client_t* client, const void* buf, int len);
 // Shutdown SSL connection
 // Returns: 0 on success, -1 on error
 int jsrt_ssl_client_shutdown(jsrt_ssl_client_t* client);
+
+// Set the ALPN protocol list (e.g. "h2" for HTTP/2 over TLS).
+// Must be called after jsrt_ssl_client_setup() and before handshake.
+// Returns 0 on success, -1 on failure/unsupported.
+int jsrt_ssl_client_set_alpn(jsrt_ssl_client_t* client, const char* alpn_list);
+
+// Get the negotiated ALPN protocol after a successful handshake.
+// Returns the protocol string (valid until client free), or NULL if none.
+const char* jsrt_ssl_client_get_alpn(jsrt_ssl_client_t* client);
 
 #endif

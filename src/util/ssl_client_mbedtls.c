@@ -198,17 +198,45 @@ void jsrt_ssl_client_free(jsrt_ssl_client_t* client) {
     free(cfg);
     client->ssl_ctx = NULL;
   }
+  if (client->alpn_list) free(client->alpn_list);
   free(client);
 }
 
 int jsrt_ssl_client_setup(jsrt_ssl_client_t* client, int sockfd, const char* hostname) {
   if (!client) return -1;
 
-  // Use the shared config.
+  // Use the shared config by default. ALPN is a config-level setting in
+  // mbedTLS 2.x, so when a per-client ALPN list is requested we build a
+  // private config to avoid mutating the shared one used by fetch/h1.
   uv_mutex_lock(&g_ssl_mutex);
   client->ssl_ctx = g_shared_config;
   client->owns_ssl_ctx = false;
   uv_mutex_unlock(&g_ssl_mutex);
+
+  if (client->alpn_list) {
+    mbedtls_ssl_config* priv = (mbedtls_ssl_config*)calloc(1, sizeof(mbedtls_ssl_config));
+    if (priv) {
+      mbedtls_ssl_config_init(priv);
+      int ret = mbedtls_ssl_config_defaults(priv, MBEDTLS_SSL_IS_CLIENT,
+                                            MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+      if (ret == 0) {
+        mbedtls_ssl_conf_ca_chain(priv, &g_ca_root, NULL);
+        mbedtls_ssl_conf_authmode(priv, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_rng(priv, mbedtls_ctr_drbg_random, &g_ctr_drbg);
+        const char* alpn[2] = {client->alpn_list, NULL};
+        if (mbedtls_ssl_conf_alpn_protocols(priv, alpn) == 0) {
+          client->ssl_ctx = priv;
+          client->owns_ssl_ctx = true;  // freed in jsrt_ssl_client_free
+        } else {
+          mbedtls_ssl_config_free(priv);
+          free(priv);
+        }
+      } else {
+        mbedtls_ssl_config_free(priv);
+        free(priv);
+      }
+    }
+  }
 
   mbedtls_conn_t* conn = (mbedtls_conn_t*)calloc(1, sizeof(mbedtls_conn_t));
   if (!conn) return -1;
@@ -262,4 +290,22 @@ int jsrt_ssl_client_shutdown(jsrt_ssl_client_t* client) {
   if (!client || !client->ssl) return -1;
   mbedtls_conn_t* conn = (mbedtls_conn_t*)client->ssl;
   return mbedtls_ssl_close_notify(&conn->ssl) == 0 ? 0 : -1;
+}
+
+int jsrt_ssl_client_set_alpn(jsrt_ssl_client_t* client, const char* alpn_list) {
+  if (!client || !alpn_list) return -1;
+  char* copy = (char*)calloc(1, strlen(alpn_list) + 2);
+  if (!copy) return -1;
+  strcpy(copy, alpn_list);
+  copy[strlen(alpn_list)] = '\0';  // mbedTLS wants double-NULL terminated list
+  if (client->alpn_list) free(client->alpn_list);
+  client->alpn_list = copy;
+  return 0;
+}
+
+const char* jsrt_ssl_client_get_alpn(jsrt_ssl_client_t* client) {
+  if (!client || !client->ssl) return NULL;
+  mbedtls_conn_t* conn = (mbedtls_conn_t*)client->ssl;
+  const char* alpn = mbedtls_ssl_get_alpn_protocol(&conn->ssl);
+  return alpn && alpn[0] ? alpn : NULL;
 }

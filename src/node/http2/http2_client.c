@@ -8,6 +8,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <netdb.h>
 #include <uv.h>
 #include <nghttp2/nghttp2.h>
 
@@ -301,6 +302,34 @@ static void h2_on_connect(uv_connect_t* req, int status) {
   emit(sess->ctx, sess->obj, "connect", 0, NULL);
 }
 
+/* DNS resolution for http2.connect: uv_ip4_addr() does NOT resolve hostnames,
+ * so use libuv's threadpool-backed getaddrinfo and connect in its callback. */
+typedef struct H2ResolveReq {
+  uv_getaddrinfo_t req;
+  H2Session* sess;
+  int port;
+} H2ResolveReq;
+
+static void h2_on_resolved(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
+  H2ResolveReq* rreq = (H2ResolveReq*)req->data;
+  H2Session* sess = rreq->sess;
+  if (status < 0 || !res || !sess) {
+    if (sess) emit(sess->ctx, sess->obj, "error", 0, NULL);
+    if (res) uv_freeaddrinfo(res);
+    free(rreq);
+    return;
+  }
+  uv_connect_t* creq = (uv_connect_t*)malloc(sizeof(uv_connect_t));
+  if (!creq) { emit(sess->ctx, sess->obj, "error", 0, NULL); uv_freeaddrinfo(res); free(rreq); return; }
+  creq->data = sess;
+  struct sockaddr_in addr;
+  memcpy(&addr, res->ai_addr, sizeof(addr));
+  uv_freeaddrinfo(res);
+  free(rreq);
+  int rc = uv_tcp_connect(creq, &sess->tcp, (const struct sockaddr*)&addr, h2_on_connect);
+  if (rc < 0) emit(sess->ctx, sess->obj, "error", 0, NULL);
+}
+
 JSValue jsrt_http2_connect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)this_val;
   if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "http2.connect requires authority");
@@ -333,10 +362,20 @@ JSValue jsrt_http2_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVa
 
   uv_tcp_init(rt->uv_loop, &sess->tcp);
   sess->tcp.data = sess;
-  struct sockaddr_in addr; uv_ip4_addr(host, port, &addr);
-  uv_connect_t* req = (uv_connect_t*)malloc(sizeof(uv_connect_t));
-  req->data = sess;
-  uv_tcp_connect(req, &sess->tcp, (const struct sockaddr*)&addr, h2_on_connect);
+  H2ResolveReq* rreq = (H2ResolveReq*)malloc(sizeof(H2ResolveReq));
+  if (!rreq) { uv_close((uv_handle_t*)&sess->tcp, NULL); return JS_ThrowOutOfMemory(ctx); }
+  memset(rreq, 0, sizeof(*rreq));
+  rreq->sess = sess;
+  rreq->port = port;
+  rreq->req.data = rreq;
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  char portstr[16];
+  snprintf(portstr, sizeof(portstr), "%d", port);
+  int ures = uv_getaddrinfo(rt->uv_loop, &rreq->req, h2_on_resolved, host, portstr, &hints);
+  if (ures < 0) { free(rreq); uv_close((uv_handle_t*)&sess->tcp, NULL); emit(ctx, sess->obj, "error", 0, NULL); }
   return sess->obj;
 }
 

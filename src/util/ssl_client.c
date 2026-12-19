@@ -177,6 +177,7 @@ void jsrt_ssl_client_free(jsrt_ssl_client_t* client) {
   if (client->ssl_ctx && client->owns_ssl_ctx && client->ssl_funcs->SSL_CTX_free) {
     client->ssl_funcs->SSL_CTX_free(client->ssl_ctx);
   }
+  if (client->alpn_list) free(client->alpn_list);
 
   free(client);
 }
@@ -245,6 +246,17 @@ int jsrt_ssl_client_setup(jsrt_ssl_client_t* client, int sockfd, const char* hos
     }
   }
 
+  // Apply ALPN list (wire format: one byte length + protocol name) to this
+  // connection. OpenSSL/BoringSSL both expose SSL_set_alpn_protos.
+  if (client->alpn_list && client->ssl) {
+    unsigned char wire[256];
+    size_t n = strlen(client->alpn_list);
+    if (n > 255) n = 255;
+    wire[0] = (unsigned char)n;
+    memcpy(wire + 1, client->alpn_list, n);
+    int ar = SSL_set_alpn_protos((SSL*)client->ssl, wire, (unsigned int)(n + 1));
+  }
+
   client->initialized = true;
   return 0;
 }
@@ -256,6 +268,14 @@ int jsrt_ssl_client_handshake(jsrt_ssl_client_t* client) {
 
   int result = client->ssl_funcs->SSL_connect(client->ssl);
   if (result == 1) {
+    // Capture negotiated ALPN protocol for HTTP/2 clients.
+    const unsigned char* alpn = NULL;
+    unsigned char alpn_len = 0;
+    SSL_get0_alpn_selected((SSL*)client->ssl, &alpn, &alpn_len);
+    if (alpn && alpn_len > 0 && alpn_len < sizeof(client->alpn_selected)) {
+      memcpy(client->alpn_selected, alpn, alpn_len);
+      client->alpn_selected[alpn_len] = '\0';
+    }
     return 1;
   }
 
@@ -272,7 +292,11 @@ int jsrt_ssl_client_read(jsrt_ssl_client_t* client, void* buf, int len) {
     return -1;
   }
 
-  return client->ssl_funcs->SSL_read(client->ssl, buf, len);
+  int r = client->ssl_funcs->SSL_read(client->ssl, buf, len);
+  if (r <= 0) {
+    int e = SSL_get_error((SSL*)client->ssl, r);
+  }
+  return r;
 }
 
 int jsrt_ssl_client_write(jsrt_ssl_client_t* client, const void* buf, int len) {
@@ -289,4 +313,19 @@ int jsrt_ssl_client_shutdown(jsrt_ssl_client_t* client) {
   }
 
   return client->ssl_funcs->SSL_shutdown(client->ssl);
+}
+
+int jsrt_ssl_client_set_alpn(jsrt_ssl_client_t* client, const char* alpn_list) {
+  if (!client || !alpn_list) return -1;
+  if (client->alpn_list) free(client->alpn_list);
+  client->alpn_list = strdup(alpn_list);
+  if (!client->alpn_list) return -1;
+  // OpenSSL: SSL_set_alpn_protos takes a wire-format list (len byte + string).
+  // Applied per-connection in setup/handshake path below when ssl is created.
+  return 0;
+}
+
+const char* jsrt_ssl_client_get_alpn(jsrt_ssl_client_t* client) {
+  if (!client || !client->alpn_selected[0]) return NULL;
+  return client->alpn_selected;
 }
