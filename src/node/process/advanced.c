@@ -15,7 +15,7 @@
 
 // Global state for advanced features
 static bool g_source_maps_enabled = false;
-static uv_idle_t* g_process_ref_handle = NULL;
+// process.ref() keep-alive handle moved to JSRT_Runtime (per-runtime, uv_async_t).
 
 // ============================================================================
 // Task 6.1: process.loadEnvFile(path)
@@ -300,65 +300,53 @@ JSValue js_process_get_source_maps_enabled(JSContext* ctx, JSValueConst this_val
 }
 
 // ============================================================================
-// Task 6.4: process.ref()
+// process.ref() / process.unref()
+//
+// These keep the event loop alive even when no other handle is active. The
+// original implementation used a global uv_idle_t singleton with a no-op
+// callback: an idle handle fires on every loop iteration, so it burned ~100%
+// CPU while active, and being global it was shared across runtimes (worker
+// threads) which is undefined behaviour.
+//
+// A uv_async_t is the correct primitive here: when ref'd it keeps the loop
+// alive, but it only fires when explicitly signalled, so an unsignalled async
+// handle costs zero CPU. It is stored per-runtime to be worker-safe.
 // ============================================================================
 
-// Idle callback (does nothing, just keeps loop alive)
-static void process_ref_idle_cb(uv_idle_t* handle) {
-  // No-op, just keeps the loop alive
+// Async callback is intentionally a no-op: we never call uv_async_send(), the
+// handle exists only to keep uv_loop_alive() true while ref'd.
+static void process_ref_async_cb(uv_async_t* handle) {
+  (void)handle;
+}
+
+static uv_async_t* process_get_ref_handle(JSContext* ctx, bool create) {
+  JSRuntime* rt = JS_GetRuntime(ctx);
+  JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(rt);
+  if (!jsrt_rt || !jsrt_rt->uv_loop) return NULL;
+
+  if (!jsrt_rt->process_ref_handle && create) {
+    uv_async_t* h = (uv_async_t*)js_malloc(ctx, sizeof(uv_async_t));
+    if (!h) return NULL;
+    int r = uv_async_init(jsrt_rt->uv_loop, h, process_ref_async_cb);
+    if (r != 0) {
+      js_free(ctx, h);
+      return NULL;
+    }
+    jsrt_rt->process_ref_handle = h;
+  }
+  return jsrt_rt->process_ref_handle;
 }
 
 JSValue js_process_ref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Get runtime to access uv_loop
-  JSRuntime* rt = JS_GetRuntime(ctx);
-  JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(rt);
-
-  if (!jsrt_rt || !jsrt_rt->uv_loop) {
-    return JS_ThrowInternalError(ctx, "Cannot access event loop");
-  }
-
-  // Create idle handle if it doesn't exist
-  if (!g_process_ref_handle) {
-    g_process_ref_handle = (uv_idle_t*)js_malloc(ctx, sizeof(uv_idle_t));
-    if (!g_process_ref_handle) {
-      return JS_ThrowOutOfMemory(ctx);
-    }
-
-    int r = uv_idle_init(jsrt_rt->uv_loop, g_process_ref_handle);
-    if (r != 0) {
-      js_free(ctx, g_process_ref_handle);
-      g_process_ref_handle = NULL;
-      return JS_ThrowInternalError(ctx, "Failed to initialize idle handle: %s", uv_strerror(r));
-    }
-
-    r = uv_idle_start(g_process_ref_handle, process_ref_idle_cb);
-    if (r != 0) {
-      uv_close((uv_handle_t*)g_process_ref_handle, NULL);
-      js_free(ctx, g_process_ref_handle);
-      g_process_ref_handle = NULL;
-      return JS_ThrowInternalError(ctx, "Failed to start idle handle: %s", uv_strerror(r));
-    }
-  }
-
-  // Ref the handle
-  uv_ref((uv_handle_t*)g_process_ref_handle);
-
+  uv_async_t* h = process_get_ref_handle(ctx, true);
+  if (!h) return JS_ThrowInternalError(ctx, "Cannot create process keep-alive handle");
+  uv_ref((uv_handle_t*)h);
   return JS_UNDEFINED;
 }
 
-// ============================================================================
-// Task 6.5: process.unref()
-// ============================================================================
-
 JSValue js_process_unref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!g_process_ref_handle) {
-    // No handle to unref, just return
-    return JS_UNDEFINED;
-  }
-
-  // Unref the handle
-  uv_unref((uv_handle_t*)g_process_ref_handle);
-
+  uv_async_t* h = process_get_ref_handle(ctx, false);
+  if (h) uv_unref((uv_handle_t*)h);
   return JS_UNDEFINED;
 }
 
@@ -368,12 +356,12 @@ JSValue js_process_unref(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
 void jsrt_process_init_advanced(void) {
   g_source_maps_enabled = false;
-  g_process_ref_handle = NULL;
+  // process_ref_handle is per-runtime and zero-initialized in JSRT_RuntimeNew().
 
   JSRT_Debug("Process advanced features module initialized");
 }
 
-// Close callback for ref handle
+// Close callback for ref handle: handle->data carries the JSContext for freeing.
 static void process_ref_close_cb(uv_handle_t* handle) {
   if (handle->data) {
     JSContext* ctx = (JSContext*)handle->data;
@@ -382,13 +370,15 @@ static void process_ref_close_cb(uv_handle_t* handle) {
 }
 
 void jsrt_process_cleanup_advanced(JSContext* ctx) {
-  // Clean up ref handle if exists
-  if (g_process_ref_handle) {
-    if (!uv_is_closing((uv_handle_t*)g_process_ref_handle)) {
-      g_process_ref_handle->data = ctx;  // Pass context for cleanup
-      uv_close((uv_handle_t*)g_process_ref_handle, process_ref_close_cb);
+  JSRuntime* rt = JS_GetRuntime(ctx);
+  JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(rt);
+  if (jsrt_rt && jsrt_rt->process_ref_handle) {
+    uv_async_t* h = jsrt_rt->process_ref_handle;
+    if (!uv_is_closing((uv_handle_t*)h)) {
+      h->data = ctx;  // Pass context for freeing in the close callback
+      uv_close((uv_handle_t*)h, process_ref_close_cb);
     }
-    g_process_ref_handle = NULL;
+    jsrt_rt->process_ref_handle = NULL;
   }
 
   JSRT_Debug("Process advanced features cleanup completed");

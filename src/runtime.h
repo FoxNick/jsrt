@@ -34,6 +34,9 @@ typedef struct {
   size_t exception_values_capacity;
 
   uv_loop_t* uv_loop;
+  // process.ref()/unref() keep-alive handle, per-runtime (was a global singleton
+  // idle handle that busy-spun the loop and broke multi-runtime/worker safety).
+  uv_async_t* process_ref_handle;
   bool compact_node_mode;
 
   // Module loader (new unified system)
