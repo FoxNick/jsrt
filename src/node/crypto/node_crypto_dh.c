@@ -1,5 +1,13 @@
 #include "node_crypto_internal.h"
 
+/* Classic DH via OpenSSL low-level DH API (works with OpenSSL 1.1+/3.x and BoringSSL).
+ * node_crypto_internal.h pulls in crypto.h which includes the other openssl headers. */
+#include <openssl/dh.h>
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+
+static JSValue js_dh_get_public_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
 //==============================================================================
 // ECDH Class Implementation (Phase 7)
 //==============================================================================
@@ -536,109 +544,292 @@ void js_node_dh_init_class(JSRuntime* rt) {
 // Classic DH Instance Methods
 //==============================================================================
 
-// dh.generateKeys()
+// Build an EVP_PKEY holding DH parameters (p,g) from the stored raw bytes.
+static EVP_PKEY* js_dh_build_params(JSContext* ctx, JSNodeDH* dh) {
+  (void)ctx;
+  DH* d = DH_new();
+  if (!d) return NULL;
+  BIGNUM* p = BN_bin2bn(dh->prime, (int)dh->prime_len, NULL);
+  BIGNUM* g = BN_bin2bn(dh->generator, (int)dh->generator_len, NULL);
+  if (!p || !g || DH_set0_pqg(d, p, NULL, g) != 1) {
+    if (p) BN_free(p);
+    if (g) BN_free(g);
+    DH_free(d);
+    return NULL;
+  }
+  EVP_PKEY* key = EVP_PKEY_new();
+  if (!key || EVP_PKEY_assign(key, EVP_PKEY_DH, d) != 1) {
+    if (key) EVP_PKEY_free(key);
+    DH_free(d);
+    return NULL;
+  }
+  return key;
+}
+
+// dh.generateKeys([encoding]) -> public key
 static JSValue js_dh_generate_keys(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeDH* dh = JS_GetOpaque(this_val, js_node_dh_class_id);
-  if (!dh) {
-    return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  if (!dh) return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+
+  if (!dh->dh_key) {
+    dh->dh_key = js_dh_build_params(ctx, dh);
+    if (!dh->dh_key) return JS_ThrowInternalError(ctx, "Failed to build DH parameters");
   }
 
-  // For now, return a stub implementation
-  // Full implementation requires OpenSSL EVP_PKEY_keygen with DH parameters
-  return JS_ThrowInternalError(ctx, "Classic DH not yet implemented - use ECDH instead");
+  EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new((EVP_PKEY*)dh->dh_key, NULL);
+  if (!kctx) return JS_ThrowInternalError(ctx, "Failed to create DH keygen context");
+  if (EVP_PKEY_keygen_init(kctx) <= 0) {
+    EVP_PKEY_CTX_free(kctx);
+    return JS_ThrowInternalError(ctx, "Failed to init DH keygen");
+  }
+  EVP_PKEY* keypair = NULL;
+  if (EVP_PKEY_keygen(kctx, &keypair) <= 0 || !keypair) {
+    EVP_PKEY_CTX_free(kctx);
+    return JS_ThrowInternalError(ctx, "Failed to generate DH keys");
+  }
+  EVP_PKEY_CTX_free(kctx);
+
+  DH* dhd = (DH*)EVP_PKEY_get0_DH(keypair);
+  const BIGNUM* pub = NULL;
+  const BIGNUM* priv = NULL;
+  DH_get0_key(dhd, &pub, &priv);
+  if (!pub || !priv) {
+    EVP_PKEY_free(keypair);
+    return JS_ThrowInternalError(ctx, "DH keygen produced incomplete key");
+  }
+
+  // Public key padded to prime length; private key to its own byte length.
+  if (dh->public_key) js_free(ctx, dh->public_key);
+  dh->public_key = js_malloc(ctx, dh->prime_len);
+  if (!dh->public_key) { EVP_PKEY_free(keypair); return JS_ThrowOutOfMemory(ctx); }
+  memset(dh->public_key, 0, dh->prime_len);
+  BN_bn2binpad(pub, dh->public_key, (int)dh->prime_len);
+  dh->public_key_len = dh->prime_len;
+
+  int privlen = BN_num_bytes(priv);
+  if (privlen < 1) privlen = 1;
+  if (dh->private_key) js_free(ctx, dh->private_key);
+  dh->private_key = js_malloc(ctx, (size_t)privlen);
+  if (!dh->private_key) { EVP_PKEY_free(keypair); return JS_ThrowOutOfMemory(ctx); }
+  dh->private_key_len = (size_t)BN_bn2binpad(priv, dh->private_key, privlen);
+
+  // Replace parameter key with the generated keypair (used by computeSecret).
+  jsrt_evp_pkey_free_wrapper(dh->dh_key);
+  dh->dh_key = keypair;
+  dh->keys_generated = true;
+
+  return js_dh_get_public_key(ctx, this_val, argc, argv);
 }
 
-// dh.computeSecret(otherPublicKey, inputEncoding, outputEncoding)
+// dh.computeSecret(otherPublicKey[, inputEncoding][, outputEncoding])
 static JSValue js_dh_compute_secret(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeDH* dh = JS_GetOpaque(this_val, js_node_dh_class_id);
-  if (!dh) {
-    return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  if (!dh) return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  if (!dh->keys_generated || !dh->dh_key)
+    return JS_ThrowTypeError(ctx, "DH keys not generated");
+
+  if (argc < 1) return JS_ThrowTypeError(ctx, "computeSecret requires a public key");
+
+  const char* input_encoding = (argc > 1) ? JS_ToCString(ctx, argv[1]) : NULL;
+  const char* output_encoding = (argc > 2) ? JS_ToCString(ctx, argv[2]) : NULL;
+  size_t pub_len = 0;
+  uint8_t* pub_data = decode_input(ctx, argv[0], input_encoding, &pub_len);
+  if (input_encoding) JS_FreeCString(ctx, input_encoding);
+  if (!pub_data) {
+    if (output_encoding) JS_FreeCString(ctx, output_encoding);
+    return JS_ThrowTypeError(ctx, "Failed to decode peer public key");
   }
 
-  return JS_ThrowInternalError(ctx, "Classic DH not yet implemented - use ECDH instead");
+  // Build peer EVP_PKEY with the same p,g and the given public value.
+  DH* peer_dh = DH_new();
+  EVP_PKEY* peer = NULL;
+  if (peer_dh) {
+    DH* cur = (DH*)EVP_PKEY_get0_DH((EVP_PKEY*)dh->dh_key);
+    const BIGNUM *p = NULL, *g = NULL;
+    DH_get0_pqg(cur, &p, NULL, &g);
+    BIGNUM* pp = p ? BN_dup(p) : NULL;
+    BIGNUM* gg = g ? BN_dup(g) : NULL;
+    BIGNUM* pubbn = BN_bin2bn(pub_data, (int)pub_len, NULL);
+    js_free(ctx, pub_data);
+    if (pp && gg && pubbn &&
+        DH_set0_pqg(peer_dh, pp, NULL, gg) == 1 &&
+        DH_set0_key(peer_dh, pubbn, NULL) == 1) {
+      peer = EVP_PKEY_new();
+      if (peer && EVP_PKEY_assign(peer, EVP_PKEY_DH, peer_dh) != 1) {
+        EVP_PKEY_free(peer); peer = NULL;
+      }
+    } else {
+      if (pp) BN_free(pp);
+      if (gg) BN_free(gg);
+      if (pubbn) BN_free(pubbn);
+    }
+    if (!peer) DH_free(peer_dh);
+  } else {
+    js_free(ctx, pub_data);
+  }
+  if (!peer) {
+    if (output_encoding) JS_FreeCString(ctx, output_encoding);
+    return JS_ThrowTypeError(ctx, "Invalid peer public key");
+  }
+
+  // Use low-level DH_compute_key_padded: deterministic |p|-byte output,
+  // bypassing OpenSSL 3.x EVP provider quirks with legacy DH keys.
+  DH* priv_dh = (DH*)EVP_PKEY_get0_DH((EVP_PKEY*)dh->dh_key);
+  DH* pub_dh = (DH*)EVP_PKEY_get0_DH(peer);
+  const BIGNUM* pub_bn = NULL;
+  if (pub_dh) DH_get0_key(pub_dh, &pub_bn, NULL);
+  if (!priv_dh || !pub_bn) {
+    jsrt_evp_pkey_free_wrapper(peer);
+    if (output_encoding) JS_FreeCString(ctx, output_encoding);
+    return JS_ThrowInternalError(ctx, "Invalid DH keys for derive");
+  }
+  size_t secret_len = (size_t)DH_size(priv_dh);
+  uint8_t* secret_buf = js_malloc(ctx, secret_len);
+  if (!secret_buf) {
+    jsrt_evp_pkey_free_wrapper(peer);
+    if (output_encoding) JS_FreeCString(ctx, output_encoding);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  int written = DH_compute_key_padded(secret_buf, pub_bn, priv_dh);
+  jsrt_evp_pkey_free_wrapper(peer);
+  if (written <= 0) {
+    js_free(ctx, secret_buf);
+    if (output_encoding) JS_FreeCString(ctx, output_encoding);
+    return JS_ThrowInternalError(ctx, "DH_compute_key failed");
+  }
+  JSValue result = encode_output(ctx, secret_buf, secret_len, output_encoding);
+  js_free(ctx, secret_buf);
+  if (output_encoding) JS_FreeCString(ctx, output_encoding);
+  return result;
 }
 
-// dh.getPublicKey(encoding)
+// dh.getPublicKey([encoding])
 static JSValue js_dh_get_public_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeDH* dh = JS_GetOpaque(this_val, js_node_dh_class_id);
-  if (!dh) {
-    return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
-  }
-
-  return JS_ThrowInternalError(ctx, "Classic DH not yet implemented - use ECDH instead");
+  if (!dh) return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  const char* encoding = (argc > 0) ? JS_ToCString(ctx, argv[0]) : NULL;
+  JSValue r = encode_output(ctx, dh->public_key ? dh->public_key : (const uint8_t*)"",
+                            dh->public_key_len, encoding);
+  if (encoding) JS_FreeCString(ctx, encoding);
+  return r;
 }
 
-// dh.getPrivateKey(encoding)
+// dh.getPrivateKey([encoding])
 static JSValue js_dh_get_private_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeDH* dh = JS_GetOpaque(this_val, js_node_dh_class_id);
-  if (!dh) {
-    return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
-  }
-
-  return JS_ThrowInternalError(ctx, "Classic DH not yet implemented - use ECDH instead");
+  if (!dh) return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  const char* encoding = (argc > 0) ? JS_ToCString(ctx, argv[0]) : NULL;
+  JSValue r = encode_output(ctx, dh->private_key ? dh->private_key : (const uint8_t*)"",
+                            dh->private_key_len, encoding);
+  if (encoding) JS_FreeCString(ctx, encoding);
+  return r;
 }
 
-// dh.getPrime(encoding)
+// dh.getPrime([encoding])
 static JSValue js_dh_get_prime(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeDH* dh = JS_GetOpaque(this_val, js_node_dh_class_id);
-  if (!dh) {
-    return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
-  }
-
-  return JS_ThrowInternalError(ctx, "Classic DH not yet implemented - use ECDH instead");
+  if (!dh) return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  const char* encoding = (argc > 0) ? JS_ToCString(ctx, argv[0]) : NULL;
+  JSValue r = encode_output(ctx, dh->prime, dh->prime_len, encoding);
+  if (encoding) JS_FreeCString(ctx, encoding);
+  return r;
 }
 
-// dh.getGenerator(encoding)
+// dh.getGenerator([encoding])
 static JSValue js_dh_get_generator(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeDH* dh = JS_GetOpaque(this_val, js_node_dh_class_id);
-  if (!dh) {
-    return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
-  }
-
-  return JS_ThrowInternalError(ctx, "Classic DH not yet implemented - use ECDH instead");
+  if (!dh) return JS_ThrowTypeError(ctx, "Not a DiffieHellman instance");
+  const char* encoding = (argc > 0) ? JS_ToCString(ctx, argv[0]) : NULL;
+  JSValue r = encode_output(ctx, dh->generator, dh->generator_len, encoding);
+  if (encoding) JS_FreeCString(ctx, encoding);
+  return r;
 }
 
 //==============================================================================
-// createDiffieHellman Factory Functions
+// createDiffieHellman Factory
 //==============================================================================
 
 JSValue js_crypto_create_diffie_hellman(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Create DH instance
+  if (argc < 1) return JS_ThrowTypeError(ctx, "createDiffieHellman requires a prime or prime length");
+
+  uint8_t* prime = NULL;
+  size_t prime_len = 0;
+  uint8_t* generator = NULL;
+  size_t generator_len = 0;
+  const char* encoding = NULL;
+
+  // Determine if the first arg is a prime length (number) or a prime value.
+  if (JS_IsNumber(argv[0])) {
+    int bits = 0;
+    if (JS_ToInt32(ctx, &bits, argv[0]) < 0 || bits < 16 || bits > 4096)
+      return JS_ThrowRangeError(ctx, "Invalid prime length");
+    DH* d = DH_new();
+    if (!d) return JS_ThrowInternalError(ctx, "DH_new failed");
+    if (DH_generate_parameters_ex(d, bits, DH_GENERATOR_2, NULL) != 1) {
+      DH_free(d);
+      return JS_ThrowInternalError(ctx, "Failed to generate DH parameters");
+    }
+    const BIGNUM* p = NULL;
+    DH_get0_pqg(d, &p, NULL, NULL);
+    if (!p) { DH_free(d); return JS_ThrowInternalError(ctx, "No prime generated"); }
+    prime_len = (size_t)BN_num_bytes(p);
+    prime = js_malloc(ctx, prime_len);
+    if (!prime) { DH_free(d); return JS_ThrowOutOfMemory(ctx); }
+    BN_bn2bin(p, prime);
+    DH_free(d);
+    int g = 2;
+    if (argc > 1 && JS_IsNumber(argv[1])) JS_ToInt32(ctx, &g, argv[1]);
+    generator = js_malloc(ctx, 8);
+    if (!generator) { js_free(ctx, prime); return JS_ThrowOutOfMemory(ctx); }
+    generator_len = (size_t)sprintf((char*)generator, "%d", g);
+  } else {
+    // prime as buffer/string; optional encoding is last string arg
+    if (argc >= 3 && JS_IsString(argv[2])) encoding = JS_ToCString(ctx, argv[2]);
+    else if (argc >= 2 && JS_IsString(argv[1]) && !JS_IsNumber(argv[1])) encoding = JS_ToCString(ctx, argv[1]);
+    prime = decode_input(ctx, argv[0], encoding, &prime_len);
+    if (encoding) { JS_FreeCString(ctx, encoding); encoding = NULL; }
+    if (!prime) return JS_ThrowTypeError(ctx, "Invalid DH prime");
+    if (argc > 1 && !JS_IsNumber(argv[1])) {
+      generator = decode_input(ctx, argv[1], NULL, &generator_len);
+      if (!generator) { js_free(ctx, prime); return JS_ThrowTypeError(ctx, "Invalid generator"); }
+    } else {
+      int g = 2;
+      if (argc > 1) JS_ToInt32(ctx, &g, argv[1]);
+      generator = js_malloc(ctx, 8);
+      if (!generator) { js_free(ctx, prime); return JS_ThrowOutOfMemory(ctx); }
+      generator_len = (size_t)sprintf((char*)generator, "%d", g);
+    }
+  }
+
   JSNodeDH* dh = js_mallocz(ctx, sizeof(JSNodeDH));
   if (!dh) {
-    return JS_EXCEPTION;
+    js_free(ctx, prime); js_free(ctx, generator);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  dh->ctx = ctx;
+  dh->prime = prime;
+  dh->prime_len = prime_len;
+  dh->generator = generator;
+  dh->generator_len = generator_len;
+  dh->dh_key = js_dh_build_params(ctx, dh);
+  if (!dh->dh_key) {
+    js_free(ctx, prime); js_free(ctx, generator); js_free(ctx, dh);
+    return JS_ThrowInternalError(ctx, "Failed to initialize DH parameters");
   }
 
-  dh->ctx = ctx;
-  dh->dh_key = NULL;
-  dh->prime = NULL;
-  dh->prime_len = 0;
-  dh->generator = NULL;
-  dh->generator_len = 0;
-  dh->public_key = NULL;
-  dh->public_key_len = 0;
-  dh->private_key = NULL;
-  dh->private_key_len = 0;
-  dh->keys_generated = false;
-
-  // Create JS object
   JSValue obj = JS_NewObjectClass(ctx, js_node_dh_class_id);
   if (JS_IsException(obj)) {
-    js_free(ctx, dh);
+    jsrt_evp_pkey_free_wrapper(dh->dh_key);
+    js_free(ctx, prime); js_free(ctx, generator); js_free(ctx, dh);
     return obj;
   }
-
   JS_SetOpaque(obj, dh);
 
-  // Add methods
-  JS_SetPropertyStr(ctx, obj, "generateKeys", JS_NewCFunction(ctx, js_dh_generate_keys, "generateKeys", 0));
+  JS_SetPropertyStr(ctx, obj, "generateKeys", JS_NewCFunction(ctx, js_dh_generate_keys, "generateKeys", 1));
   JS_SetPropertyStr(ctx, obj, "computeSecret", JS_NewCFunction(ctx, js_dh_compute_secret, "computeSecret", 3));
   JS_SetPropertyStr(ctx, obj, "getPublicKey", JS_NewCFunction(ctx, js_dh_get_public_key, "getPublicKey", 1));
   JS_SetPropertyStr(ctx, obj, "getPrivateKey", JS_NewCFunction(ctx, js_dh_get_private_key, "getPrivateKey", 1));
   JS_SetPropertyStr(ctx, obj, "getPrime", JS_NewCFunction(ctx, js_dh_get_prime, "getPrime", 1));
   JS_SetPropertyStr(ctx, obj, "getGenerator", JS_NewCFunction(ctx, js_dh_get_generator, "getGenerator", 1));
-
-  // Note: This is a stub implementation that throws "not yet implemented"
-  // Full implementation requires OpenSSL EVP_PKEY DH parameter generation and key exchange
   return obj;
 }
