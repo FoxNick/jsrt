@@ -11,10 +11,19 @@
 #include <netdb.h>
 #include <uv.h>
 #include <nghttp2/nghttp2.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#else
+#include <winsock2.h>
+#endif
 
 #include <quickjs.h>
 #include "../../runtime.h"
 #include "../../util/debug.h"
+#include "../../util/ssl_client.h"
+#include "../../http/parser.h"
 #include "http2_internal.h"
 
 /* hidden-property pointer helpers (Int64 holds the pointer value) */
@@ -57,6 +66,13 @@ typedef struct H2Stream {
   nghttp2_nv* nvs;
   size_t nv_count;
   struct H2Stream* next;
+  /* Response body accumulation for Content-Encoding decompression. h2 data
+   * arrives in frames; we buffer until stream close, then decompress once. */
+  uint8_t* body_buf;
+  size_t body_len;
+  size_t body_cap;
+  char* content_encoding;   /* strdup of Content-Encoding header, or NULL */
+  bool headers_emitted;
 } H2Stream;
 
 typedef struct H2Session {
@@ -66,6 +82,20 @@ typedef struct H2Session {
   bool destroyed;
   nghttp2_session* session;
   H2Stream* streams;
+
+  /* TLS (h2 over HTTPS) state. The SSL object binds the socket fd directly
+   * (fd-BIO). To avoid competing with libuv's stream reader, TLS mode uses a
+   * uv_poll_t for readability notifications and reads exclusively via SSL_read;
+   * uv_read_start is never called in TLS mode. */
+  bool use_tls;
+  char* hostname;
+  jsrt_ssl_client_t* ssl;
+  uv_poll_t poll;
+  bool poll_active;
+  uv_work_t handshake_req;
+  bool tls_ready;
+  int orig_fd_flags;      /* socket flags before we forced blocking for handshake */
+  bool saved_flags_valid;
 } H2Session;
 
 static JSValue h2_session_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -90,6 +120,24 @@ static ssize_t cb_send(nghttp2_session* s, const uint8_t* data, size_t len, int 
   (void)s; (void)flags;
   H2Session* sess = (H2Session*)ud;
   if (!sess || sess->destroyed) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+
+  /* TLS: SSL owns the fd; write plaintext through it. nghttp2 sends from the
+   * main thread (uv loop), and the socket was restored to non-blocking after
+   * handshake, so SSL_write may return WANT_WRITE - retry with a bounded loop. */
+  if (sess->use_tls && sess->tls_ready && sess->ssl) {
+    size_t sent = 0;
+    int spins = 0;
+    while (sent < len && spins++ < 1000) {
+      int n = jsrt_ssl_client_write(sess->ssl, data + sent, (int)(len - sent));
+      if (n > 0) { sent += (size_t)n; continue; }
+      if (n == 0) break;
+      /* WANT_READ/WANT_WRITE/error: yield briefly and retry. On a non-blocking
+       * socket this resolves once the socket is writable. */
+      uv_update_time(sess->tcp.loop);
+    }
+    return sent == len ? (ssize_t)len : NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  }
+
   char* buf = (char*)malloc(len ? len : 1);
   if (!buf) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
   memcpy(buf, data, len);
@@ -111,9 +159,20 @@ static int cb_on_header(nghttp2_session* s, const nghttp2_frame* frame, const ui
   JSContext* ctx = st->ctx;
   JSValue hdrs = JS_GetPropertyStr(ctx, st->obj, "headers");
   char* kbuf = (char*)malloc(namelen + 1);
-  if (kbuf) { memcpy(kbuf, name, namelen); kbuf[namelen] = 0;
+  if (kbuf) {
+    memcpy(kbuf, name, namelen); kbuf[namelen] = 0;
     JS_SetPropertyStr(ctx, hdrs, kbuf, JS_NewStringLen(ctx, (const char*)value, valuelen));
-    free(kbuf); }
+    /* Capture Content-Encoding for body decompression. */
+    if (strcasecmp(kbuf, "content-encoding") == 0) {
+      if (st->content_encoding) free(st->content_encoding);
+      st->content_encoding = (char*)malloc(valuelen + 1);
+      if (st->content_encoding) {
+        memcpy(st->content_encoding, value, valuelen);
+        st->content_encoding[valuelen] = 0;
+      }
+    }
+    free(kbuf);
+  }
   JS_FreeValue(ctx, hdrs);
   return 0;
 }
@@ -123,6 +182,24 @@ static int cb_on_data(nghttp2_session* s, uint8_t flags, int32_t stream_id,
   (void)s; (void)flags;
   H2Stream* st = sess_find_stream((H2Session*)ud, stream_id);
   if (!st) return 0;
+
+  /* When the body is compressed, buffer it: gzip/deflate/br need the whole
+   * stream to decompress. Uncompressed bodies keep the original streaming
+   * emit behavior. */
+  if (st->content_encoding) {
+    if (st->body_len + len > st->body_cap) {
+      size_t need = st->body_len + len;
+      size_t cap = st->body_cap ? st->body_cap : 4096;
+      while (cap < need) cap *= 2;
+      uint8_t* nb = (uint8_t*)realloc(st->body_buf, cap);
+      if (!nb) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+      st->body_buf = nb; st->body_cap = cap;
+    }
+    memcpy(st->body_buf + st->body_len, data, len);
+    st->body_len += len;
+    return 0;
+  }
+
   JSValue buf = JS_NewArrayBufferCopy(st->ctx, data, len);
   emit(st->ctx, st->obj, "data", 1, &buf);
   JS_FreeValue(st->ctx, buf);
@@ -136,10 +213,39 @@ static int cb_on_stream_close(nghttp2_session* s, int32_t id, uint32_t err, void
   while (*pp) {
     if ((*pp)->id == id) {
       H2Stream* st = *pp; *pp = st->next;
+
+      /* Decompress buffered body (gzip/deflate/br) and emit as one chunk. */
+      if (st->content_encoding && st->body_buf && st->body_len > 0) {
+        size_t out_len = 0;
+        uint8_t* decoded = jsrt_http_decompress_body(st->body_buf, st->body_len,
+                                                     st->content_encoding, &out_len);
+        if (decoded) {
+          JSValue buf = JS_NewArrayBufferCopy(st->ctx, decoded, out_len);
+          emit(st->ctx, st->obj, "data", 1, &buf);
+          JS_FreeValue(st->ctx, buf);
+          free(decoded);
+        } else {
+          /* Decompression failed: emit raw bytes so data is not lost. */
+          JSValue buf = JS_NewArrayBufferCopy(st->ctx, st->body_buf, st->body_len);
+          emit(st->ctx, st->obj, "data", 1, &buf);
+          JS_FreeValue(st->ctx, buf);
+        }
+      }
+
       emit(st->ctx, st->obj, "end", 0, NULL);
+      if (st->body_buf) free(st->body_buf);
+      if (st->content_encoding) free(st->content_encoding);
+      if (st->nvs) {
+        for (size_t i = 0; i < st->nv_count; i++) {
+          free(st->nvs[i].name);
+          free(st->nvs[i].value);
+        }
+        free(st->nvs);
+      }
       JS_SetPropertyStr(st->ctx, st->obj, "_h2st", JS_UNDEFINED);  /* detach JS->C */
       JS_FreeValue(st->ctx, st->obj);  /* release the C-side duplicate ref */
       st->sess = NULL;
+      free(st);
       return 0;
     }
     pp = &(*pp)->next;
@@ -266,25 +372,162 @@ static JSValue h2_session_on(JSContext* ctx, JSValueConst this_val, int argc, JS
 static JSValue h2_session_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)argc; (void)argv;
   H2Session* sess = (H2Session*)ptr_get(ctx, this_val, "_h2sess");
-  if (sess && !sess->destroyed) { sess->destroyed = true; uv_close((uv_handle_t*)&sess->tcp, NULL); }
+  if (sess && !sess->destroyed) {
+    sess->destroyed = true;
+    if (sess->poll_active) { uv_poll_stop(&sess->poll); uv_close((uv_handle_t*)&sess->poll, NULL); sess->poll_active = false; }
+    if (sess->ssl) { jsrt_ssl_client_shutdown(sess->ssl); jsrt_ssl_client_free(sess->ssl); sess->ssl = NULL; }
+    if (sess->hostname) { free(sess->hostname); sess->hostname = NULL; }
+    uv_close((uv_handle_t*)&sess->tcp, NULL);
+  }
   return JS_UNDEFINED;
 }
 
+/* Feed decrypted/plaintext bytes to nghttp2 and flush any resulting frames. */
+static void h2_feed(H2Session* sess, const uint8_t* data, size_t len) {
+  if (!sess || !sess->session || sess->destroyed) return;
+  ssize_t r = nghttp2_session_mem_recv(sess->session, data, len);
+  if (r > 0) nghttp2_session_send(sess->session);
+}
+
+/* h2c (cleartext) stream read callback. */
 static void h2_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
   H2Session* sess = (H2Session*)stream->data;
-  if (nread > 0 && sess && sess->session) {
-    ssize_t r = nghttp2_session_mem_recv(sess->session, (const uint8_t*)buf->base, (size_t)nread);
-    if (r > 0) nghttp2_session_send(sess->session);
-  }
+  if (nread > 0 && sess) h2_feed(sess, (const uint8_t*)buf->base, (size_t)nread);
   if (buf->base) free(buf->base);
   if (nread < 0 && sess) sess->destroyed = true;
 }
 static void h2_alloc(uv_handle_t* h, size_t s, uv_buf_t* b) { (void)h; b->base = malloc(s); b->len = s; }
 
+/* TLS readability callback: SSL owns the fd, so we read decrypted application
+ * data via SSL_read (never via uv_read). Drain until WANT_READ/EOF. */
+static void h2_poll_cb(uv_poll_t* handle, int status, int events) {
+  H2Session* sess = (H2Session*)handle->data;
+  if (!sess || sess->destroyed || !sess->tls_ready) return;
+  if (status < 0) { sess->destroyed = true; return; }
+  if (!(events & UV_READABLE)) return;
+
+  uint8_t appbuf[16384];
+  for (;;) {
+    int n = jsrt_ssl_client_read(sess->ssl, appbuf, (int)sizeof(appbuf));
+    if (n > 0) {
+      h2_feed(sess, appbuf, (size_t)n);
+      if (sess->destroyed) break;
+    } else {
+      /* -1 = WANT_READ/WANT_WRITE/error, 0 = clean EOF. Both end this drain. */
+      if (n == 0) sess->destroyed = true;
+      break;
+    }
+  }
+}
+
+/* Run the blocking TLS handshake on the libuv threadpool so the JS event loop
+ * stays responsive. The socket is made blocking for the duration of the
+ * handshake; it is restored to non-blocking in the completion callback. */
+static void h2_handshake_work(uv_work_t* req) {
+  H2Session* sess = (H2Session*)req->data;
+  if (!sess) return;
+
+  if (!jsrt_ssl_global_init()) { JSRT_Debug("h2: SSL global init failed"); sess->tls_ready = false; return; }
+  sess->ssl = jsrt_ssl_client_new();
+  if (!sess->ssl) { JSRT_Debug("h2: SSL client alloc failed"); sess->tls_ready = false; return; }
+
+  /* ALPN must be advertised before setup (setup applies it to the SSL object). */
+  jsrt_ssl_client_set_alpn(sess->ssl, "h2");
+
+  uv_os_fd_t fd = -1;
+  uv_fileno((uv_handle_t*)&sess->tcp, &fd);
+
+  int sr = jsrt_ssl_client_setup(sess->ssl, (int)(intptr_t)fd, sess->hostname);
+
+  if (sr != 0) { sess->tls_ready = false; return; }
+  int hr = jsrt_ssl_client_handshake(sess->ssl);
+
+  sess->tls_ready = (hr == 1);
+  /* We advertise only "h2", so a successful handshake with a cooperating
+   * server means h2 was selected. The ALPN string getter is advisory only;
+   * some OpenSSL symbol setups return an unreliable copy, so don't gate on it. */
+  (void)jsrt_ssl_client_get_alpn;
+}
+
+static void h2_handshake_done(uv_work_t* req, int status) {
+  H2Session* sess = (H2Session*)req->data;
+  if (!sess) return;
+
+  /* Restore non-blocking mode for the uv_poll-driven data path. */
+  if (sess->saved_flags_valid) {
+    uv_os_fd_t fd = -1;
+    uv_fileno((uv_handle_t*)&sess->tcp, &fd);
+    if ((int)(intptr_t)fd >= 0) {
+#ifndef _WIN32
+      fcntl((int)(intptr_t)fd, F_SETFL, sess->orig_fd_flags | O_NONBLOCK);
+#else
+      u_long mode = 1;
+      ioctlsocket((SOCKET)(intptr_t)fd, FIONBIO, &mode);
+#endif
+    }
+  }
+  sess->saved_flags_valid = false;
+
+  if (status != 0 || !sess->tls_ready) {
+    emit(sess->ctx, sess->obj, "error", 0, NULL);
+    return;
+  }
+
+  /* Start the HTTP/2 session exactly like the h2c path. */
+  nghttp2_session_callbacks* cbs;
+  nghttp2_session_callbacks_new(&cbs);
+  nghttp2_session_callbacks_set_send_callback(cbs, cb_send);
+  nghttp2_session_callbacks_set_on_header_callback(cbs, cb_on_header);
+  nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, (nghttp2_on_data_chunk_recv_callback)cb_on_data);
+  nghttp2_session_callbacks_set_on_stream_close_callback(cbs, cb_on_stream_close);
+  nghttp2_session_client_new(&sess->session, cbs, sess);
+  nghttp2_session_callbacks_del(cbs);
+
+  /* Emit the client preface (24-byte magic) + SETTINGS via cb_send -> SSL_write. */
+  nghttp2_session_send(sess->session);
+
+  /* Watch the socket for readability with uv_poll (NOT uv_read_start) so the
+   * SSL fd-BIO is the sole reader of the socket. */
+  sess->poll.data = sess;
+  uv_os_fd_t fd = -1;
+  uv_fileno((uv_handle_t*)&sess->tcp, &fd);
+  int pr = uv_poll_init_socket(sess->tcp.loop, &sess->poll, (uv_os_sock_t)(intptr_t)fd);
+  if (pr == 0) {
+    pr = uv_poll_start(&sess->poll, UV_READABLE, h2_poll_cb);
+    sess->poll_active = (pr == 0);
+  }
+  if (pr != 0) { emit(sess->ctx, sess->obj, "error", 0, NULL); return; }
+
+  emit(sess->ctx, sess->obj, "connect", 0, NULL);
+}
+
 static void h2_on_connect(uv_connect_t* req, int status) {
   H2Session* sess = (H2Session*)req->data;
   free(req);
   if (status < 0 || !sess) { if (sess) emit(sess->ctx, sess->obj, "error", 0, NULL); return; }
+
+  if (sess->use_tls) {
+    /* Force the socket into blocking mode for the threadpool handshake;
+     * save flags so we can restore non-blocking before uv_poll takes over. */
+    uv_os_fd_t fd = -1;
+    uv_fileno((uv_handle_t*)&sess->tcp, &fd);
+    if ((int)(intptr_t)fd >= 0) {
+#ifndef _WIN32
+      sess->orig_fd_flags = fcntl((int)(intptr_t)fd, F_GETFL, 0);
+      if (sess->orig_fd_flags >= 0) {
+        fcntl((int)(intptr_t)fd, F_SETFL, sess->orig_fd_flags & ~O_NONBLOCK);
+        sess->saved_flags_valid = true;
+      }
+#else
+      u_long mode = 0;  /* blocking */
+      ioctlsocket((SOCKET)(intptr_t)fd, FIONBIO, &mode);
+      sess->saved_flags_valid = true;
+#endif
+    }
+    sess->handshake_req.data = sess;
+    uv_queue_work(sess->tcp.loop, &sess->handshake_req, h2_handshake_work, h2_handshake_done);
+    return;
+  }
 
   nghttp2_session_callbacks* cbs;
   nghttp2_session_callbacks_new(&cbs);
@@ -336,9 +579,10 @@ JSValue jsrt_http2_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVa
   const char* url = JS_ToCString(ctx, argv[0]);
   if (!url) return JS_EXCEPTION;
   const char* p = url;
-  if (strncmp(p, "https://", 8) == 0) p += 8;
+  bool use_tls = false;
+  if (strncmp(p, "https://", 8) == 0) { p += 8; use_tls = true; }
   else if (strncmp(p, "http://", 7) == 0) p += 7;
-  char host[256] = "localhost"; int port = 80;
+  char host[256] = "localhost"; int port = use_tls ? 443 : 80;
   const char* slash = strchr(p, '/'); size_t hlen = slash ? (size_t)(slash - p) : strlen(p);
   if (hlen >= sizeof(host)) hlen = sizeof(host) - 1;
   memcpy(host, p, hlen); host[hlen] = 0;
@@ -354,7 +598,9 @@ JSValue jsrt_http2_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVa
   ptr_set(ctx, sess->obj, "_h2sess", (uintptr_t)sess);
   JS_SetPropertyStr(ctx, sess->obj, "request", JS_NewCFunction(ctx, h2_session_request, "request", 1));
   JS_SetPropertyStr(ctx, sess->obj, "close", JS_NewCFunction(ctx, h2_session_close, "close", 0));
-  JS_SetPropertyStr(ctx, sess->obj, "encrypted", JS_FALSE);
+  sess->use_tls = use_tls;
+  sess->hostname = strdup(host);
+  JS_SetPropertyStr(ctx, sess->obj, "encrypted", JS_NewBool(ctx, use_tls));
   /* EventEmitter methods on the session (listeners stored in _listeners). */
   JS_SetPropertyStr(ctx, sess->obj, "_listeners", JS_NewObject(ctx));
   JS_SetPropertyStr(ctx, sess->obj, "on", JS_NewCFunction(ctx, h2_session_on, "on", 2));

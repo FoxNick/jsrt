@@ -22,6 +22,13 @@ typedef enum {
 
 typedef enum { JSRT_HTTP_REQUEST, JSRT_HTTP_RESPONSE } jsrt_http_type_t;
 
+/* Decompress a complete HTTP body according to Content-Encoding.
+ * encoding may be "gzip", "deflate", "br" or NULL/"" (no compression).
+ * Returns a malloc()'d buffer (caller must free), sets *out_len, or returns
+ * NULL if encoding is unknown or decompression failed. */
+uint8_t* jsrt_http_decompress_body(const uint8_t* data, size_t len,
+                                   const char* encoding, size_t* out_len);
+
 typedef struct jsrt_http_header {
   char* name;
   char* value;

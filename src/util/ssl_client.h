@@ -90,7 +90,8 @@ int jsrt_ssl_client_write(jsrt_ssl_client_t* client, const void* buf, int len);
 int jsrt_ssl_client_shutdown(jsrt_ssl_client_t* client);
 
 // Set the ALPN protocol list (e.g. "h2" for HTTP/2 over TLS).
-// Must be called after jsrt_ssl_client_setup() and before handshake.
+// Must be called BEFORE jsrt_ssl_client_setup() (setup applies it to the
+// SSL object at creation time), and before handshake.
 // Returns 0 on success, -1 on failure/unsupported.
 int jsrt_ssl_client_set_alpn(jsrt_ssl_client_t* client, const char* alpn_list);
 

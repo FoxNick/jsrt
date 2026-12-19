@@ -585,6 +585,25 @@ static char* jsrt_brotli_decompress_data(const char* data, size_t data_len, size
   return output;
 }
 
+/* Public decompression API used by the HTTP/2 client (which does not route
+ * through the llhttp response builder). */
+uint8_t* jsrt_http_decompress_body(const uint8_t* data, size_t len,
+                                   const char* encoding, size_t* out_len) {
+  if (!encoding || len == 0) { *out_len = 0; return NULL; }
+  size_t out = 0;
+  char* result = NULL;
+  if (strcasecmp(encoding, "gzip") == 0) {
+    result = jsrt_inflate_data((const char*)data, len, &out, 1);
+  } else if (strcasecmp(encoding, "deflate") == 0) {
+    result = jsrt_inflate_data((const char*)data, len, &out, 0);
+  } else if (strcasecmp(encoding, "br") == 0) {
+    result = jsrt_brotli_decompress_data((const char*)data, len, &out);
+  }
+  if (!result) { *out_len = 0; return NULL; }
+  *out_len = out;
+  return (uint8_t*)result;
+}
+
 static JSValue response_text_method(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Check bodyUsed
   JSValue used = JS_GetPropertyStr(ctx, this_val, "_bodyUsed");
