@@ -21,9 +21,9 @@ static JSValue js_stream_promises_pipeline(JSContext* ctx, JSValueConst this_val
   JSValue resolve_func = resolving_funcs[0];
   JSValue reject_func = resolving_funcs[1];
 
-  // Create callback that will resolve or reject the promise
-  // For now, simplified implementation that resolves immediately
-  // In a full implementation, we'd wait for actual stream completion
+  // The promise is settled only by the destination's 'finish' event (resolve)
+  // or any stream's 'error' event (reject), wired up below. Never resolve
+  // eagerly: pipeline() must not settle before the streams actually finish.
 
   int stream_count = argc;
 
@@ -80,11 +80,10 @@ static JSValue js_stream_promises_pipeline(JSContext* ctx, JSValueConst this_val
   }
   JS_FreeValue(ctx, on_method);
 
-  // Resolve promise (simplified - should wait for actual completion)
-  JSValue resolve_args[] = {JS_UNDEFINED};
-  JSValue result = JS_Call(ctx, resolve_func, JS_UNDEFINED, 1, resolve_args);
-  JS_FreeValue(ctx, result);
-
+  // Do NOT resolve here. The 'finish' listener registered on the destination
+  // above settles the promise when the pipeline actually completes, and the
+  // 'error' listeners reject it on failure. Release only our own references;
+  // the listeners hold their own duplicated refs.
   JS_FreeValue(ctx, resolve_func);
   JS_FreeValue(ctx, reject_func);
 
