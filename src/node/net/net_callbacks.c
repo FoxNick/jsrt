@@ -291,6 +291,12 @@ void on_connection(uv_stream_t* server, int status) {
 
   if (uv_accept(server, (uv_stream_t*)&conn->handle) == 0) {
     conn->connected = true;
+    // Expose native fd for WebSocket upgrade handling.
+    {
+      uv_os_fd_t sfd = (uv_os_fd_t)(intptr_t)-1;
+      uv_fileno((uv_handle_t*)&conn->handle, &sfd);
+      JS_SetPropertyStr(ctx, conn->socket_obj, "_fd", JS_NewInt64(ctx, (int64_t)(intptr_t)sfd));
+    }
 
     // TLS server: wrap the accepted socket with the TLS layer installed by
     // the https module. The hook drives the handshake; data events are
@@ -378,6 +384,13 @@ void on_connect(uv_connect_t* req, int status) {
     JSRT_Debug("on_connect: connection established");
     conn->connected = true;
     conn->connecting = false;
+    // Expose the native fd so higher-level protocols (e.g. WebSocketServer's
+    // handleUpgrade) can take over the socket for protocol upgrades.
+    {
+      uv_os_fd_t sfd = (uv_os_fd_t)(intptr_t)-1;
+      uv_fileno((uv_handle_t*)&conn->handle, &sfd);
+      JS_SetPropertyStr(ctx, conn->socket_obj, "_fd", JS_NewInt64(ctx, (int64_t)(intptr_t)sfd));
+    }
 
     // Start reading from the socket to enable data events
     uv_read_start((uv_stream_t*)&conn->handle, on_socket_alloc, on_socket_read);

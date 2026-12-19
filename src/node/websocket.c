@@ -14,14 +14,16 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
-#include <netdb.h>
 #include <uv.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <netdb.h>
 #include <unistd.h>
 #else
 #include <winsock2.h>
+#include <ws2tcpip.h>
+#define write(fd, buf, n) send((fd), (buf), (int)(n), 0)
 #endif
 
 #include <quickjs.h>
@@ -132,6 +134,7 @@ static char* make_ws_key(void) {
 typedef struct WSClient {
   JSContext* ctx;
   JSValue obj;               /* the JS WebSocket object */
+  bool is_server;            /* server-side socket: no outgoing mask, no connect */
   uv_tcp_t tcp;
   uv_connect_t connect_req;
   uv_getaddrinfo_t resolve_req;
@@ -243,23 +246,30 @@ static int ws_send_raw(WSClient* ws, const uint8_t* data, size_t len) {
 /* ---- send a WS text/binary frame (client frames MUST be masked) ---- */
 static int ws_send_frame(WSClient* ws, uint8_t opcode, const uint8_t* data, size_t len) {
   uint8_t mask[4];
-  uv_random_t* r = (uv_random_t*)malloc(sizeof(uv_random_t));
-  if (r) { if (uv_random(NULL, r, mask, 4, 0, NULL)!=0) memset(mask,0x12,4); free(r); }
-  else for(int i=0;i<4;i++) mask[i]=(uint8_t)(rand()&0xff);
+  bool do_mask = !ws->is_server;  /* RFC 6455: client frames MUST be masked, server frames MUST NOT */
+  if (do_mask) {
+    uv_random_t* r = (uv_random_t*)malloc(sizeof(uv_random_t));
+    if (r) { if (uv_random(NULL, r, mask, 4, 0, NULL)!=0) memset(mask,0x12,4); free(r); }
+    else for(int i=0;i<4;i++) mask[i]=(uint8_t)(rand()&0xff);
+  }
 
   size_t hdr;
   uint8_t head[14];
   head[0] = (uint8_t)(0x80 | opcode);
-  if (len < 126) { head[1] = (uint8_t)(0x80 | len); hdr = 2; }
-  else if (len < 65536) { head[1]=(uint8_t)(0x80|126); head[2]=(uint8_t)(len>>8); head[3]=(uint8_t)len; hdr=4; }
-  else { head[1]=(uint8_t)(0x80|127); for(int i=0;i<8;i++) head[2+i]=(uint8_t)(((uint64_t)len)>>(56-i*8)); hdr=10; }
-  memcpy(head+hdr, mask, 4); hdr += 4;
+  if (len < 126) { head[1] = (uint8_t)((do_mask?0x80:0) | len); hdr = 2; }
+  else if (len < 65536) { head[1]=(uint8_t)((do_mask?0x80:0)|126); head[2]=(uint8_t)(len>>8); head[3]=(uint8_t)len; hdr=4; }
+  else { head[1]=(uint8_t)((do_mask?0x80:0)|127); for(int i=0;i<8;i++) head[2+i]=(uint8_t)(((uint64_t)len)>>(56-i*8)); hdr=10; }
+  if (do_mask) { memcpy(head+hdr, mask, 4); hdr += 4; }
 
-  /* Mask payload into a temporary buffer. */
+  /* Mask payload when client-side; server-side sends raw bytes. */
   uint8_t* payload = NULL;
-  if (len) { payload=(uint8_t*)malloc(len); if(!payload) return -1; for(size_t i=0;i<len;i++) payload[i]=data[i]^mask[i&3]; }
+  if (len) {
+    payload=(uint8_t*)malloc(len);
+    if(!payload) return -1;
+    if (do_mask) for(size_t i=0;i<len;i++) payload[i]=data[i]^mask[i&3];
+    else memcpy(payload, data, len);
+  }
 
-  /* Build one contiguous frame to avoid partial masked-header writes. */
   uint8_t* frame = (uint8_t*)malloc(hdr + len);
   if (!frame) { free(payload); return -1; }
   memcpy(frame, head, hdr);
@@ -402,7 +412,7 @@ static void ws_poll_cb(uv_poll_t* handle, int status, int events) {
       if (!ws->tls_ready) break;
       n = jsrt_ssl_client_read(ws->ssl, buf, (int)sizeof(buf));
     } else {
-      uv_os_fd_t fd = -1;
+      uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1;
       uv_fileno((uv_handle_t*)&ws->tcp, &fd);
       ssize_t r = recv((int)(intptr_t)fd, buf, sizeof(buf), 0);
       n = (int)r;
@@ -419,7 +429,7 @@ static void ws_handshake_work(uv_work_t* req) {
   if (!jsrt_ssl_global_init()) { ws->tls_ready=false; return; }
   ws->ssl = jsrt_ssl_client_new();
   if (!ws->ssl) { ws->tls_ready=false; return; }
-  uv_os_fd_t fd=-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
+  uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
   if (jsrt_ssl_client_setup(ws->ssl,(int)(intptr_t)fd,ws->host)!=0){ ws->tls_ready=false; return; }
   ws->tls_ready = (jsrt_ssl_client_handshake(ws->ssl)==1);
 }
@@ -428,7 +438,7 @@ static void ws_handshake_done(uv_work_t* req, int status) {
   if (!ws) return;
   /* restore non-blocking */
   if (ws->saved_flags_valid) {
-    uv_os_fd_t fd=-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
+    uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
     if ((int)(intptr_t)fd>=0) {
 #ifndef _WIN32
       fcntl((int)(intptr_t)fd,F_SETFL,ws->orig_fd_flags|O_NONBLOCK);
@@ -448,7 +458,7 @@ static void ws_handshake_done(uv_work_t* req, int status) {
   free(key);
   ws_send_raw(ws,(const uint8_t*)reqbuf,(size_t)rn);
   /* start poll for readability */
-  uv_os_fd_t fd=-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
+  uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
   ws->poll.data=ws;
   if (uv_poll_init_socket(ws->tcp.loop,&ws->poll,(uv_os_sock_t)(intptr_t)fd)==0) {
     if (uv_poll_start(&ws->poll,UV_READABLE,ws_poll_cb)==0) ws->poll_active=true;
@@ -460,7 +470,7 @@ static void ws_on_connect(uv_connect_t* req, int status) {
   WSClient* ws=(WSClient*)req->data;
   if (status<0 || !ws) { if(ws) ws_close_state(ws,1006,"connect failed"); return; }
   if (ws->use_tls) {
-    uv_os_fd_t fd=-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
+    uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1; uv_fileno((uv_handle_t*)&ws->tcp,&fd);
     if ((int)(intptr_t)fd>=0) {
 #ifndef _WIN32
       ws->orig_fd_flags=fcntl((int)(intptr_t)fd,F_GETFL,0);
@@ -482,7 +492,7 @@ static void ws_on_connect(uv_connect_t* req, int status) {
   free(key);
   ws_send_raw(ws,(const uint8_t*)reqbuf,(size_t)rn);
   /* Use uv_poll for readability (shared fd-BIO style); recv() reads directly. */
-  uv_os_fd_t cfd=-1; uv_fileno((uv_handle_t*)&ws->tcp,&cfd);
+  uv_os_fd_t cfd=(uv_os_fd_t)(intptr_t)-1; uv_fileno((uv_handle_t*)&ws->tcp,&cfd);
   ws->poll.data=ws;
   if (uv_poll_init_socket(ws->tcp.loop,&ws->poll,(uv_os_sock_t)(intptr_t)cfd)==0) {
     if (uv_poll_start(&ws->poll,UV_READABLE,ws_poll_cb)==0) ws->poll_active=true;
@@ -665,6 +675,201 @@ static JSValue closeevent_constructor(JSContext* ctx, JSValueConst new_target, i
   return o;
 }
 
+/* =========================================================================
+ * WebSocketServer (server-side sockets / ws.Server)
+ * ========================================================================= */
+
+/* Compute Sec-WebSocket-Accept = base64(SHA1(key + GUID)). */
+static char* ws_accept_key(const char* key) {
+  static const char GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  size_t kl = strlen(key);
+  char* combined = (char*)malloc(kl + sizeof(GUID));
+  if (!combined) return NULL;
+  memcpy(combined, key, kl);
+  memcpy(combined + kl, GUID, sizeof(GUID));  /* includes NUL */
+  sha1_ctx c; sha1_init(&c);
+  sha1_update(&c, (const uint8_t*)combined, kl + sizeof(GUID) - 1);
+  uint8_t digest[20]; sha1_final(&c, digest);
+  free(combined);
+  return base64_encode(digest, 20);
+}
+
+/* Build a server-side WSClient over an already-connected fd. */
+static JSValue ws_make_server_socket(JSContext* ctx, int fd, const char* path) {
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  if (!rt || !rt->uv_loop || fd < 0) return JS_NULL;
+
+  WSClient* ws = (WSClient*)calloc(1, sizeof(WSClient));
+  if (!ws) return JS_EXCEPTION;
+  ws->ctx = ctx; ws->is_server = true; ws->use_tls = false;
+  ws->host = strdup(""); ws->path = strdup(path ? path : "/");
+  ws->ready_state = 1; ws->opened = true; ws->upgrade_done = true;
+
+  JSValue obj = JS_NewObject(ctx);
+  ws->obj = JS_DupValue(ctx, obj);
+  JS_SetPropertyStr(ctx, obj, "_ws", JS_NewInt64(ctx, (int64_t)(uintptr_t)ws));
+  JS_SetPropertyStr(ctx, obj, "readyState", JS_NewInt32(ctx, 1));
+  JS_SetPropertyStr(ctx, obj, "protocol", JS_NewString(ctx, ""));
+  JS_SetPropertyStr(ctx, obj, "bufferedAmount", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, obj, "url", JS_NewString(ctx, path ? path : "/"));
+  JS_SetPropertyStr(ctx, obj, "_listeners", JS_NewObject(ctx));
+  JS_SetPropertyStr(ctx, obj, "send", JS_NewCFunction(ctx, ws_send, "send", 1));
+  JS_SetPropertyStr(ctx, obj, "close", JS_NewCFunction(ctx, ws_close_js, "close", 2));
+  JS_SetPropertyStr(ctx, obj, "ping", JS_NewCFunction(ctx, ws_send, "ping", 1));
+  JS_SetPropertyStr(ctx, obj, "addEventListener", JS_NewCFunction(ctx, ws_add_listener, "addEventListener", 2));
+  JS_SetPropertyStr(ctx, obj, "removeEventListener", JS_NewCFunction(ctx, ws_add_listener, "removeEventListener", 2));
+  JS_SetPropertyStr(ctx, obj, "CONNECTING", JS_NewInt32(ctx, 0));
+  JS_SetPropertyStr(ctx, obj, "OPEN", JS_NewInt32(ctx, 1));
+  JS_SetPropertyStr(ctx, obj, "CLOSING", JS_NewInt32(ctx, 2));
+  JS_SetPropertyStr(ctx, obj, "CLOSED", JS_NewInt32(ctx, 3));
+
+  /* Take over the accepted socket handle. */
+  uv_tcp_init(rt->uv_loop, &ws->tcp);
+  uv_tcp_open(&ws->tcp, (uv_os_sock_t)fd);
+  ws->tcp.data = ws;
+  ws->poll.data = ws;
+  if (uv_poll_init_socket(rt->uv_loop, &ws->poll, (uv_os_sock_t)fd) == 0) {
+    if (uv_poll_start(&ws->poll, UV_READABLE, ws_poll_cb) == 0) ws->poll_active = true;
+  }
+  return obj;
+}
+
+/* wss.handleUpgrade(request, socket, head, cb) - complete the HTTP upgrade. */
+static JSValue ws_handle_upgrade(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  if (argc < 3) return JS_ThrowTypeError(ctx, "handleUpgrade needs (req, socket, head, cb)");
+  JSValue cb = (argc > 3 && JS_IsFunction(ctx, argv[3])) ? argv[3] : JS_UNDEFINED;
+
+  /* Get native fd from the socket object (exposed by the net module). */
+  JSValue fdval = JS_GetPropertyStr(ctx, argv[1], "_fd");
+  int64_t fdi = -1;
+  if (!JS_IsUndefined(fdval)) JS_ToInt64(ctx, &fdi, fdval);
+  JS_FreeValue(ctx, fdval);
+
+
+  /* Extract Sec-WebSocket-Key from request headers. */
+  char keybuf[256] = {0};
+  JSValue headers = JS_GetPropertyStr(ctx, argv[0], "headers");
+  if (JS_IsObject(headers)) {
+    JSValue kv = JS_GetPropertyStr(ctx, headers, "sec-websocket-key");
+    if (!JS_IsUndefined(kv)) {
+      const char* ks = JS_ToCString(ctx, kv);
+      if (ks) { strncpy(keybuf, ks, sizeof(keybuf)-1); JS_FreeCString(ctx, ks); }
+    }
+    JS_FreeValue(ctx, kv);
+  }
+  JS_FreeValue(ctx, headers);
+
+  if (fdi < 0) {
+    if (!JS_IsUndefined(cb)) { JSValue r=JS_Call(ctx,cb,JS_UNDEFINED,0,NULL); JS_FreeValue(ctx,r); }
+    return JS_UNDEFINED;
+  }
+
+  /* Send the 101 response directly on the socket fd. */
+  char* accept = keybuf[0] ? ws_accept_key(keybuf) : NULL;
+  char resp[512];
+  int rn;
+  if (accept) {
+    rn = snprintf(resp, sizeof(resp),
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept);
+    free(accept);
+  } else {
+    rn = snprintf(resp, sizeof(resp),
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  }
+  ssize_t w = write((int)fdi, resp, (size_t)rn);
+  (void)w;
+
+  const char* path = "/";
+  JSValue sock = ws_make_server_socket(ctx, (int)fdi, path);
+
+  /* Emit connection on the WSS (with socket + request) and invoke cb(socket). */
+  JSValue self_listeners = JS_GetPropertyStr(ctx, this_val, "_listeners");
+  JSValue connarr = JS_GetPropertyStr(ctx, self_listeners, "connection");
+  if (JS_IsArray(ctx, connarr)) {
+    uint32_t n=0; JSValue lv=JS_GetPropertyStr(ctx,connarr,"length"); JS_ToUint32(ctx,&n,lv); JS_FreeValue(ctx,lv);
+    for (uint32_t i=0;i<n;i++) {
+      JSValue fn=JS_GetPropertyUint32(ctx,connarr,i);
+      if (JS_IsFunction(ctx,fn)) {
+        JSValue ca[2]={sock, argv[0]};
+        JSValue rr=JS_Call(ctx,fn,this_val,2,ca);
+        JS_FreeValue(ctx,rr);
+      }
+      JS_FreeValue(ctx,fn);
+    }
+  }
+  JS_FreeValue(ctx,connarr); JS_FreeValue(ctx,self_listeners);
+  if (!JS_IsUndefined(cb)) {
+    JSValue r=JS_Call(ctx,cb,JS_UNDEFINED,1,&sock);
+    JS_FreeValue(ctx,r);
+  }
+  JS_FreeValue(ctx, sock);
+  return JS_UNDEFINED;
+}
+
+/* WebServer object methods */
+static JSValue wss_add_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  return ws_add_listener(ctx, this_val, argc, argv);
+}
+static JSValue wss_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)argc;(void)argv;
+  JS_SetPropertyStr(ctx, this_val, "closed", JS_TRUE);
+  return JS_UNDEFINED;
+}
+static JSValue wss_address(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)argc;(void)argv;
+  JSValue o=JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx,o,"address",JS_NewString(ctx,"0.0.0.0"));
+  JS_SetPropertyStr(ctx,o,"family",JS_NewString(ctx,"IPv4"));
+  JSValue pv=JS_GetPropertyStr(ctx,this_val,"_port"); int64_t p=0;
+  if(!JS_IsUndefined(pv))JS_ToInt64(ctx,&p,pv); JS_FreeValue(ctx,pv);
+  JS_SetPropertyStr(ctx,o,"port",JS_NewInt32(ctx,(int)p));
+  return o;
+}
+
+/* new WebSocketServer(options) */
+static JSValue ws_server_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  JSValue obj=JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx,obj,"_listeners",JS_NewObject(ctx));
+  JS_SetPropertyStr(ctx,obj,"clients",JS_NewArray(ctx));
+  JS_SetPropertyStr(ctx,obj,"_port",JS_NewInt32(ctx,0));
+  JS_SetPropertyStr(ctx,obj,"closed",JS_FALSE);
+  JS_SetPropertyStr(ctx,obj,"on",JS_NewCFunction(ctx,wss_add_listener,"on",2));
+  JS_SetPropertyStr(ctx,obj,"addEventListener",JS_NewCFunction(ctx,wss_add_listener,"addEventListener",2));
+  JS_SetPropertyStr(ctx,obj,"once",JS_NewCFunction(ctx,wss_add_listener,"once",2));
+  JS_SetPropertyStr(ctx,obj,"handleUpgrade",JS_NewCFunction(ctx,ws_handle_upgrade,"handleUpgrade",4));
+  JS_SetPropertyStr(ctx,obj,"close",JS_NewCFunction(ctx,wss_close,"close",0));
+  JS_SetPropertyStr(ctx,obj,"address",JS_NewCFunction(ctx,wss_address,"address",0));
+
+  /* {server}: bind to the HTTP server's 'upgrade' event so incoming
+   * WebSocket upgrades are handled automatically (npm ws behavior). */
+  if (argc>0 && JS_IsObject(argv[0])) {
+    JSValue pv=JS_GetPropertyStr(ctx,argv[0],"port");
+    if(!JS_IsUndefined(pv)){int64_t p=0;JS_ToInt64(ctx,&p,pv);JS_SetPropertyStr(ctx,obj,"_port",JS_NewInt32(ctx,(int)p));}
+    JS_FreeValue(ctx,pv);
+
+    JSValue server=JS_GetPropertyStr(ctx,argv[0],"server");
+    if (JS_IsObject(server)) {
+      static const char bind_js[] =
+        "(function(wss, server){"
+        "  server.on('upgrade', function(req, socket, head){"
+        "    wss.handleUpgrade(req, socket, head, function(ws){});"
+        "  });"
+        "})";
+      JSValue fn=JS_Eval(ctx,bind_js,strlen(bind_js)-1,"<ws-bind>",JS_EVAL_TYPE_GLOBAL);
+      if (!JS_IsException(fn)) {
+        JSValue ba[2]={obj,server};
+        JSValue r=JS_Call(ctx,fn,JS_UNDEFINED,2,ba);
+        if (JS_IsException(r)) JS_FreeValue(ctx,JS_GetException(ctx));
+        JS_FreeValue(ctx,r);
+      } else JS_FreeValue(ctx,JS_GetException(ctx));
+      JS_FreeValue(ctx,fn);
+    }
+    JS_FreeValue(ctx,server);
+  }
+  return obj;
+}
+
 void JSRT_RuntimeSetupWebSocket(JSRT_Runtime* rt) {
   JSContext* ctx=rt->ctx;
   JSValue ws_ctor=JS_NewCFunction2(ctx,ws_constructor,"WebSocket",1,JS_CFUNC_constructor,0);
@@ -679,6 +884,10 @@ void JSRT_RuntimeSetupWebSocket(JSRT_Runtime* rt) {
   JS_SetPropertyStr(ctx,proto,"removeEventListener",JS_NewCFunction(ctx,ws_add_listener,"removeEventListener",2));
   JS_SetProperty(ctx,ws_ctor,JS_NewAtom(ctx,"prototype"),proto);
   JS_SetPropertyStr(ctx,rt->global,"WebSocket",ws_ctor);
+  /* Global WebSocketServer (npm ws compat / browser-style feature probes). */
+  JSValue wss_ctor=JS_NewCFunction2(ctx,ws_server_constructor,"WebSocketServer",1,JS_CFUNC_constructor,0);
+  JS_SetPropertyStr(ctx,rt->global,"WebSocketServer",wss_ctor);
+  JS_SetPropertyStr(ctx,ws_ctor,"Server",JS_DupValue(ctx,wss_ctor));
 
   JS_SetPropertyStr(ctx,rt->global,"MessageEvent",
     JS_NewCFunction2(ctx,messageevent_constructor,"MessageEvent",2,JS_CFUNC_constructor,0));
@@ -686,21 +895,30 @@ void JSRT_RuntimeSetupWebSocket(JSRT_Runtime* rt) {
     JS_NewCFunction2(ctx,closeevent_constructor,"CloseEvent",2,JS_CFUNC_constructor,0));
 }
 
-/* `ws` CommonJS module: exports the WebSocket constructor (default + named). */
+/* `ws` CommonJS module: exports the WebSocket constructor (default + named).
+ * Also exposes WebSocketServer / WebSocket.Server, as the npm `ws` package does. */
 JSValue JSRT_InitNodeWS(JSContext* ctx) {
-  JSValue obj=JS_NewObject(ctx);
   JSValue ctor=JS_NewCFunction2(ctx,ws_constructor,"WebSocket",1,JS_CFUNC_constructor,0);
-  JS_SetPropertyStr(ctx,obj,"WebSocket",JS_DupValue(ctx,ctor));
-  JS_SetPropertyStr(ctx,obj,"default",ctor);
-  /* module.exports = WebSocket directly so `new (require('ws'))(...)` works */
-  return JS_DupValue(ctx, JS_GetPropertyStr(ctx,obj,"WebSocket"));
+  JSValue wss_ctor=JS_NewCFunction2(ctx,ws_server_constructor,"WebSocketServer",1,JS_CFUNC_constructor,0);
+  /* WebSocket.Server === WebSocketServer (npm ws compat). */
+  JS_SetPropertyStr(ctx,ctor,"Server",JS_DupValue(ctx,wss_ctor));
+  JS_SetPropertyStr(ctx,ctor,"WebSocketServer",JS_DupValue(ctx,wss_ctor));
+  JS_SetPropertyStr(ctx,ctor,"WebSocket",JS_DupValue(ctx,ctor));  /* require('ws').WebSocket */
+  /* Stash named exports on the constructor as hidden-ish props (CJS path). */
+  JS_SetPropertyStr(ctx,ctor,"_named_ws",JS_DupValue(ctx,ctor));
+  JS_SetPropertyStr(ctx,ctor,"_named_wss",wss_ctor);
+  return ctor;  /* module.exports = WebSocket */
 }
 
-/* ESM named exports for `import WebSocket from 'ws'`. */
+/* ESM named exports for `import WebSocket, {WebSocketServer} from 'ws'`. */
 int js_node_ws_init(JSContext* ctx, JSModuleDef* m) {
   JSValue ws_ctor = JSRT_InitNodeWS(ctx);
   JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, ws_ctor));
   JS_SetModuleExport(ctx, m, "WebSocket", JS_DupValue(ctx, ws_ctor));
+  JSValue wss = JS_GetPropertyStr(ctx, ws_ctor, "_named_wss");
+  JS_SetModuleExport(ctx, m, "WebSocketServer", JS_DupValue(ctx, wss));
+  JS_SetModuleExport(ctx, m, "Server", JS_DupValue(ctx, wss));
+  JS_FreeValue(ctx, wss);
   JS_FreeValue(ctx, ws_ctor);
   return 0;
 }

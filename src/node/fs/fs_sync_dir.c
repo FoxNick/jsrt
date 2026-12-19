@@ -1,4 +1,35 @@
 #include "fs_common.h"
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#else
+#include <sys/stat.h>
+#endif
+
+/* Map a directory entry to a type code (matches the DIREENT_CHECK constants:
+ * 8=reg 4=dir 10=lnk 1=fifo 12=sock 2=chr 6=blk). Uses d_type where available,
+ * falls back to stat() on platforms (MinGW) whose dirent lacks d_type. */
+static int fs_dirent_type_code(const char* dir_path, const char* name, int dtype) {
+#ifndef _WIN32
+  if (dtype != DT_UNKNOWN) return dtype;
+#endif
+  (void)dtype;
+  char full[2048];
+  if (strlen(dir_path) + strlen(name) + 2 >= sizeof(full)) return 0;
+  snprintf(full, sizeof(full), "%s/%s", dir_path, name);
+  struct stat st;
+  if (stat(full, &st) != 0) return 0;
+  if (S_ISREG(st.st_mode)) return 8;
+  if (S_ISDIR(st.st_mode)) return 4;
+#ifndef _WIN32
+  if (S_ISLNK(st.st_mode)) return 10;
+  if (S_ISFIFO(st.st_mode)) return 1;
+  if (S_ISSOCK(st.st_mode)) return 12;
+  if (S_ISCHR(st.st_mode)) return 2;
+  if (S_ISBLK(st.st_mode)) return 6;
+#endif
+  return 0;
+}
 
 /* Wrap an open DIR* in a JS Dir object (shared with async opendir). */
 JSValue js_fs_create_dir_object(JSContext* ctx, const char* path, DIR* dir);
@@ -143,7 +174,12 @@ JSValue js_fs_readdir_sync(JSContext* ctx, JSValueConst this_val, int argc, JSVa
       JSValue d = JS_NewObject(ctx);
       JS_SetPropertyStr(ctx, d, "name", JS_NewString(ctx, entry->d_name));
       JS_SetPropertyStr(ctx, d, "parentPath", JS_NewString(ctx, path));
-      int t = (int)entry->d_type;
+#ifndef _WIN32
+      int dtype = (int)entry->d_type;
+#else
+      int dtype = 0;  /* MinGW dirent has no d_type; stat() resolves below */
+#endif
+      int t = fs_dirent_type_code(path, entry->d_name, dtype);
       JS_SetPropertyStr(ctx, d, "isFile", JS_NewCFunction(ctx, js_fs_dirent_is_file, "isFile", 0));
       JS_SetPropertyStr(ctx, d, "isDirectory", JS_NewCFunction(ctx, js_fs_dirent_is_directory, "isDirectory", 0));
       JS_SetPropertyStr(ctx, d, "isSymbolicLink", JS_NewCFunction(ctx, js_fs_dirent_is_symlink, "isSymbolicLink", 0));

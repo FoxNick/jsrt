@@ -8,15 +8,16 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <netdb.h>
 #include <uv.h>
 #include <nghttp2/nghttp2.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <netdb.h>
 #include <unistd.h>
 #else
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 
 #include <quickjs.h>
@@ -434,7 +435,7 @@ static void h2_handshake_work(uv_work_t* req) {
   /* ALPN must be advertised before setup (setup applies it to the SSL object). */
   jsrt_ssl_client_set_alpn(sess->ssl, "h2");
 
-  uv_os_fd_t fd = -1;
+  uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1;
   uv_fileno((uv_handle_t*)&sess->tcp, &fd);
 
   int sr = jsrt_ssl_client_setup(sess->ssl, (int)(intptr_t)fd, sess->hostname);
@@ -455,7 +456,7 @@ static void h2_handshake_done(uv_work_t* req, int status) {
 
   /* Restore non-blocking mode for the uv_poll-driven data path. */
   if (sess->saved_flags_valid) {
-    uv_os_fd_t fd = -1;
+    uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1;
     uv_fileno((uv_handle_t*)&sess->tcp, &fd);
     if ((int)(intptr_t)fd >= 0) {
 #ifndef _WIN32
@@ -489,7 +490,7 @@ static void h2_handshake_done(uv_work_t* req, int status) {
   /* Watch the socket for readability with uv_poll (NOT uv_read_start) so the
    * SSL fd-BIO is the sole reader of the socket. */
   sess->poll.data = sess;
-  uv_os_fd_t fd = -1;
+  uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1;
   uv_fileno((uv_handle_t*)&sess->tcp, &fd);
   int pr = uv_poll_init_socket(sess->tcp.loop, &sess->poll, (uv_os_sock_t)(intptr_t)fd);
   if (pr == 0) {
@@ -509,7 +510,7 @@ static void h2_on_connect(uv_connect_t* req, int status) {
   if (sess->use_tls) {
     /* Force the socket into blocking mode for the threadpool handshake;
      * save flags so we can restore non-blocking before uv_poll takes over. */
-    uv_os_fd_t fd = -1;
+    uv_os_fd_t fd = (uv_os_fd_t)(intptr_t)-1;
     uv_fileno((uv_handle_t*)&sess->tcp, &fd);
     if ((int)(intptr_t)fd >= 0) {
 #ifndef _WIN32
