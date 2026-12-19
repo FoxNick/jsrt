@@ -4,6 +4,7 @@
 #include "../../util/jsutils.h"
 #include "http_incoming.h"
 #include "http_internal.h"
+#include "../websocket.h"
 
 // HTTP Parser implementation with full llhttp integration
 // Adapted from src/http/parser.c with node:http specific enhancements
@@ -901,6 +902,22 @@ JSValue js_http_llhttp_data_handler(JSContext* ctx, JSValueConst this_val, int a
   const char* data = (const char*)data_bytes.start;
   size_t data_len = data_bytes.length;
   bool need_free = (data_bytes.tag == JSRT_BYTES_TAG_STRING);
+
+  // WebSocket upgrade: once the net socket has been handed to a WSClient,
+  // the net layer's uv_read_start remains the sole reader of the fd. Route
+  // decoded bytes (plaintext for both ws:// and wss://) straight to the WS
+  // frame parser instead of feeding them into llhttp (which would desync on
+  // binary frames). This is the fix for the server-side frame loss race.
+  {
+    JSValue ws_up = JS_GetPropertyStr(ctx, conn->socket, "_wsUpgrade");
+    if (!JS_IsUndefined(ws_up)) {
+      JS_FreeValue(ctx, ws_up);
+      jsrt_ws_server_feed(ctx, conn->socket, (const uint8_t*)data, data_len);
+      if (need_free) JS_FreeCString(ctx, data);
+      return JS_UNDEFINED;
+    }
+    JS_FreeValue(ctx, ws_up);
+  }
 
   // CRITICAL: Set parsing flag to prevent cleanup during parse
   conn->parsing_in_progress = true;
