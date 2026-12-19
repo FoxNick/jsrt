@@ -118,7 +118,7 @@ JSValue JSRT_InitNodeDns(JSContext* ctx) {
   JS_DefinePropertyValueStr(ctx, dns_obj, "lookupService",
                             JS_NewCFunction(ctx, js_dns_lookupservice, "lookupService", 3), JS_PROP_C_W_E);
 
-  // Resolve methods - stubs (not implemented without c-ares)
+  // Resolve methods - real async DNS queries (see dns_resolve.c)
   JS_DefinePropertyValueStr(ctx, dns_obj, "resolve", JS_NewCFunction(ctx, js_dns_resolve_a, "resolve", 3),
                             JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, dns_obj, "resolve4", JS_NewCFunction(ctx, js_dns_resolve_a, "resolve4", 2),

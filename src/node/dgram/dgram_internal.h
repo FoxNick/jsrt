@@ -21,6 +21,7 @@ typedef struct {
   uv_udp_t handle;            // libuv UDP handle
   bool bound;                 // Socket is bound
   bool connected;             // Socket is connected (connected UDP)
+  struct sockaddr_storage peer_addr;  // Connected peer (valid when connected)
   bool destroyed;             // Socket destroyed
   bool receiving;             // Currently receiving
   bool in_callback;           // Prevent finalization during callback execution

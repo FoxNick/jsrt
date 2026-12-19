@@ -95,11 +95,13 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
     length = msg_len;
   }
 
-  // Parse port
+  // Parse port (optional when the socket is connected)
+  bool explicit_dest = false;
   if (arg_idx < argc && JS_IsNumber(argv[arg_idx])) {
     JS_ToInt32(ctx, &port, argv[arg_idx]);
     arg_idx++;
-  } else {
+    explicit_dest = true;
+  } else if (!socket->connected) {
     jsrt_bytes_free(ctx, &msg_bytes);
     return JS_ThrowTypeError(ctx, "Port is required");
   }
@@ -108,6 +110,7 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
   if (arg_idx < argc && JS_IsString(argv[arg_idx])) {
     address = JS_ToCString(ctx, argv[arg_idx]);
     arg_idx++;
+    explicit_dest = true;
   }
 
   // Parse callback (optional)
@@ -149,14 +152,20 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
   }
   memcpy(send_req->data, msg_data + offset, length);
 
-  // Parse destination address
+  // Parse destination address. For a connected socket with no explicit
+  // destination, pass NULL so libuv sends to the connected peer.
   struct sockaddr_storage dest_addr;
-  int result;
+  struct sockaddr* dest = NULL;
+  int result = 0;
 
-  if (socket->family == AF_INET) {
-    result = uv_ip4_addr(address, port, (struct sockaddr_in*)&dest_addr);
-  } else {
-    result = uv_ip6_addr(address, port, (struct sockaddr_in6*)&dest_addr);
+  if (!(socket->connected && !explicit_dest)) {
+    if (!address) address = (socket->family == AF_INET6) ? "::1" : "127.0.0.1";
+    if (socket->family == AF_INET) {
+      result = uv_ip4_addr(address, port, (struct sockaddr_in*)&dest_addr);
+    } else {
+      result = uv_ip6_addr(address, port, (struct sockaddr_in6*)&dest_addr);
+    }
+    dest = (struct sockaddr*)&dest_addr;
   }
 
   jsrt_bytes_free(ctx, &msg_bytes);
@@ -174,7 +183,7 @@ JSValue js_dgram_socket_send(JSContext* ctx, JSValueConst this_val, int argc, JS
 
   // Send
   uv_buf_t buf = uv_buf_init(send_req->data, length);
-  result = uv_udp_send(&send_req->req, &socket->handle, &buf, 1, (struct sockaddr*)&dest_addr, on_dgram_send);
+  result = uv_udp_send(&send_req->req, &socket->handle, &buf, 1, dest, on_dgram_send);
 
   if (result < 0) {
     free(send_req->data);

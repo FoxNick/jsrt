@@ -11,6 +11,7 @@
 
 #include "crypto/crypto.h"
 #include "http/fetch.h"
+#include "node/websocket.h"
 #include "runtime_sab.h"
 #include "module/core/module_context.h"
 #include "module/core/module_loader.h"
@@ -281,6 +282,8 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   JSRT_Dbg("http fetch...");
   JSRT_RuntimeSetupHttpFetch(rt);
   jsrt_ensure_fetch_prototypes(rt);
+  JSRT_Dbg("websocket...");
+  JSRT_RuntimeSetupWebSocket(rt);
   JSRT_Dbg("crypto...");
   JSRT_RuntimeSetupStdCrypto(rt);
   JSRT_Dbg("ffi...");
