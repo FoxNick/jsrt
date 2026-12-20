@@ -55,6 +55,11 @@ static char* normalize_separators(const char* path) {
   return result;
 }
 
+// True if a normalized relative path starts with a ".." segment (or is exactly "..").
+static bool starts_with_dotdot(const char* path) {
+  return path[0] == '.' && path[1] == '.' && (path[2] == '\0' || path[2] == '/');
+}
+
 // Normalize path by resolving . and .. segments
 static char* normalize_path(const char* path) {
   if (!path || !*path)
@@ -549,13 +554,32 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
   // Convert relative paths to absolute using current working directory.
   // Use heap buffers sized to the actual input so arbitrarily long paths cannot
   // overflow a fixed-size stack array (node:path must not crash on long input).
+  bool from_abs_is = is_absolute_path(from_normalized);
+  bool to_abs_is = is_absolute_path(to_normalized);
   size_t from_len = strlen(from_normalized);
   size_t to_len = strlen(to_normalized);
   const char* sep = PATH_SEPARATOR_STR;
   size_t sep_len = strlen(sep);
+
+  // getcwd is a syscall: only pay for it when the result can actually change
+  // the output. With one absolute and one relative path the relative side must
+  // be resolved against the real cwd. With two relative paths that have no
+  // leading "..", both sides resolve against the same implicit baseline and the
+  // prefix cancels in the common-prefix computation, so cwd can be skipped.
+  // A leading ".." (or the string "..") in a relative input clamps at the
+  // filesystem root against the real cwd (e.g. cwd /tmp, "../../x" -> "/x"),
+  // which must match Node's resolve() semantics, so those need cwd too.
+  bool need_cwd = (from_abs_is != to_abs_is);
+  if (!from_abs_is && !to_abs_is)
+    need_cwd = starts_with_dotdot(from_normalized) || starts_with_dotdot(to_normalized);
+
   char cwd[4096];
-  char* cwd_ptr = (is_absolute_path(from_normalized) || is_absolute_path(to_normalized)) ? getcwd(cwd, sizeof(cwd)) : NULL;
-  size_t cwd_len = cwd_ptr ? strlen(cwd_ptr) : 0;
+  char* cwd_ptr = NULL;
+  size_t cwd_len = 0;
+  if (need_cwd) {
+    cwd_ptr = getcwd(cwd, sizeof(cwd));
+    cwd_len = cwd_ptr ? strlen(cwd_ptr) : 0;
+  }
 
   size_t from_abs_cap = from_len + cwd_len + sep_len + 1;
   char* from_abs = (char*)malloc(from_abs_cap);
@@ -569,53 +593,83 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
     return JS_ThrowOutOfMemory(ctx);
   }
 
-  if (!is_absolute_path(from_normalized)) {
-    if (cwd_ptr)
-      snprintf(from_abs, from_abs_cap, "%s%s%s", cwd_ptr, sep, from_normalized);
-    else
-      memcpy(from_abs, from_normalized, from_len + 1);
-  } else {
+  if (!from_abs_is && cwd_ptr)
+    snprintf(from_abs, from_abs_cap, "%s%s%s", cwd_ptr, sep, from_normalized);
+  else
     memcpy(from_abs, from_normalized, from_len + 1);
+
+  if (!to_abs_is && cwd_ptr)
+    snprintf(to_abs, to_abs_cap, "%s%s%s", cwd_ptr, sep, to_normalized);
+  else
+    memcpy(to_abs, to_normalized, to_len + 1);
+
+  // The concatenation above is raw: a relative input with leading ".." keeps
+  // literal ".." segments when prefixed with cwd (cwd "/w", "../../x" must
+  // resolve to "/x", not stay "/w/../../x"). Re-resolve prefixed sides so
+  // segment matching below sees what Node's resolve() would.
+  if (cwd_ptr) {
+    if (!from_abs_is) {
+      char* resolved = normalize_path(from_abs);
+      if (!resolved) {
+        free(from_abs);
+        free(to_abs);
+        free(from_normalized);
+        free(to_normalized);
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      free(from_abs);
+      from_abs = resolved;
+    }
+    if (!to_abs_is) {
+      char* resolved = normalize_path(to_abs);
+      if (!resolved) {
+        free(from_abs);
+        free(to_abs);
+        free(from_normalized);
+        free(to_normalized);
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      free(to_abs);
+      to_abs = resolved;
+    }
   }
 
-  if (!is_absolute_path(to_normalized)) {
-    if (cwd_ptr)
-      snprintf(to_abs, to_abs_cap, "%s%s%s", cwd_ptr, sep, to_normalized);
-    else
-      memcpy(to_abs, to_normalized, to_len + 1);
-  } else {
-    memcpy(to_abs, to_normalized, to_len + 1);
-  }
+  // Capture the full length now: strtok below will insert NULs at separators,
+  // so strlen() after splitting no longer reflects the whole buffer.
+  size_t to_abs_len = strlen(to_abs);
 
   free(from_normalized);
   free(to_normalized);
 
   // Split paths into segments (strtok modifies its input, so use the heap copies).
+  // Pointers reference into the heap copies -- no per-segment allocation needed.
   // Cap segments at 256 as before, but never overflow the destination buffers.
   char* from_segments[256];
   char* to_segments[256];
   int from_count = 0, to_count = 0;
 
-  // Split from path
-  char* token = strtok(from_abs, sep);
-  while (token && from_count < 256) {
-    if (*token) {  // Skip empty segments
-      from_segments[from_count++] = strdup(token);
+  // Split from path; a bare "." IS the implicit baseline itself (Node:
+  // resolve("") == resolve(".") == cwd), so it contributes zero segments.
+  if (strcmp(from_abs, ".") != 0) {
+    char* token = strtok(from_abs, sep);
+    while (token && from_count < 256) {
+      if (*token) {  // Skip empty segments
+        from_segments[from_count++] = token;
+      }
+      token = strtok(NULL, sep);
     }
-    token = strtok(NULL, sep);
   }
 
   // Split to path
-  token = strtok(to_abs, sep);
-  while (token && to_count < 256) {
-    if (*token) {  // Skip empty segments
-      to_segments[to_count++] = strdup(token);
+  if (strcmp(to_abs, ".") != 0) {
+    char* token = strtok(to_abs, sep);
+    while (token && to_count < 256) {
+      if (*token) {  // Skip empty segments
+        to_segments[to_count++] = token;
+      }
+      token = strtok(NULL, sep);
     }
-    token = strtok(NULL, sep);
   }
-
-  free(from_abs);
-  free(to_abs);
 
   // Find common prefix
   int common = 0;
@@ -624,68 +678,48 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
   }
 
   // Build relative path into a dynamically grown buffer.
-  size_t result_cap = 64;
-  size_t result_len = 0;
-  char* result = (char*)malloc(result_cap);
+  // Worst case: (from-common) ".." segments + (to-common) segments + separators.
+  // Bound every byte we may append: remaining to-segments come from to_abs
+  // (which includes the prepended cwd), so to_len alone is not an upper bound.
+  size_t max_result_len =
+      (size_t)(from_count - common) * (2 + sep_len) + to_abs_len + (size_t)(to_count - common) * sep_len + 2;
+  char* result = (char*)malloc(max_result_len);
   if (!result) {
-    for (int i = 0; i < from_count; i++) free(from_segments[i]);
-    for (int i = 0; i < to_count; i++) free(to_segments[i]);
+    free(from_abs);
+    free(to_abs);
     return JS_ThrowOutOfMemory(ctx);
   }
+  size_t result_len = 0;
   result[0] = '\0';
-
-  // Append helper: grow as needed, never overflow.
-#define PATH_REL_APPEND(str, slen)                                                   \
-  do {                                                                               \
-    size_t need = result_len + (slen) + sep_len + 1;                                 \
-    if (need > result_cap) {                                                         \
-      size_t new_cap = need * 2;                                                     \
-      char* tmp = (char*)realloc(result, new_cap);                                   \
-      if (!tmp) {                                                                    \
-        free(result);                                                                \
-        for (int i = 0; i < from_count; i++) free(from_segments[i]);                 \
-        for (int i = 0; i < to_count; i++) free(to_segments[i]);                     \
-        return JS_ThrowOutOfMemory(ctx);                                             \
-      }                                                                              \
-      result = tmp;                                                                  \
-      result_cap = new_cap;                                                          \
-    }                                                                                \
-    if (result_len > 0) {                                                            \
-      memcpy(result + result_len, sep, sep_len);                                     \
-      result_len += sep_len;                                                         \
-    }                                                                                \
-    memcpy(result + result_len, (str), (slen));                                      \
-    result_len += (slen);                                                            \
-    result[result_len] = '\0';                                                       \
-  } while (0)
 
   // Add .. for each remaining segment in from path
   for (int i = common; i < from_count; i++) {
-    PATH_REL_APPEND("..", 2);
+    if (result_len > 0) {
+      memcpy(result + result_len, sep, sep_len);
+      result_len += sep_len;
+    }
+    memcpy(result + result_len, "..", 2);
+    result_len += 2;
   }
 
   // Add remaining segments from to path
   for (int i = common; i < to_count; i++) {
     size_t slen = strlen(to_segments[i]);
-    PATH_REL_APPEND(to_segments[i], slen);
+    if (result_len > 0) {
+      memcpy(result + result_len, sep, sep_len);
+      result_len += sep_len;
+    }
+    memcpy(result + result_len, to_segments[i], slen);
+    result_len += slen;
   }
-#undef PATH_REL_APPEND
+  result[result_len] = '\0';
 
-  // Clean up allocated segments
-  for (int i = 0; i < from_count; i++) {
-    free(from_segments[i]);
-  }
-  for (int i = 0; i < to_count; i++) {
-    free(to_segments[i]);
-  }
+  free(from_abs);
+  free(to_abs);
 
-  // Handle empty result
-  if (result_len == 0) {
-    result[0] = '.';
-    result[1] = '\0';
-  }
-
-  JSValue ret = JS_NewString(ctx, result);
+  // Node returns "" when both arguments resolve to the same path
+  // (path.relative(a, a) === ""); no "." fallback.
+  JSValue ret = JS_NewStringLen(ctx, result, result_len);
   free(result);
   return ret;
 }
