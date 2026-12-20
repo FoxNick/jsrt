@@ -5,8 +5,9 @@
 
 ## 引擎来源
 
-- 仓库：https://github.com/FoxNick/quickjs-turbo
-- 基线：QuickJS-NG 0.17.0 + **turbo.11**（上游 `f8a5c0e`，2026-12-10；从 turbo.7 合并更新）
+- 仓库（上游官方）：https://github.com/rowanellis-113/quickjs-turbo
+- 基线：QuickJS-NG 0.18.0 + **turbo.4**（上游 `8081d4c` 之后的 4 个提交，含 QBC v3 module、
+  lazy global、GC release 循环复用；2026-12-20 合并）
 - 源码：`deps/quickjs-turbo/source/`（完整仓库，排除 .git/test262；保留本地 string-key 动态键快速路径定制）
 - 头文件：`deps/quickjs-turbo/include/`
 - 预编译静态库（含 `QJS_BUILD_LIBC=ON` 完整符号，与旧库 100% 符号兼容）：

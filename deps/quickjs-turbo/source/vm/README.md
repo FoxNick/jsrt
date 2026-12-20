@@ -1,47 +1,70 @@
-# ⚡ QuickJS-Turbo (`vm/` Overlay & Build Guide)
+# ⚡ Building QuickJS-Turbo (`vm/`)
 
-## Overview
+`vm/` contains the interpreter, assembly generators, build rules, tests and ABI checks. The 19 pinned QuickJS-NG `0.18.0` (`d7215b0ad3`) files at the repository root retain their upstream hashes. See the [README](../README.md) for embedding examples.
 
-`vm/` contains all **QuickJS-Turbo** optimizations, native register-frame VMs,
-zero-spill native CVM coroutine executors, Tier-5 VA constructor compilers,
-specialized builtins, ABI contracts, CMake build rules, tests, and architecture
-documentation layered cleanly over unmodified QuickJS-NG `0.18.0` (`d7215b0ad3`).
+[SDKs for `v0.18.0-turbo.4`](https://github.com/rowanellis-113/quickjs-turbo/releases/tag/v0.18.0-turbo.4) · [Release notes](docs/releases/v0.18.0-turbo.4.md)
 
-See the repository root [README](../README.md) for the project overview and embedding quick start.
+## Backend selection
 
-## [v0.18.0-turbo.4](docs/releases/v0.18.0-turbo.4.md)
+Configure from the repository root with `-S vm` and `-DQJS_FRAME_BACKEND=AUTO`. Check the selected backend in `interpreter-backend.json` or call `QJS_GetTurboInfo(rt, &info)`.
 
-Custom allocators can opt in to fast value pools. See the [production guide](docs/architecture/common/PRODUCTION.md) for the effect of memory limits and how to reclaim idle caches.
+| Target | Backend | Toolchain and ABI |
+| --- | --- | --- |
+| Linux `x86-64` | `LINUX_X86_64` | GCC 13+, `glibc` or `musl`, CET-IBT `endbr64` on coroutine dispatch targets |
+| Linux `ARM64` | `LINUX_AARCH64` | GCC 13+, `glibc` or `musl`, `161` native opcodes, AArch64 coroutine executor |
+| Windows `x86-64` | `WIN_X86_64` | MSVC or `clang-cl` with `ml64`, or MinGW GCC 13+ with PE TLS |
+| macOS `x86-64` | `MACOS_X86_64` | Apple Clang 15+, Mach-O, DWARF CFI, `indirectbr` spill handling |
+| Apple `ARM64` | `MACOS_ARM64` | Apple Clang 14+, `161` native opcodes, Mach-O XCFrameworks for iOS, tvOS and visionOS |
+| Android `arm64-v8a` | `ANDROID_ARM64` | NDK Clang, Bionic, `161` native opcodes, PIC TLS, reserved `x18`, 16 KiB ELF alignment |
+| WebAssembly `wasm32` | `WASM32_TURBO` | `wasi-sdk` or Emscripten, separate hot and cold loops, 256 KiB arena |
 
-[Release SDKs (`v0.18.0-turbo.4`)](https://github.com/rowanellis-113/quickjs-turbo/releases/tag/v0.18.0-turbo.4) · [Release notes](docs/releases/v0.18.0-turbo.4.md)
+`AUTO` selects `PORTABLE` for shared libraries, single-pass universal builds, Debug builds without `-DNDEBUG`, Android `armeabi-v7a`/`x86_64`/`x86`, TSan/MSan and `FORCE_GC_AT_MALLOC`.
 
-## Eight-platform measurements for `v0.18.0-turbo.3`
+Native ASan/UBSan builds require `-DQJS_SANITIZE_NATIVE_VM=ON` and support `QJS_ASAN_POISON_ARENA=ON`. Otherwise they use `PORTABLE`. WASM32 UBSan-trap builds retain `WASM32_TURBO` under `AUTO`. See [STABILITY-TESTING.md](docs/architecture/common/STABILITY-TESTING.md).
 
-On Linux x86-64 (`60cf9195`), `v0.18.0-turbo.3` scored **2,433.0** on V8-v7 (**105.4% of Node v24.13.0 --jitless**, **1.70× Bellard QuickJS 2026-06-04**, **2.09× Stock QuickJS-NG 0.18.0**), led Node `--jitless` on micro56 (**35.54** vs **38.58 ns/op**, **1.086×**), and measured **-0.60%** on JetStream-17 body time vs `turbo.2` (**124.08** vs **124.82 ms**).
+To select `PORTABLE` on WebAssembly, pass `-DQJS_WASM_TAILCALL=OFF` to CMake or `-DQJS_WASM_TAILCALL=0` to the C compiler.
 
-[Eight-platform benchmarks](docs/benchmarks/turbo.3/BENCHMARK-turbo.3.md) · [Audit summary](docs/benchmarks/turbo.3/AUDIT-SUMMARY-turbo.3.md)
+Link `quickjs-turbo::qjs` with `add_subdirectory()` or the SDK. Host LTO settings stay local. `quickjs-turbo.h` exposes cache controls including `JS_PurgePropertyIC`. To build without Python, supply a matching assembly bundle and enable `QJS_USE_PREGEN_ASM`.
 
-## Getting Started
+[OPTIMIZATIONS.md](docs/architecture/common/OPTIMIZATIONS.md) · [HYBRID-GC.md](docs/architecture/common/HYBRID-GC.md) · [ABI-AND-BASELINE-JIT.md](docs/architecture/common/ABI-AND-BASELINE-JIT.md)
 
-The 19 pinned upstream source files at the repository root retain their original hashes. The
-product configuration (`-S vm`) automatically selects the native register-frame
-ASM VM on supported platforms via `-DQJS_FRAME_BACKEND=AUTO`:
+### Loading precompiled modules
 
-- **Linux `x86-64`** (`LINUX_X86_64`, `glibc` & `musl`, GCC 13/14+, native ASM VM + CET-IBT `endbr64` CVM)
-- **macOS `x86-64`** (`MACOS_X86_64`, Apple Clang 15+, Mach-O ASM VM + CVM, full DWARF CFI + Clang `indirectbr` spill tuning)
-- **macOS `ARM64` & Apple Targets** (`MACOS_ARM64`, Apple Clang 14+, Mach-O `161`-opcode ASM VM + CVM + Tier-5 VA constructors, iOS/tvOS/visionOS XCFramework)
-- **Windows `x86-64`** (`WIN_X86_64`, MSVC / `clang-cl` + `ml64` with zero GNU binutils, or MinGW GCC 13+ with native PE TLS)
-- **Linux `ARM64`** (`LINUX_AARCH64`, `glibc` & `musl`, GCC 13/14+, `161` native opcodes + zero-spill AArch64 CVM + Tier-5 VA constructors)
-- **Android `arm64-v8a`** (`ANDROID_ARM64`, Android NDK Clang + Bionic, PIC-safe TLS, zero `x18`, 16 KB ELF alignment, `161` native opcodes + CVM + Tier-5 VA constructors; `armeabi-v7a`/`x86_64`/`x86` auto-route to `PORTABLE` C + full Turbo overlays)
-- **WebAssembly `wasm32`** (`WASM32_TURBO`, `wasi-sdk` / Emscripten, zero-shadow-stack Hot-Core Split-Loop, 256 KiB BSS In-Loop Arena, zero-flag V8 TurboFan OSR, Python-free Pregen, and compile-time `PORTABLE` downgrade via `-DQJS_WASM_TAILCALL=OFF` or `-DQJS_WASM_TAILCALL=0`)
-- **`PORTABLE` fallback**: auto-selected on non-`arm64-v8a` Android ABIs, Debug builds without `-DNDEBUG`, single-pass universal/fat builds, shared builds, TSan/MSan (or ASan/UBSan without `-DQJS_SANITIZE_NATIVE_VM=ON`, except `WASM32_TURBO` UBSan-trap which stays native under `AUTO`), and `FORCE_GC_AT_MALLOC`. Native ASM VMs support ASan/UBSan + `QJS_ASAN_POISON_ARENA=ON` with `-DQJS_SANITIZE_NATIVE_VM=ON` (see [STABILITY-TESTING.md](docs/architecture/common/STABILITY-TESTING.md)).
+Use bytecode only with trusted caches from a compatible build. The default module
+writer still emits standard QuickJS-NG bytecode. To store an unevaluated ES
+module with lazy function bodies, compile it with `JS_EVAL_TYPE_MODULE |
+JS_EVAL_FLAG_COMPILE_ONLY` and pass `QJS_WRITE_OBJ_LAZY_MODULE` to
+`QJS_WriteLazyBytecode`. The result uses QBC v3. Earlier readers reject it.
+Scripts and bundles of non-capturing functions keep their QBC v2 format.
 
-Embedders can link `quickjs-turbo::qjs` (with local host-LTO isolation and
-`add_subdirectory()` support), configure density/IC behavior via `quickjs-turbo.h`
-(`JS_PurgePropertyIC`), and export Python-free offline assembly bundles with
-`QJS_USE_PREGEN_ASM`. See [OPTIMIZATIONS.md](docs/architecture/common/OPTIMIZATIONS.md),
-[HYBRID-GC.md](docs/architecture/common/HYBRID-GC.md), and
-[ABI-AND-BASELINE-JIT.md](docs/architecture/common/ABI-AND-BASELINE-JIT.md).
+Install the module loader before reading. The image contains one module's
+linkage records and functions. Dependencies are resolved by name. Import
+attributes require a different loading path. Use `JS_ResolveModule` on the
+returned module before passing it to `JS_EvalFunction`. Drain pending jobs
+and check the evaluation promise, including for top-level `await`.
+
+| Reader | Image lifetime |
+|---|---|
+| `JS_ReadObject` with `JS_READ_OBJ_BYTECODE` | The runtime copies the QBC image. The caller can release its input immediately. |
+| `QJS_ReadLazyBytecode` | The runtime borrows the bytes until the release callback runs. Keep the image immutable until then. |
+
+Pass `QJS_READ_OBJ_LAZY_METHODS` to either reader when most class methods go
+unused. Eligible non-capturing methods are created on first property or
+descriptor access. First access costs more and can keep the image alive
+longer. The default creates method objects during evaluation. Both modes
+release the module entry after successful evaluation and retain live exports.
+
+When using `JS_WRITE_OBJ_SOURCE_OFFSETS`, register the matching source with
+`QJS_SetImmutableSource` before reading each image. Keep all registered
+source buffers alive until the runtime is destroyed. Registering new source
+does not redirect deferred functions from earlier images.
+
+For optional host APIs, `QJS_DefineLazyGlobal` installs an absent global as
+a data property. Its loader receives the property name. A successful lookup
+caches the value. If the loader throws, the next access retries. The loader can
+delete the property, assign to it or redefine it with `Object.defineProperty`.
+A successful replacement takes precedence over the return value. Normal
+property permissions apply. Reading the same property recursively throws.
 
 ### Realm and RegExp compatibility
 
@@ -59,6 +82,8 @@ updated reader. Group zero represents the whole match in both formats.
 To list changes to pinned sources and native owners during a port, run
 `python vm/ci/guard_vm_integration.py --range main..HEAD`. Add `--check` to
 make protected-file changes fail the command.
+
+## Platform builds
 
 ### Windows x86-64 (`WIN_X86_64`)
 
@@ -80,7 +105,7 @@ bash vm/tools/x86/linux/build/product-linux.sh build/linux-native out/sdk-linux-
 QJS_EXPERIMENT_ALLOCATOR=512 ./out/sdk-linux-native/bin/qjs -e 'print(1 + 2)'
 ```
 
-See [LINUX-PORT.md](docs/architecture/x86/linux/LINUX-PORT.md), [LINUX-RELEASE.md](docs/architecture/x86/linux/LINUX-RELEASE.md), and the [turbo.3 Linux benchmark](docs/benchmarks/turbo.3/linux-x86_64.md).
+See [LINUX-PORT.md](docs/architecture/x86/linux/LINUX-PORT.md), [LINUX-RELEASE.md](docs/architecture/x86/linux/LINUX-RELEASE.md), and the [current Linux benchmark](docs/benchmarks/turbo.4/linux-x86_64.md).
 
 ### macOS x86-64 (`MACOS_X86_64`)
 
@@ -88,7 +113,7 @@ See [LINUX-PORT.md](docs/architecture/x86/linux/LINUX-PORT.md), [LINUX-RELEASE.m
 bash vm/tools/x86/macos/build/product-macos.sh build/macos-x86_64 out/sdk-macos-x86_64
 ```
 
-See [MACOS-X86-64.md](docs/architecture/x86/macos/MACOS-X86-64.md) and [macos-x86_64.md](docs/benchmarks/turbo.3/macos-x86_64.md).
+See [MACOS-X86-64.md](docs/architecture/x86/macos/MACOS-X86-64.md) and [macOS x86-64 (Intel) measurements](docs/benchmarks/turbo.4/macos-x86_64-pr56.md).
 
 ### macOS ARM64 & Apple Targets (`MACOS_ARM64`)
 
@@ -100,7 +125,7 @@ bash vm/tools/arm64/build/product-macos-arm64.sh build/macos-arm64 out/sdk-macos
 bash vm/tools/arm64/build/product-ios-arm64.sh build/apple-arm64 out/xcframework --with-macos
 ```
 
-See [APPLE-CMAKE.md](docs/architecture/common/APPLE-CMAKE.md), [MACOS-ARM64-RELEASE.md](docs/architecture/arm64/MACOS-ARM64-RELEASE.md), and [macos-arm64.md](docs/benchmarks/turbo.3/macos-arm64.md).
+See [APPLE-CMAKE.md](docs/architecture/common/APPLE-CMAKE.md), [MACOS-ARM64-RELEASE.md](docs/architecture/arm64/MACOS-ARM64-RELEASE.md), and [macOS ARM64 (M1) measurements](docs/benchmarks/turbo.4/macos-arm64-pr56.md).
 
 ### Linux ARM64 (`LINUX_AARCH64`)
 
@@ -136,7 +161,15 @@ cmake -S . -B build/wasi-portable -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/sha
 # or with C preprocessor macro: -DCMAKE_C_FLAGS="-DQJS_WASM_TAILCALL=0"
 ```
 
-See [WASM32-TURBO.md](docs/architecture/wasm/WASM32-TURBO.md) and [wasm32-wasi.md](docs/benchmarks/turbo.3/wasm32-wasi.md) for architecture, dual-runtime benchmarks (`60cf9195`: `1.40×–1.43×` vs NG, `1.32×–1.40×` vs Bellard, `1.03×–1.14×` vs `PORTABLE`), binary size (`535.6 KiB` `-Oz`+gz, `+15.6 KiB` / `+3.0%` vs `PORTABLE`), and single-thread linear memory footprint (`+4` Wasm pages / `+0.25 MiB` fixed 256 KiB BSS arena vs `PORTABLE`).
+See [WASM32-TURBO.md](docs/architecture/wasm/WASM32-TURBO.md) for the interpreter design and the [WASI results](docs/benchmarks/turbo.4/wasm32-wasi.md) for timings, size and linear memory.
+
+## Turbo.4 benchmarks
+
+The December 19, 2026 comparison used [`803b431c`](https://github.com/rowanellis-113/quickjs-turbo/commit/803b431c) on macOS and [`faa017e4`](https://github.com/rowanellis-113/quickjs-turbo/commit/faa017e4) on the other six targets. We used turbo.3 as the baseline.
+
+On Linux x86-64, turbo.4 measured 2,397.2 on V8-v7 (2.08× QuickJS-NG and 104.9% of Node.js 24 `--jitless`), 35.15 ns/op on Micro 56 and 126.13 ms on JetStream-17. C→JS latency rose 3.54% against turbo.3 in 32 paired runs.
+
+[Eight-platform turbo.4 report](docs/benchmarks/turbo.4/BENCHMARK-turbo.4.md) · [Measurement checks](docs/benchmarks/turbo.4/AUDIT-SUMMARY-turbo.4.md)
 
 ## Documentation Index
 
