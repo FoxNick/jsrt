@@ -345,7 +345,8 @@ static JSValue h2_session_request(JSContext* ctx, JSValueConst this_val, int arg
       st->nvs[i].name = (uint8_t*)strdup(ks); st->nvs[i].namelen = strlen(ks);
       st->nvs[i].value = (uint8_t*)strdup(vs); st->nvs[i].valuelen = strlen(vs);
     }
-    if (ks) JS_FreeCString(ctx, ks); if (vs) JS_FreeCString(ctx, vs);
+    if (ks) JS_FreeCString(ctx, ks);
+    if (vs) JS_FreeCString(ctx, vs);
     JS_FreeValue(ctx, v);
   }
   if (ptab) js_free(ctx, ptab);

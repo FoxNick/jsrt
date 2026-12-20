@@ -1794,13 +1794,15 @@ static uintptr_t handle_callback(int callback_id, int argc, uintptr_t* args) {
         double double_val;
         JS_ToFloat64(callback->ctx, &double_val, result);
         float float_val = (float)double_val;
-        ret_val = *(uintptr_t*)&float_val;
+        uint32_t bits;
+        memcpy(&bits, &float_val, sizeof(bits));
+        ret_val = (uintptr_t)bits;
         break;
       }
       case JSRT_FFI_TYPE_DOUBLE: {
         double double_val;
         JS_ToFloat64(callback->ctx, &double_val, result);
-        ret_val = *(uintptr_t*)&double_val;
+        memcpy(&ret_val, &double_val, sizeof(ret_val));
         break;
       }
       case JSRT_FFI_TYPE_POINTER: {

@@ -410,16 +410,16 @@ static JSValue js_node_cipher_encode_output(JSContext* ctx, JSNodeCipher* cipher
           // Found a leading byte at position (total - k).
           size_t char_start = total - k;
           int expected;
-        if ((c & 0x80) == 0)
-          expected = 1;
-        else if ((c & 0xE0) == 0xC0)
-          expected = 2;
-        else if ((c & 0xF0) == 0xE0)
-          expected = 3;
-        else if ((c & 0xF8) == 0xF0)
-          expected = 4;
-        else
-          expected = 1;  // invalid leading byte
+          if ((c & 0x80) == 0)
+            expected = 1;
+          else if ((c & 0xE0) == 0xC0)
+            expected = 2;
+          else if ((c & 0xF0) == 0xE0)
+            expected = 3;
+          else if ((c & 0xF8) == 0xF0)
+            expected = 4;
+          else
+            expected = 1;  // invalid leading byte
           if (total - char_start < (size_t)expected) {
             // The trailing character is incomplete; buffer it.
             complete_len = char_start;

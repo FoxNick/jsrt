@@ -328,7 +328,7 @@ JSRT_URL* parse_absolute_url(const char* preprocessed_url) {
       // Invalid drive letter pattern (e.g., double pipes)
       JSRT_FreeURL(parsed);  // This frees parsed->protocol (which is independent of scheme)
       free(url_copy);
-      free(scheme);  // scheme still needs to be freed separately
+      // scheme was already freed above (after parse_url_components); do not free again.
       return NULL;
     }
     if (normalized_drive != parsed->pathname) {  // Check if it was actually changed

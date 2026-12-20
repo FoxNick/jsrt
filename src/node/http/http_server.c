@@ -313,9 +313,10 @@ JSValue js_http_server_constructor(JSContext* ctx, JSValueConst new_target, int 
   JS_FreeValue(ctx, net_module);
 
   if (JS_IsException(server->net_server)) {
+    JSValue exc = server->net_server;  // save before freeing server
     free(server);
     JS_FreeValue(ctx, obj);
-    return server->net_server;
+    return exc;
   }
 
   JS_SetOpaque(obj, server);

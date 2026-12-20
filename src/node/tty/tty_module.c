@@ -49,13 +49,12 @@ JSValue js_readstream_set_raw_mode(JSContext* ctx, JSValueConst this_val, int ar
 JSValue js_readstream_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_readstream_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_readstream_is_paused(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
-                                         int magic);
-JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_writestream_get_window_size(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 // Simple EventEmitter methods for TTY streams (minimal implementation for testing)
@@ -569,17 +568,17 @@ void js_tty_init_classes(JSContext* ctx) {
 
   // Add cursor control methods to WriteStream prototype
   JS_SetPropertyStr(ctx, writestream_proto, "clearLine",
-                    JS_NewCFunction(ctx, (JSCFunction*)js_writestream_clear_line, "clearLine", 1));
+                    JS_NewCFunction(ctx, js_writestream_clear_line, "clearLine", 1));
   JS_SetPropertyStr(ctx, writestream_proto, "cursorTo",
-                    JS_NewCFunction(ctx, (JSCFunction*)js_writestream_cursor_to, "cursorTo", 2));
+                    JS_NewCFunction(ctx, js_writestream_cursor_to, "cursorTo", 2));
   JS_SetPropertyStr(ctx, writestream_proto, "moveCursor",
-                    JS_NewCFunction(ctx, (JSCFunction*)js_writestream_move_cursor, "moveCursor", 2));
+                    JS_NewCFunction(ctx, js_writestream_move_cursor, "moveCursor", 2));
   JS_SetPropertyStr(ctx, writestream_proto, "clearScreenDown",
-                    JS_NewCFunction(ctx, (JSCFunction*)js_writestream_clear_screen_down, "clearScreenDown", 0));
+                    JS_NewCFunction(ctx, js_writestream_clear_screen_down, "clearScreenDown", 0));
   JS_SetPropertyStr(ctx, writestream_proto, "getColorDepth",
-                    JS_NewCFunction(ctx, (JSCFunction*)js_writestream_get_color_depth, "getColorDepth", 0));
+                    JS_NewCFunction(ctx, js_writestream_get_color_depth, "getColorDepth", 0));
   JS_SetPropertyStr(ctx, writestream_proto, "hasColors",
-                    JS_NewCFunction(ctx, (JSCFunction*)js_writestream_has_colors, "hasColors", 1));
+                    JS_NewCFunction(ctx, js_writestream_has_colors, "hasColors", 1));
   JS_SetPropertyStr(ctx, writestream_proto, "getWindowSize",
                     JS_NewCFunction(ctx, js_writestream_get_window_size, "getWindowSize", 0));
 
@@ -872,8 +871,8 @@ JSValue js_readstream_constructor(JSContext* ctx, JSValueConst new_target, int a
   return obj;
 }
 
-// WriteStream clearLine method implementation (with magic parameter for QuickJS)
-JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+// WriteStream clearLine method implementation
+JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Enhanced clearLine with direction support
   int direction = CLEAR_LINE_DIRECTION_TO_END;  // Default: clear to end
 
@@ -907,8 +906,8 @@ JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int arg
   return JS_NewBool(ctx, true);  // Return true for successful operation
 }
 
-// WriteStream cursorTo method implementation (with magic parameter for QuickJS)
-JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+// WriteStream cursorTo method implementation
+JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   int32_t x = 0, y = 0;
 
   if (argc >= 1) {
@@ -943,8 +942,8 @@ JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc
   return JS_NewBool(ctx, true);  // Return true for successful operation
 }
 
-// WriteStream moveCursor method implementation (with magic parameter for QuickJS)
-JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+// WriteStream moveCursor method implementation
+JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   int32_t dx = 0, dy = 0;
 
   if (argc >= 1) {
@@ -983,8 +982,8 @@ JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int ar
   return JS_NewBool(ctx, true);  // Return true for successful operation
 }
 
-// WriteStream getColorDepth method implementation (with magic parameter for QuickJS)
-JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+// WriteStream getColorDepth method implementation
+JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Get fd from stream object if available, otherwise use stdout (1)
   int fd = 1;  // Default to stdout
   JSTTYStreamData* tty_data = JS_GetOpaque2(ctx, this_val, js_writestream_class_id);
@@ -996,8 +995,8 @@ JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, in
   return JS_NewInt32(ctx, depth);
 }
 
-// WriteStream hasColors method implementation (with magic parameter for QuickJS)
-JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+// WriteStream hasColors method implementation
+JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   int32_t count = 16;  // Default minimum for color support
 
   if (argc >= 1) {
@@ -1024,9 +1023,8 @@ JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int arg
   return JS_NewBool(ctx, has_colors);
 }
 
-// WriteStream clearScreenDown method implementation (with magic parameter for QuickJS)
-JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
-                                         int magic) {
+// WriteStream clearScreenDown method implementation
+JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // ANSI escape code for clearing from cursor to end of screen
   printf("\033[J");
   fflush(stdout);

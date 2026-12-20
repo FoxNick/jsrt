@@ -1,3 +1,4 @@
+#include <string.h>
 #include "../../util/debug.h"
 #include "child_process_internal.h"
 
@@ -297,11 +298,13 @@ void free_spawn_options(JSContext* ctx, JSChildProcessOptions* options) {
     free(options->env);
   }
 
-  if (options->shell && options->shell != "/bin/sh" && options->shell != "cmd.exe") {
+  // Compare by content, not pointer identity: the defaults are string literals while
+  // user-provided values come from JS_ToCString() and must be freed with JS_FreeCString().
+  if (options->shell && strcmp(options->shell, "/bin/sh") != 0 && strcmp(options->shell, "cmd.exe") != 0) {
     JS_FreeCString(ctx, options->shell);
   }
 
-  if (options->kill_signal && options->kill_signal != "SIGTERM") {
+  if (options->kill_signal && strcmp(options->kill_signal, "SIGTERM") != 0) {
     JS_FreeCString(ctx, options->kill_signal);
   }
 }

@@ -38,7 +38,7 @@ typedef struct {
   void* (*PEM_read_bio_PrivateKey)(void* bp, void** x, void* cb, void* u);
   int (*SSL_CTX_use_certificate)(void* ctx, void* x);
   int (*SSL_CTX_use_PrivateKey)(void* ctx, void* pkey);
-  void (*BIO_free)(void* a);
+  int (*BIO_free)(void* a);
   /* Memory-BIO / SSL-BIO functions for the TLS server data path. */
   void* (*BIO_new)(const void* method);
   const void* (*BIO_s_mem)(void);
@@ -115,7 +115,7 @@ static int load_ssl_functions(void) {
       (void* (*)(void*, void**, void*, void*))PEM_read_bio_PrivateKey;
   ssl_funcs.SSL_CTX_use_certificate = (int (*)(void*, void*))SSL_CTX_use_certificate;
   ssl_funcs.SSL_CTX_use_PrivateKey = (int (*)(void*, void*))SSL_CTX_use_PrivateKey;
-  ssl_funcs.BIO_free = (void (*)(void*))BIO_free;
+  ssl_funcs.BIO_free = BIO_free;
   ssl_funcs.BIO_new = (void* (*)(const void*))BIO_new;
   ssl_funcs.BIO_s_mem = (const void* (*)(void))BIO_s_mem;
   ssl_funcs.BIO_write = (int (*)(void*, const void*, int))BIO_write;

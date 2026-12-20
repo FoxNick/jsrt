@@ -1130,11 +1130,13 @@ static JSValue js_buffer_write(JSContext* ctx, JSValueConst this_val, int argc, 
   int argi = 1;
   if (argc > 1 && JS_IsNumber(argv[1])) {
     int64_t o; if (JS_ToInt64(ctx, &o, argv[1]) < 0) return JS_EXCEPTION;
-    if (o < 0) o = 0; if ((size_t)o > len) o = len;
+    if (o < 0) o = 0;
+    if ((size_t)o > len) o = len;
     offset = (size_t)o; argi = 2;
     if (argc > 2 && JS_IsNumber(argv[2])) {
       int64_t l; if (JS_ToInt64(ctx, &l, argv[2]) < 0) return JS_EXCEPTION;
-      if (l < 0) l = 0; cap = (size_t)l; argi = 3;
+      if (l < 0) l = 0;
+      cap = (size_t)l; argi = 3;
     }
   }
   if (cap > len - offset) cap = len - offset;

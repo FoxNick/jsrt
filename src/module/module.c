@@ -1623,8 +1623,9 @@ void JSRT_StdCommonJSInit(JSRT_Runtime* rt) {
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd)) != NULL) {
       // Create a dummy file path in cwd so path resolution works correctly
-      // (path resolver expects a file path, not a directory path)
-      char cwd_file[4100];
+      // (path resolver expects a file path, not a directory path).
+      // Size for cwd + separator + "__main__.js" + NUL so snprintf never truncates.
+      char cwd_file[4096 + 1 + 11 + 1];
       snprintf(cwd_file, sizeof(cwd_file), "%s/__main__.js", cwd);
       JSRT_Debug("JSRT_StdCommonJSInit: creating require() with cwd='%s', loader=%p", cwd, (void*)rt->module_loader);
       JSValue global = JS_GetGlobalObject(rt->ctx);

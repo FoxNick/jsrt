@@ -77,13 +77,12 @@ JSValue js_readstream_get_fd(JSContext* ctx, JSValueConst this_val);
 JSValue js_writestream_constructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv);
 JSValue js_writestream_get_columns(JSContext* ctx, JSValueConst this_val);
 JSValue js_writestream_get_rows(JSContext* ctx, JSValueConst this_val);
-JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
-                                         int magic);
-JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+JSValue js_writestream_clear_line(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_clear_screen_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_cursor_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_move_cursor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_get_color_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_writestream_has_colors(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_writestream_get_fd(JSContext* ctx, JSValueConst this_val);
 JSValue js_writestream_get_window_size(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 

@@ -81,7 +81,8 @@ static JSValue hist_percentile(JSContext* ctx, JSValueConst this_val, int argc, 
   Histogram* h = hist_get(ctx, this_val);
   double p = 50;
   if (argc > 0) JS_ToFloat64(ctx, &p, argv[0]);
-  if (p < 0) p = 0; if (p > 100) p = 100;
+  if (p < 0) p = 0;
+  if (p > 100) p = 100;
   if (!h || h->count == 0) return JS_NewInt64(ctx, 0);
   uint64_t target = (uint64_t)ceil((p / 100.0) * (double)h->count);
   if (target == 0) target = 1;
@@ -161,7 +162,8 @@ static JSValue event_loop_utilization(JSContext* ctx, JSValueConst this_val, int
     v=JS_GetPropertyStr(ctx,argv[1],"idle"); JS_ToFloat64(ctx,&p1_idle,v); JS_FreeValue(ctx,v);
     v=JS_GetPropertyStr(ctx,argv[1],"active"); JS_ToFloat64(ctx,&p1_active,v); JS_FreeValue(ctx,v);
     ELU d = {p1_idle-p0_idle, p1_active-p0_active, 0};
-    if (d.idle<0) d.idle=0; if (d.active<0) d.active=0;
+    if (d.idle<0) d.idle=0;
+    if (d.active<0) d.active=0;
     return elu_obj(ctx, &d);
   }
   double active_ms = total_ms > idle_ms ? total_ms - idle_ms : 0;

@@ -952,7 +952,8 @@ static JSValue wss_address(JSContext* ctx, JSValueConst this_val, int argc, JSVa
   JS_SetPropertyStr(ctx,o,"address",JS_NewString(ctx,"0.0.0.0"));
   JS_SetPropertyStr(ctx,o,"family",JS_NewString(ctx,"IPv4"));
   JSValue pv=JS_GetPropertyStr(ctx,this_val,"_port"); int64_t p=0;
-  if(!JS_IsUndefined(pv))JS_ToInt64(ctx,&p,pv); JS_FreeValue(ctx,pv);
+  if(!JS_IsUndefined(pv))JS_ToInt64(ctx,&p,pv);
+  JS_FreeValue(ctx,pv);
   JS_SetPropertyStr(ctx,o,"port",JS_NewInt32(ctx,(int)p));
   return o;
 }
