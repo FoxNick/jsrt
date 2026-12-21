@@ -185,16 +185,43 @@ static JSValue http_client_socket_data_handler(JSContext* ctx, JSValueConst this
   // and no residual TypeError on class mismatch.
   jsrt_bytes_t data_bytes;
   if (jsrt_to_bytes(ctx, &data_bytes, argv[0]) == 0 && data_bytes.start != NULL) {
-    llhttp_execute(&client_req->parser, (const char*)data_bytes.start, data_bytes.length);
+    llhttp_errno_t perr =
+        llhttp_execute(&client_req->parser, (const char*)data_bytes.start, data_bytes.length);
     jsrt_bytes_free(ctx, &data_bytes);
+    if (perr != HPE_OK && getenv("JSRT_DEBUG")) {
+      JSRT_Debug_Truncated("[debug] llhttp_execute err=%d reason=%s\n", perr,
+                           llhttp_get_error_reason(&client_req->parser));
+    }
   }
 
   return JS_UNDEFINED;
 }
 
-// Socket connect handler for client requests
-static JSValue http_client_socket_connect_handler(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+// Socket error handler: forward net-layer errors (ECONNREFUSED, DNS failure,
+// timeouts) to the ClientRequest 'error' event and clean up the request.
+static JSValue http_client_socket_error_handler(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_UNDEFINED;
   JSValue client_req_val = JS_GetPropertyStr(ctx, this_val, "_clientRequest");
+  if (!JS_IsUndefined(client_req_val)) {
+    JSHTTPClientRequest* client_req = JS_GetOpaque(client_req_val, js_http_client_request_class_id);
+    if (client_req) {
+      client_req->finished = true;
+    }
+    JSValue emit = JS_GetPropertyStr(ctx, client_req_val, "emit");
+    if (JS_IsFunction(ctx, emit)) {
+      JSValue args[] = {JS_NewString(ctx, "error"), JS_DupValue(ctx, argv[0])};
+      JS_Call(ctx, emit, client_req_val, 2, args);
+      JS_FreeValue(ctx, args[0]);
+      JS_FreeValue(ctx, args[1]);
+    }
+    JS_FreeValue(ctx, emit);
+  }
+  JS_FreeValue(ctx, client_req_val);
+  return JS_UNDEFINED;
+}
+
+// Socket connect handler for client requests
+static JSValue http_client_socket_connect_handler(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {  JSValue client_req_val = JS_GetPropertyStr(ctx, this_val, "_clientRequest");
   if (!JS_IsUndefined(client_req_val)) {
     // CRITICAL FIX: Send pending headers FIRST, before emitting 'socket' event
     // The socket is already connected at this point (ready event just fired)
@@ -448,6 +475,16 @@ JSValue js_http_request(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     result = JS_Call(ctx, on_method, socket, 2, connect_args);
     JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, connect_args[0]);
+
+    // on('error') - forward socket errors (e.g. ECONNREFUSED from connect) to
+    // the ClientRequest. Without this the net layer's error event has no
+    // listener and the request hangs forever with no callback (observed with
+    // axios in Nodecat: dead upstreams produce silent hangs).
+    JSValue error_handler = JS_NewCFunction(ctx, http_client_socket_error_handler, "errorHandler", 1);
+    JSValue error_args[] = {JS_NewString(ctx, "error"), error_handler};
+    result = JS_Call(ctx, on_method, socket, 2, error_args);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, error_args[0]);
   }
   JS_FreeValue(ctx, on_method);
 
