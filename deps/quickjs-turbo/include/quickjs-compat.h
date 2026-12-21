@@ -64,14 +64,24 @@ JSClassID jsrt_compat_new_class_id(JSClassID *pclass_id);
  *
  * 回调：NG 的 realloc 回调在释放时以 new_size==0 调用，jsrt 传入的
  * Bellard free_func 均为 free(ptr) 语义（jsrt_subtle_buf_free 即 free）。
- * 用 void* 不透明接收并忽略，统一走 jsrt_compat_arraybuffer_realloc：
- * new_size==0 -> free(ptr)，否则 realloc。确保外部 malloc 的 buf 只被释放一次。 --- */
-void *jsrt_compat_arraybuffer_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t new_size);
+ * 用 void* 不透明接收，free_func!=NULL 时统一走 jsrt_compat_arraybuffer_realloc_owned：
+ * new_size==0 -> free(ptr)，否则 realloc，确保外部 malloc 的 buf 只被释放一次。
+ * free_func==NULL（外部持有，如 WebAssembly.Memory.buffer 由 wasm3 管理）时不
+ * 安装回调，引擎 finalize 不会碰外部内存。 --- */
+void *jsrt_compat_arraybuffer_realloc_owned(JSRuntime *rt, void *opaque, void *ptr, size_t new_size);
+/* Bellard 6 参数 -> NG 7 参数适配。free_func 语义分级：
+ * - 非 NULL：malloc 语义的 free 回调，安装 jsrt_compat_arraybuffer_realloc_owned
+ *   （finalize 时 free(ptr)，兼容 js_buffer_data_free/jsrt_subtle_buf_free）。
+ * - NULL：外部持有（Bellard：引擎不管理 buf 生命周期），不安装任何回调，
+ *   引擎的 js_array_buffer_finalizer 就不会 free 外部内存。 */
 static inline JSValue JS_NewArrayBuffer_compat(JSContext *ctx, uint8_t *buf, size_t len,
                                                void *free_func, void *opaque, int is_shared) {
-    (void)free_func;
+    if (free_func == NULL) {
+        return JS_NewArrayBuffer(ctx, buf, len, /*max_len*/ 0,
+                                 NULL, opaque, (bool)is_shared);
+    }
     return JS_NewArrayBuffer(ctx, buf, len, /*max_len*/ 0,
-                             jsrt_compat_arraybuffer_realloc, opaque, (bool)is_shared);
+                             jsrt_compat_arraybuffer_realloc_owned, opaque, (bool)is_shared);
 }
 #define JS_NewArrayBuffer(ctx, buf, len, free_func, opaque, is_shared) \
     JS_NewArrayBuffer_compat((ctx), (buf), (len), (void *)(free_func), (opaque), (is_shared))

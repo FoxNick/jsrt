@@ -44,8 +44,15 @@ int jsrt_compat_is_typed_array(JSValueConst v) {
 
 /* NG 要求的 ArrayBuffer realloc 回调。jsrt 传入的 Bellard free_func 都是
  * "free(ptr)" 语义，这里提供标准 realloc 行为：new_size=0 释放，否则 realloc。
- * 忽略 opaque/free_func（jsrt 唯一实际回调 jsrt_subtle_buf_free 就是 free(ptr)）。 */
-void *jsrt_compat_arraybuffer_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t new_size) {
+ * 忽略 opaque/free_func（jsrt 唯一实际回调 jsrt_subtle_buf_free 就是 free(ptr)）。
+ *
+ * 例外：free_func == NULL 表示"外部持有，绝不释放"（Bellard 语义：NULL 回调 =
+ * 调用方自己管理 buf 生命周期，例如 WebAssembly.Memory 的 buffer 由 wasm3
+ * m3_FreeMemory 管理）。对这类 buffer 安装 free 回调会在 JSArrayBuffer
+ * finalize 时 free 掉外部内存，随后外部所有者再次释放 -> free(): invalid pointer
+ * 崩溃（drpy-node 央视大全源即因此 SIGABRT）。因此 NULL 时返回 NULL，让引擎
+ * 不安装回调。 */
+void *jsrt_compat_arraybuffer_realloc_owned(JSRuntime *rt, void *opaque, void *ptr, size_t new_size) {
     (void)rt; (void)opaque;
     if (new_size == 0) {
         free(ptr);
