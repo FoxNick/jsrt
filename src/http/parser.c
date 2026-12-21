@@ -974,6 +974,52 @@ void jsrt_response_install_methods(JSContext* ctx, JSValue obj) {
   JS_SetPropertyStr(ctx, obj, "clone", JS_NewCFunction(ctx, response_clone_method, "clone", 0));
 }
 
+/* underlyingSource.start(controller) for buffered response bodies: enqueue
+ * the whole body as one Uint8Array chunk, then close. Keeps res.body a real
+ * ReadableStream (WHATWG) instead of null so consumers like the axios fetch
+ * adapter (res.body.getReader()) work. */
+static JSValue jsrt_body_stream_start(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue buf = JS_GetPropertyStr(ctx, this_val, "_buf");
+  if (!JS_IsUndefined(buf) && !JS_IsNull(buf)) {
+    size_t size = 0;
+    uint8_t* data = JS_GetArrayBuffer(ctx, &size, buf);
+    if (data && size > 0) {
+      JSValue g = JS_GetGlobalObject(ctx);
+      JSValue u8 = JS_GetPropertyStr(ctx, g, "Uint8Array");
+      if (JS_IsFunction(ctx, u8)) {
+        JSValue cargs[1] = {buf};
+        JSValue view = JS_CallConstructor(ctx, u8, 1, cargs);
+        if (!JS_IsException(view)) {
+          JSValue enqueue = JS_GetPropertyStr(ctx, argv[0], "enqueue");
+          JSValue eargs[1] = {view};
+          JSValue er = JS_Call(ctx, enqueue, argv[0], 1, eargs);
+          if (JS_IsException(er)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+          }
+          JS_FreeValue(ctx, er);
+          JS_FreeValue(ctx, enqueue);
+          JS_FreeValue(ctx, view);
+        } else {
+          JSValue exc = JS_GetException(ctx);
+          JS_FreeValue(ctx, exc);
+        }
+      }
+      JS_FreeValue(ctx, u8);
+      JS_FreeValue(ctx, g);
+    }
+  }
+  JS_FreeValue(ctx, buf);
+  JSValue close = JS_GetPropertyStr(ctx, argv[0], "close");
+  JSValue cr = JS_Call(ctx, close, argv[0], 0, NULL);
+  if (JS_IsException(cr)) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+  }
+  JS_FreeValue(ctx, cr);
+  return JS_UNDEFINED;
+}
+
 JSValue jsrt_http_message_to_js(JSContext* ctx, jsrt_http_message_t* message) {
   if (!ctx || !message)
     return JS_NULL;
@@ -1101,10 +1147,35 @@ JSValue jsrt_http_message_to_js(JSContext* ctx, jsrt_http_message_t* message) {
   // fetch layer overrides this to `true` when redirect_count > 0.
   JS_SetPropertyStr(ctx, obj, "redirected", JS_FALSE);
 
-  // `body`: a ReadableStream. ReadableStream is not implemented in this
-  // runtime, so we expose `null` per the spec allowance for environments
-  // that do not support streaming bodies.
-  JS_SetPropertyStr(ctx, obj, "body", JS_NULL);
+  // `body`: a ReadableStream over the buffered body (single chunk + close).
+  // The engine implements ReadableStream (std/streams.c); exposing it keeps
+  // WHATWG consumers (res.body.getReader(), axios fetch adapter) working.
+  // Falls back to spec-allowed null only if the global is unavailable.
+  {
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue rs_ctor = JS_GetPropertyStr(ctx, g, "ReadableStream");
+    JSValue body_ab = JS_GetPropertyStr(ctx, obj, "_body_buffer");
+    if (JS_IsFunction(ctx, rs_ctor) && !JS_IsException(body_ab) && !JS_IsNull(body_ab)) {
+      JSValue src_obj = JS_NewObject(ctx);
+      JS_SetPropertyStr(ctx, src_obj, "_buf", JS_DupValue(ctx, body_ab));
+      JS_SetPropertyStr(ctx, src_obj, "start", JS_NewCFunction(ctx, jsrt_body_stream_start, "start", 1));
+      JSValue cargs[1] = {src_obj};
+      JSValue stream = JS_CallConstructor(ctx, rs_ctor, 1, cargs);
+      JS_FreeValue(ctx, src_obj);
+      if (!JS_IsException(stream)) {
+        JS_SetPropertyStr(ctx, obj, "body", stream);
+      } else {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        JS_SetPropertyStr(ctx, obj, "body", JS_NULL);
+      }
+    } else {
+      JS_SetPropertyStr(ctx, obj, "body", JS_NULL);
+    }
+    JS_FreeValue(ctx, body_ab);
+    JS_FreeValue(ctx, rs_ctor);
+    JS_FreeValue(ctx, g);
+  }
 
   // `trailer`: a Promise<Headers> that resolves with the trailer headers.
   // Since this implementation buffers the full response before returning it,

@@ -52,7 +52,12 @@ int zlib_parse_options(JSContext* ctx, JSValue opts_val, ZlibOptions* opts) {
   }
   JS_FreeValue(ctx, val);
 
-  // Parse windowBits (8-15)
+  // Parse windowBits (Node.js semantics):
+  //   8..15                base window size
+  //   16..30               +16: gzip format
+  //   32..46               +32: auto-detect (zlib or gzip) — used by unzipSync
+  //   47                   max: 15+32 auto-detect
+  //   negative             raw deflate (zlib requires abs >= 8)
   val = JS_GetPropertyStr(ctx, opts_val, "windowBits");
   if (!JS_IsUndefined(val) && !JS_IsNull(val)) {
     int32_t windowBits;
@@ -60,8 +65,10 @@ int zlib_parse_options(JSContext* ctx, JSValue opts_val, ZlibOptions* opts) {
       JS_FreeValue(ctx, val);
       return -1;
     }
-    // Allow negative for raw deflate, and +16 for gzip
-    if (abs(windowBits) < 8 || abs(windowBits) > 15 + 16) {
+    int32_t base = abs(windowBits);
+    int32_t flags = base & ~15;  // 16 (gzip) and 32 (auto-detect) bits
+    int32_t bits = base & 15;
+    if (flags > 32 || (flags == 0 && bits < 8)) {
       JS_FreeValue(ctx, val);
       JS_ThrowRangeError(ctx, "windowBits must be between 8 and 15");
       return -1;

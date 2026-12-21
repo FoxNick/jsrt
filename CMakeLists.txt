@@ -1009,6 +1009,12 @@ if(READLINE_WORKING)
     endif()
 endif()
 add_library(jsrtcore STATIC ${JSRT_LIB_FILES})
+# Node-compat: jsrt modules use JS_ThrowInternalError for catchable runtime
+# errors (zlib data errors, I/O, loaders), but quickjs-turbo marks
+# InternalError as uncatchable by JS code. Force-include a shim remapping it
+# to the catchable JS_ThrowPlainError in every jsrtcore TU.
+target_compile_options(jsrtcore
+    PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/compat_error_shim.h)
 target_compile_definitions(jsrtcore PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
 if(JSRT_NODE_COMPAT)
     target_compile_definitions(jsrtcore PRIVATE JSRT_NODE_COMPAT)

@@ -115,5 +115,6 @@ void zlib_pools_cleanup(void);
 #define ZLIB_FORMAT_GZIP 16    // Add 16 to windowBits for gzip
 #define ZLIB_FORMAT_DEFLATE 0  // Default windowBits for deflate
 #define ZLIB_FORMAT_RAW (-1)   // Negative windowBits for raw deflate
+#define ZLIB_FORMAT_AUTO 32    // Add 32 to windowBits for auto-detect (zlib or gzip)
 
 #endif  // JSRT_NODE_ZLIB_INTERNAL_H

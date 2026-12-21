@@ -211,7 +211,7 @@ static JSValue js_zlib_unzip_sync(JSContext* ctx, JSValueConst this_val, int arg
   // This is a special zlib feature
   opts.windowBits = 15 + 32;  // Enable auto-detection
 
-  JSValue result = zlib_inflate_sync(ctx, input, input_len, &opts, ZLIB_FORMAT_DEFLATE);
+  JSValue result = zlib_inflate_sync(ctx, input, input_len, &opts, ZLIB_FORMAT_AUTO);
 
   if (argc > 1) {
     zlib_options_cleanup(&opts);
@@ -509,7 +509,7 @@ static JSValue js_zlib_unzip(JSContext* ctx, JSValueConst this_val, int argc, JS
   // Use windowBits + 32 for auto-detection
   opts.windowBits = 15 + 32;
 
-  JSValue result = zlib_async_inflate(ctx, input, input_len, &opts, ZLIB_FORMAT_DEFLATE, callback);
+  JSValue result = zlib_async_inflate(ctx, input, input_len, &opts, ZLIB_FORMAT_AUTO, callback);
 
   if (argc > 2) {
     zlib_options_cleanup(&opts);

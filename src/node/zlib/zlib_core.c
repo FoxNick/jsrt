@@ -99,8 +99,9 @@ int zlib_init_inflate(ZlibContext* zctx, const ZlibOptions* opts, int format) {
   } else if (format == ZLIB_FORMAT_RAW) {
     windowBits = -windowBits;  // Negative for raw deflate
   }
-  // ZLIB_FORMAT_DEFLATE uses windowBits as-is
-  // Use +32 to auto-detect format (gzip or deflate)
+  // ZLIB_FORMAT_DEFLATE uses windowBits as-is: callers may pass +16 (gzip)
+  // or +32 (auto-detect gzip/zlib) encoded in windowBits directly (Node.js
+  // semantics: inflateSync(data, {windowBits: 47})).
 
   int ret = inflateInit2(&zctx->strm, windowBits);
 

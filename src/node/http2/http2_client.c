@@ -65,6 +65,25 @@ static void emit(JSContext* ctx, JSValue obj, const char* name, int argc, JSValu
   JS_FreeValue(ctx, arr); JS_FreeValue(ctx, listeners);
 }
 
+/* Wrap raw bytes in a Uint8Array view. H2 'data' chunks must arrive as typed
+ * views: Node consumers (axios http2 adapter, stream pipelines) read
+ * .length / Buffer.concat on them; a bare ArrayBuffer breaks those. */
+static JSValue h2_chunk_buffer(JSContext* ctx, const uint8_t* data, size_t len) {
+  JSValue ab = JS_NewArrayBufferCopy(ctx, data, len);
+  if (JS_IsException(ab)) return ab;
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue u8_ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
+  JSValue view = JS_UNDEFINED;
+  if (JS_IsFunction(ctx, u8_ctor)) {
+    JSValue args[1] = {ab};
+    view = JS_CallConstructor(ctx, u8_ctor, 1, args);
+  }
+  JS_FreeValue(ctx, u8_ctor);
+  JS_FreeValue(ctx, global);
+  JS_FreeValue(ctx, ab);
+  return view;
+}
+
 typedef struct H2Stream {
   int32_t id;
   JSContext* ctx;
@@ -211,7 +230,7 @@ static int cb_on_data(nghttp2_session* s, uint8_t flags, int32_t stream_id,
     return 0;
   }
 
-  JSValue buf = JS_NewArrayBufferCopy(st->ctx, data, len);
+  JSValue buf = h2_chunk_buffer(st->ctx, data, len);
   emit(st->ctx, st->obj, "data", 1, &buf);
   JS_FreeValue(st->ctx, buf);
   return 0;
@@ -261,13 +280,13 @@ static int cb_on_stream_close(nghttp2_session* s, int32_t id, uint32_t err, void
         uint8_t* decoded = jsrt_http_decompress_body(st->body_buf, st->body_len,
                                                      st->content_encoding, &out_len);
         if (decoded) {
-          JSValue buf = JS_NewArrayBufferCopy(st->ctx, decoded, out_len);
+          JSValue buf = h2_chunk_buffer(st->ctx, decoded, out_len);
           emit(st->ctx, st->obj, "data", 1, &buf);
           JS_FreeValue(st->ctx, buf);
           free(decoded);
         } else {
           /* Decompression failed: emit raw bytes so data is not lost. */
-          JSValue buf = JS_NewArrayBufferCopy(st->ctx, st->body_buf, st->body_len);
+          JSValue buf = h2_chunk_buffer(st->ctx, st->body_buf, st->body_len);
           emit(st->ctx, st->obj, "data", 1, &buf);
           JS_FreeValue(st->ctx, buf);
         }
