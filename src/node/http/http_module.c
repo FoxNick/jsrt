@@ -169,7 +169,7 @@ static JSValue http_client_socket_data_handler(JSContext* ctx, JSValueConst this
   }
 
   int64_t raw_ptr = 0;
-  if (JS_ToInt64(ctx, &raw_ptr, func_data[0])) {
+  if (JS_ToInt64Ext(ctx, &raw_ptr, func_data[0])) {
     return JS_UNDEFINED;
   }
 
@@ -426,7 +426,7 @@ JSValue js_http_request(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     JS_SetPropertyStr(ctx, socket, "_clientRequest", JS_DupValue(ctx, client_req));
 
     // on('data') - parse HTTP response
-    JSValue handler_data = JS_NewInt64(ctx, (int64_t)(uintptr_t)req_data);
+    JSValue handler_data = jsrt_ptr_to_js(ctx, req_data);
     JSValue data_handler = JS_NewCFunctionData(ctx, http_client_socket_data_handler, 1, 0, 1, &handler_data);
     JS_FreeValue(ctx, handler_data);
     JSValue args[] = {JS_NewString(ctx, "data"), data_handler};

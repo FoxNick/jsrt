@@ -613,10 +613,10 @@ static void ws_close_state(WSClient* ws, int code, const char* reason) {
 
 static WSClient* ws_get(JSContext* ctx, JSValueConst obj) {
   JSValue v=JS_GetPropertyStr(ctx,obj,"_ws");
-  int64_t p=0;
-  if (!JS_IsUndefined(v)) JS_ToInt64(ctx,&p,v);
+  WSClient* ws = NULL;
+  if (!JS_IsUndefined(v)) ws = (WSClient*)jsrt_js_to_ptr(ctx, v);
   JS_FreeValue(ctx,v);
-  return (WSClient*)(uintptr_t)p;
+  return ws;
 }
 
 static JSValue ws_send(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -707,7 +707,7 @@ static JSValue ws_constructor(JSContext* ctx, JSValueConst new_target, int argc,
 
   JSValue obj=JS_NewObject(ctx);
   ws->obj=JS_DupValue(ctx,obj);
-  JS_SetPropertyStr(ctx,obj,"_ws",JS_NewInt64(ctx,(int64_t)(uintptr_t)ws));
+  JS_SetPropertyStr(ctx,obj,"_ws",jsrt_ptr_to_js(ctx,ws));
   JS_SetPropertyStr(ctx,obj,"url",JS_NewString(ctx,url));
   JS_SetPropertyStr(ctx,obj,"readyState",JS_NewInt32(ctx,0));
   JS_SetPropertyStr(ctx,obj,"protocol",JS_NewString(ctx,""));
@@ -773,7 +773,7 @@ static JSValue closeevent_constructor(JSContext* ctx, JSValueConst new_target, i
 
 void jsrt_ws_server_attach(JSContext* ctx, JSValueConst socket, void* wsclient) {
   JS_SetPropertyStr(ctx, socket, WS_UPGRADE_PROP,
-                    JS_NewInt64(ctx, (int64_t)(uintptr_t)wsclient));
+                    jsrt_ptr_to_js(ctx, wsclient));
 }
 
 void jsrt_ws_server_detach(JSContext* ctx, JSValueConst socket) {
@@ -784,10 +784,8 @@ void jsrt_ws_server_feed(JSContext* ctx, JSValueConst socket,
                          const uint8_t* data, size_t len) {
   JSValue v = JS_GetPropertyStr(ctx, socket, WS_UPGRADE_PROP);
   if (JS_IsUndefined(v)) return;
-  int64_t p = 0;
-  JS_ToInt64(ctx, &p, v);
+  WSClient* ws = (WSClient*)jsrt_js_to_ptr(ctx, v);
   JS_FreeValue(ctx, v);
-  WSClient* ws = (WSClient*)(uintptr_t)p;
   if (!ws || ws->destroyed) return;
   ws_process_input(ws, data, len);
 }
@@ -825,7 +823,7 @@ static JSValue ws_make_server_socket(JSContext* ctx, JSValueConst socket, const 
 
   JSValue obj = JS_NewObject(ctx);
   ws->obj = JS_DupValue(ctx, obj);
-  JS_SetPropertyStr(ctx, obj, "_ws", JS_NewInt64(ctx, (int64_t)(uintptr_t)ws));
+  JS_SetPropertyStr(ctx, obj, "_ws", jsrt_ptr_to_js(ctx, ws));
   JS_SetPropertyStr(ctx, obj, "readyState", JS_NewInt32(ctx, 1));
   JS_SetPropertyStr(ctx, obj, "protocol", JS_NewString(ctx, ""));
   JS_SetPropertyStr(ctx, obj, "bufferedAmount", JS_NewInt32(ctx, 0));

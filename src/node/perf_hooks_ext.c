@@ -110,7 +110,7 @@ static JSValue create_histogram(JSContext* ctx, JSValueConst this_val, int argc,
   if (!h) return JS_ThrowOutOfMemory(ctx);
   h->min = UINT64_MAX;
   JSValue obj = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, obj, "_hist", JS_NewInt64(ctx, (int64_t)(uintptr_t)h));
+  JS_SetPropertyStr(ctx, obj, "_hist", jsrt_ptr_to_js(ctx, h));
   JS_SetPropertyStr(ctx, obj, "record", JS_NewCFunction(ctx, hist_record, "record", 1));
   JS_SetPropertyStr(ctx, obj, "reset", JS_NewCFunction(ctx, hist_reset, "reset", 0));
   JS_SetPropertyStr(ctx, obj, "count", JS_NewCFunction(ctx, hist_count, "count", 0));
@@ -195,22 +195,22 @@ static void eldd_timer_cb(uv_timer_t* t) {
 }
 static JSValue eldd_enable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)argc;(void)argv;
-  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd"); int64_t p=0; JS_ToInt64(ctx,&p,v); JS_FreeValue(ctx,v);
-  ELDD* d=(ELDD*)(uintptr_t)p;
+  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd");
+  ELDD* d=(ELDD*)jsrt_js_to_ptr(ctx, v); JS_FreeValue(ctx,v);
   if (d && !d->enabled) { uv_timer_start(&d->timer, eldd_timer_cb, 1, 1); d->enabled=true; d->last_ns=uv_hrtime(); }
   return JS_UNDEFINED;
 }
 static JSValue eldd_disable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)argc;(void)argv;
-  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd"); int64_t p=0; JS_ToInt64(ctx,&p,v); JS_FreeValue(ctx,v);
-  ELDD* d=(ELDD*)(uintptr_t)p;
+  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd");
+  ELDD* d=(ELDD*)jsrt_js_to_ptr(ctx, v); JS_FreeValue(ctx,v);
   if (d && d->enabled) { uv_timer_stop(&d->timer); d->enabled=false; }
   return JS_UNDEFINED;
 }
 static JSValue eldd_reset(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)argc;(void)argv;
-  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd"); int64_t p=0; JS_ToInt64(ctx,&p,v); JS_FreeValue(ctx,v);
-  ELDD* d=(ELDD*)(uintptr_t)p;
+  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd");
+  ELDD* d=(ELDD*)jsrt_js_to_ptr(ctx, v); JS_FreeValue(ctx,v);
   if (d) memset(&d->hist,0,sizeof(d->hist)), d->hist.min=UINT64_MAX;
   return JS_UNDEFINED;
 }
@@ -229,8 +229,8 @@ static JSValue eldd_mean(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 static JSValue eldd_min(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv){(void)argc;(void)argv;JSValue o=eldd_get_hist(ctx,this_val);JSValue v=JS_GetPropertyStr(ctx,o,"min");JS_FreeValue(ctx,o);return v;}
 static JSValue eldd_max(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv){(void)argc;(void)argv;JSValue o=eldd_get_hist(ctx,this_val);JSValue v=JS_GetPropertyStr(ctx,o,"max");JS_FreeValue(ctx,o);return v;}
 static JSValue eldd_percentile(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv){
-  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd"); int64_t p=0; JS_ToInt64(ctx,&p,v); JS_FreeValue(ctx,v);
-  ELDD* d=(ELDD*)(uintptr_t)p; double pp=50; if(argc>0)JS_ToFloat64(ctx,&pp,argv[0]);
+  JSValue v=JS_GetPropertyStr(ctx,this_val,"_eldd");
+  ELDD* d=(ELDD*)jsrt_js_to_ptr(ctx, v); JS_FreeValue(ctx,v); double pp=50; if(argc>0)JS_ToFloat64(ctx,&pp,argv[0]);
   if(!d||d->hist.count==0) return JS_NewInt64(ctx,0);
   uint64_t target=(uint64_t)ceil((pp/100.0)*(double)d->hist.count); if(target==0)target=1;
   uint64_t acc=0; for(unsigned i=0;i<64;i++){acc+=d->hist.buckets[i];if(acc>=target)return JS_NewInt64(ctx,(int64_t)((uint64_t)1<<i));}
@@ -248,7 +248,7 @@ static JSValue monitor_event_loop_delay(JSContext* ctx, JSValueConst this_val, i
   memset(&d->hist,0,sizeof(d->hist)); d->hist.min=UINT64_MAX;
   uv_timer_init(rt->uv_loop,&d->timer); d->timer.data=d; d->timer.repeat=(uint64_t)resolution;
   JSValue obj=JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx,obj,"_eldd",JS_NewInt64(ctx,(int64_t)(uintptr_t)d));
+  JS_SetPropertyStr(ctx,obj,"_eldd",jsrt_ptr_to_js(ctx,d));
   JS_SetPropertyStr(ctx,obj,"enable",JS_NewCFunction(ctx,eldd_enable,"enable",0));
   JS_SetPropertyStr(ctx,obj,"disable",JS_NewCFunction(ctx,eldd_disable,"disable",0));
   JS_SetPropertyStr(ctx,obj,"reset",JS_NewCFunction(ctx,eldd_reset,"reset",0));

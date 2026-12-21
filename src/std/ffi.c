@@ -2227,7 +2227,7 @@ static JSValue ffi_call_async(JSContext* ctx, JSValueConst this_val, int argc, J
 
   // Parse function pointer
   int64_t func_ptr_val;
-  if (JS_ToInt64(ctx, &func_ptr_val, argv[0]) < 0) {
+  if (JS_ToInt64Ext(ctx, &func_ptr_val, argv[0]) < 0) {
     return create_ffi_error(ctx, "Function pointer must be a number", "ffi.callAsync");
   }
   void* func_ptr = (void*)(intptr_t)func_ptr_val;

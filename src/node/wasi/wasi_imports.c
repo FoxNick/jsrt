@@ -370,7 +370,7 @@ static inline jsrt_wasi_t* get_wasi_instance(JSContext* ctx, JSValue* func_data)
   }
   // func_data[0] contains raw pointer encoded as int64
   int64_t ptr_val;
-  if (JS_ToInt64(ctx, &ptr_val, func_data[0]) < 0) {
+  if (JS_ToInt64Ext(ctx, &ptr_val, func_data[0]) < 0) {
     return NULL;
   }
   return (jsrt_wasi_t*)(uintptr_t)ptr_val;

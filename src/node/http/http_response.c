@@ -20,9 +20,9 @@ static JSHttpResponse* js_get_response(JSContext* ctx, JSValueConst this_val) {
   if (res) return res;
   if (jsrt_res_ptr_atom == JS_ATOM_NULL) jsrt_res_ptr_atom = JS_NewAtom(ctx, "__jsrtResPtr");
   JSValue pv = JS_GetProperty(ctx, this_val, jsrt_res_ptr_atom);
-  if (JS_IsNumber(pv)) {
+  if (!JS_IsUndefined(pv) && !JS_IsNull(pv)) {
     int64_t ip = 0;
-    if (JS_ToInt64(ctx, &ip, pv) == 0 && ip) res = (JSHttpResponse*)(intptr_t)ip;
+    if (JS_ToInt64Ext(ctx, &ip, pv) == 0 && ip) res = (JSHttpResponse*)(intptr_t)ip;
   }
   JS_FreeValue(ctx, pv);
   return res;
@@ -793,7 +793,7 @@ static JSValue js_http_response_init_on(JSContext* ctx, JSValueConst obj) {
   // objects (plain JS objects with a different class_id) can retrieve it via
   // js_get_response(). Native ServerResponse objects still use the Opaque slot.
   if (jsrt_res_ptr_atom == JS_ATOM_NULL) jsrt_res_ptr_atom = JS_NewAtom(ctx, "__jsrtResPtr");
-  JS_SetProperty(ctx, obj, jsrt_res_ptr_atom, JS_NewInt64(ctx, (int64_t)(intptr_t)res));
+  JS_SetProperty(ctx, obj, jsrt_res_ptr_atom, jsrt_ptr_to_js(ctx, res));
 
   // Add response methods
   JS_SetPropertyStr(ctx, obj, "writeHead", JS_NewCFunction(ctx, js_http_response_write_head, "writeHead", 3));

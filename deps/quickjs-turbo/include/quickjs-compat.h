@@ -49,6 +49,22 @@ JSClassID jsrt_compat_new_class_id(JSClassID *pclass_id);
 /* --- JS_IsError(ctx, val) -> JS_IsError(val) --- */
 #define JS_IsError(ctx, val) JS_IsError((val))
 
+/* --- Pointer smuggling: exact 64-bit round trip via BigInt64 ---
+ * JS_NewInt64 degrades to double (53-bit mantissa) outside int32 range.
+ * Android (scudo) heap addresses are ~2^62 (0xb4.. prefix), so a pointer
+ * smuggled through JS_NewInt64/JS_ToInt64 is silently rounded (e.g.
+ * 0x...980 -> 0x...800), breaking magic checks and dispatching callbacks
+ * to the wrong connection. BigInt64 is exact for the full 64-bit range. */
+static inline JSValue jsrt_ptr_to_js(JSContext *ctx, void *ptr) {
+    return JS_NewBigInt64(ctx, (int64_t)(uintptr_t)ptr);
+}
+
+static inline void *jsrt_js_to_ptr(JSContext *ctx, JSValueConst val) {
+    int64_t ip = 0;
+    JS_ToInt64Ext(ctx, &ip, val);
+    return (void *)(uintptr_t)ip;
+}
+
 /* --- JS_IsBigInt(ctx, val) -> JS_IsBigInt(val) --- */
 #define JS_IsBigInt(ctx, val) JS_IsBigInt((val))
 

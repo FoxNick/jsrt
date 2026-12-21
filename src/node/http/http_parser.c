@@ -822,7 +822,7 @@ void js_http_connection_handler(JSContext* ctx, JSValue server, JSValue socket) 
   JSValue on_method = JS_GetPropertyStr(ctx, socket, "on");
   if (JS_IsFunction(ctx, on_method)) {
     // Create data handler that parses with llhttp
-    JSValue handler_data = JS_NewInt64(ctx, (int64_t)(uintptr_t)conn);
+    JSValue handler_data = jsrt_ptr_to_js(ctx, conn);
     JSValue data_handler = JS_NewCFunctionData(ctx, js_http_llhttp_data_handler, 1, 0, 1, &handler_data);
     JS_FreeValue(ctx, handler_data);
 
@@ -846,7 +846,7 @@ void js_http_connection_handler(JSContext* ctx, JSValue server, JSValue socket) 
   // Set up socket 'close' listener for cleanup
   JSValue on_close_method = JS_GetPropertyStr(ctx, socket, "on");
   if (JS_IsFunction(ctx, on_close_method)) {
-    JSValue handler_data = JS_NewInt64(ctx, (int64_t)(uintptr_t)conn);
+    JSValue handler_data = jsrt_ptr_to_js(ctx, conn);
     JSValue close_handler = JS_NewCFunctionData(ctx, js_http_close_handler, 0, 0, 1, &handler_data);
     JS_FreeValue(ctx, handler_data);
 
@@ -886,7 +886,7 @@ JSValue js_http_llhttp_data_handler(JSContext* ctx, JSValueConst this_val, int a
     return JS_UNDEFINED;
 
   int64_t raw_ptr = 0;
-  if (JS_ToInt64(ctx, &raw_ptr, func_data[0])) {
+  if (JS_ToInt64Ext(ctx, &raw_ptr, func_data[0])) {
     return JS_UNDEFINED;
   }
 
@@ -976,7 +976,7 @@ JSValue js_http_close_handler(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 
   int64_t raw_ptr = 0;
-  if (JS_ToInt64(ctx, &raw_ptr, func_data[0])) {
+  if (JS_ToInt64Ext(ctx, &raw_ptr, func_data[0])) {
     return JS_UNDEFINED;
   }
 

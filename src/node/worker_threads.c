@@ -28,11 +28,9 @@
 #include "../util/debug.h"
 
 static uintptr_t ptr_from_js(JSContext* ctx, JSValue v) {
-  int64_t i = 0;
-  if (JS_ToInt64(ctx, &i, v) < 0) return 0;
-  return (uintptr_t)i;
+  return (uintptr_t)jsrt_js_to_ptr(ctx, v);
 }
-#define ptr_to_js(ctx, p) JS_NewInt64((ctx), (int64_t)(uintptr_t)(p))
+#define ptr_to_js(ctx, p) jsrt_ptr_to_js((ctx), (void*)(uintptr_t)(p))
 
 /* Forward decls for cross-thread MessagePort transfer. PortState is the shared
  * mailbox+delivery unit; its async handle / ctx / wrapper are the "binding" that
