@@ -85,6 +85,12 @@ int jsrt_ssl_client_read(jsrt_ssl_client_t* client, void* buf, int len);
 // Returns: number of bytes written, -1 on error
 int jsrt_ssl_client_write(jsrt_ssl_client_t* client, const void* buf, int len);
 
+// Memory-BIO transport (see ssl_client.c): lets libuv own socket I/O while
+// the SSL object processes plaintext/ciphertext through memory BIOs.
+int jsrt_ssl_client_switch_to_memory_bio(jsrt_ssl_client_t* client);
+int jsrt_ssl_client_take_output(jsrt_ssl_client_t* client, char** out, int* out_len);
+int jsrt_ssl_client_feed_ciphertext(jsrt_ssl_client_t* client, const char* data, int len);
+
 // Shutdown SSL connection
 // Returns: 0 on success, -1 on error
 int jsrt_ssl_client_shutdown(jsrt_ssl_client_t* client);

@@ -1,4 +1,5 @@
 #include "../../../src/util/debug.h"
+#include "../dns/dns_fallback.h"
 #include "net_internal.h"
 
 // TLS hooks installed by the https module (all NULL = plain TCP).
@@ -20,36 +21,44 @@ void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
   JSContext* ctx = conn->ctx;
 
   if (status < 0) {
-    // DNS lookup failed - emit error event
-    conn->connecting = false;
-    conn->had_error = true;
-    js_net_connection_clear_pending_writes(conn);
+    /* getaddrinfo failed (Android bionic static). Fall back to the DNS
+     * wire-protocol resolver; on success continue down the normal path. */
+    struct addrinfo* fb = jsrt_dns_build_addrs(conn->host, AF_INET, 0);
+    if (fb) {
+      res = fb;
+      status = 0;
+    } else {
+      // DNS lookup failed - emit error event
+      conn->connecting = false;
+      conn->had_error = true;
+      js_net_connection_clear_pending_writes(conn);
 
-    if (!JS_IsUndefined(conn->socket_obj)) {
-      JSValue error = JS_NewError(ctx);
-      JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, uv_strerror(status)),
-                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-      JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, "ENOTFOUND"),
-                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-      JS_DefinePropertyValueStr(ctx, error, "syscall", JS_NewString(ctx, "getaddrinfo"),
-                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-      JS_DefinePropertyValueStr(ctx, error, "hostname", JS_NewString(ctx, conn->host),
-                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+      if (!JS_IsUndefined(conn->socket_obj)) {
+        JSValue error = JS_NewError(ctx);
+        JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, uv_strerror(status)),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, "ENOTFOUND"),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, error, "syscall", JS_NewString(ctx, "getaddrinfo"),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, error, "hostname", JS_NewString(ctx, conn->host),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 
-      JSValue argv[] = {JS_NewString(ctx, "error"), error};
-      JSValue emit_func = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
-      if (JS_IsFunction(ctx, emit_func)) {
-        JS_Call(ctx, emit_func, conn->socket_obj, 2, argv);
+        JSValue argv[] = {JS_NewString(ctx, "error"), error};
+        JSValue emit_func = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
+        if (JS_IsFunction(ctx, emit_func)) {
+          JS_Call(ctx, emit_func, conn->socket_obj, 2, argv);
+        }
+        JS_FreeValue(ctx, emit_func);
+        JS_FreeValue(ctx, argv[0]);
+        JS_FreeValue(ctx, argv[1]);
       }
-      JS_FreeValue(ctx, emit_func);
-      JS_FreeValue(ctx, argv[0]);
-      JS_FreeValue(ctx, argv[1]);
-    }
 
-    if (res) {
-      uv_freeaddrinfo(res);
+      if (res) {
+        uv_freeaddrinfo(res);
+      }
+      return;
     }
-    return;
   }
 
   // DNS lookup succeeded - use first address to connect

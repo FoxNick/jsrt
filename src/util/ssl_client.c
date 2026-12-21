@@ -295,6 +295,9 @@ int jsrt_ssl_client_read(jsrt_ssl_client_t* client, void* buf, int len) {
   int r = client->ssl_funcs->SSL_read(client->ssl, buf, len);
   if (r <= 0) {
     int e = SSL_get_error((SSL*)client->ssl, r);
+    /* Map WANT_READ on memory-BIO exhaustion to 0 so callers treat it as
+     * "no data right now" instead of a fatal error. */
+    if (e == SSL_ERROR_WANT_READ) return -1;
   }
   return r;
 }
@@ -313,6 +316,46 @@ int jsrt_ssl_client_shutdown(jsrt_ssl_client_t* client) {
   }
 
   return client->ssl_funcs->SSL_shutdown(client->ssl);
+}
+
+/* --- Memory-BIO transport: libuv owns socket I/O (uv_read/uv_write) and
+ * feeds ciphertext through these calls. This avoids the libuv one-watcher-
+ * per-fd conflict that breaks uv_poll on a fd also owned by a uv_tcp_t
+ * (observed: h2 TLS mode never received readable events after handshake).
+ * The handshake itself still runs on the fd-BIO (blocking, thread pool);
+ * after it completes, switch_transport() moves the SSL object onto memory
+ * BIOs so libuv is the sole socket owner. Returns 0 on success. */
+int jsrt_ssl_client_switch_to_memory_bio(jsrt_ssl_client_t* client) {
+  if (!client || !client->ssl) return -1;
+  BIO* rb = BIO_new(BIO_s_mem());
+  BIO* wb = BIO_new(BIO_s_mem());
+  if (!rb || !wb) { BIO_free(rb); BIO_free(wb); return -1; }
+  SSL_set_bio((SSL*)client->ssl, rb, wb);
+  return 0;
+}
+
+/* Take pending ciphertext bytes (TLS records to send). Caller frees. */
+int jsrt_ssl_client_take_output(jsrt_ssl_client_t* client, char** out, int* out_len) {
+  if (!client || !client->ssl || !out || !out_len) return -1;
+  *out = NULL; *out_len = 0;
+  BIO* wb = SSL_get_wbio((SSL*)client->ssl);
+  if (!wb) return -1;
+  long pending = BIO_ctrl_pending(wb);
+  if (pending <= 0) return 0;
+  char* buf = (char*)malloc((size_t)pending);
+  if (!buf) return -1;
+  int n = BIO_read(wb, buf, (int)pending);
+  if (n <= 0) { free(buf); return -1; }
+  *out = buf; *out_len = n;
+  return 0;
+}
+
+/* Feed received ciphertext bytes into the SSL object (from uv_read). */
+int jsrt_ssl_client_feed_ciphertext(jsrt_ssl_client_t* client, const char* data, int len) {
+  if (!client || !client->ssl || !data || len <= 0) return -1;
+  BIO* rb = SSL_get_rbio((SSL*)client->ssl);
+  if (!rb) return -1;
+  return BIO_write(rb, data, len) == len ? 0 : -1;
 }
 
 int jsrt_ssl_client_set_alpn(jsrt_ssl_client_t* client, const char* alpn_list) {

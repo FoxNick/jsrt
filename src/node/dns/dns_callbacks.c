@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #endif
 #include "dns_internal.h"
+#include "dns_fallback.h"
 
 static bool is_documentation_ipv4(uint32_t addr_host_order) {
   if ((addr_host_order & 0xFFFE0000u) == 0xC6120000u) {  // 198.18.0.0/15
@@ -141,6 +142,20 @@ void on_getaddrinfo_callback(uv_getaddrinfo_t* req, int status, struct addrinfo*
   DNSLookupRequest* dns_req = (DNSLookupRequest*)req;
   JSContext* ctx = dns_req->ctx;
 
+  if (status != 0) {
+    /* getaddrinfo failed (Android bionic static). Fall back to the DNS
+     * wire-protocol resolver and synthesize an addrinfo chain so the normal
+     * conversion path below can proceed unchanged. */
+    int fb_family = (dns_req->family == 6) ? AF_INET6 : (dns_req->family == 4) ? AF_INET : AF_INET;
+    res = jsrt_dns_build_addrs(dns_req->hostname, fb_family, 0);
+    if (res) {
+      status = 0;
+    } else if (dns_req->family == 0) {
+      /* No A record; try AAAA before reporting failure. */
+      res = jsrt_dns_build_addrs(dns_req->hostname, AF_INET6, 0);
+      if (res) status = 0;
+    }
+  }
   if (status != 0) {
     // Error occurred
     JSValue error = create_dns_error(ctx, status, "getaddrinfo", dns_req->hostname);

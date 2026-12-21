@@ -1,4 +1,5 @@
 #include "fetch.h"
+#include "../node/dns/dns_fallback.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1138,14 +1139,23 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
   }
 
   if (status != 0) {
-    char error_msg[256];
-    snprintf(error_msg, sizeof(error_msg), "DNS resolution failed: %s", uv_strerror(status));
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
-    fetch_settle_reject(ctx, error);
-    fetch_context_safe_close(ctx);
-    if (res)
-      uv_freeaddrinfo(res);
-    return;
+    /* getaddrinfo failed (Android bionic static: netd client unavailable).
+     * Fall back to the DNS wire-protocol resolver before giving up. */
+    struct addrinfo* fb = jsrt_dns_build_addrs(ctx->connect_host, AF_INET, 0);
+    if (fb) {
+      ctx->dns_req.data = ctx;
+      res = fb;
+      status = 0;  /* continue down the success path with fallback results */
+    } else {
+      char error_msg[256];
+      snprintf(error_msg, sizeof(error_msg), "DNS resolution failed: %s", uv_strerror(status));
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+      fetch_settle_reject(ctx, error);
+      fetch_context_safe_close(ctx);
+      if (res)
+        uv_freeaddrinfo(res);
+      return;
+    }
   }
 
   int ret = uv_tcp_init(ctx->rt->uv_loop, &ctx->tcp_handle);
@@ -1163,6 +1173,16 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
 
   ctx->tcp_handle.data = ctx;
   ctx->connect_req.data = ctx;
+
+  /* The DNS fallback chain (jsrt_dns_build_addrs) parses addresses with
+   * service=NULL, so ai_addr carries port 0; getaddrinfo results may also
+   * arrive without a port when the caller passes a NULL service. Always
+   * stamp the real port before connecting. */
+  if (res->ai_family == AF_INET) {
+    ((struct sockaddr_in*)res->ai_addr)->sin_port = htons(ctx->connect_port);
+  } else if (res->ai_family == AF_INET6) {
+    ((struct sockaddr_in6*)res->ai_addr)->sin6_port = htons(ctx->connect_port);
+  }
 
   ret = uv_tcp_connect(&ctx->connect_req, &ctx->tcp_handle, (const struct sockaddr*)res->ai_addr, on_connect);
   if (ret != 0) {

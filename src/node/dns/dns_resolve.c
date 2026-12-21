@@ -162,6 +162,18 @@ void js_dns_resolve_get_server(char* out, size_t cap) {
 }
 
 /* ---- nameserver discovery ---- */
+/* Android: bionic does not read /etc/resolv.conf and the netd client library
+ * is unavailable to static binaries, so getaddrinfo can never resolve there.
+ * Prefer Alibaba/Tencent public resolvers (CN-optimal), then Google. */
+static const char* const PUBLIC_DNS[] = {
+    "223.5.5.5",      /* AliDNS primary */
+    "223.6.6.6",      /* AliDNS secondary */
+    "119.29.29.29",   /* DNSPod (Tencent) primary */
+    "119.28.28.28",   /* DNSPod (Tencent) secondary */
+    "8.8.8.8",        /* Google fallback */
+};
+#define PUBLIC_DNS_COUNT (int)(sizeof(PUBLIC_DNS) / sizeof(PUBLIC_DNS[0]))
+
 static int parse_resolv_conf(char* out, size_t outlen) {
 #ifdef _WIN32
   (void)out; (void)outlen;
@@ -211,8 +223,6 @@ static void dns_query_blocking(char* hostname, int qtype, DNSQueryResult* r) {
       if (p > 0 && p < 65536) ns_port = p;
       *colon = '\0';
     }
-  } else if (!parse_resolv_conf(ns, sizeof(ns))) {
-    strncpy(ns, "8.8.8.8", sizeof(ns) - 1);  // public fallback
   }
 
   unsigned char query[512];
@@ -230,41 +240,60 @@ static void dns_query_blocking(char* hostname, int qtype, DNSQueryResult* r) {
 #ifdef _WIN32
   WSADATA wsa; WSAStartup(MAKEWORD(2,2), &wsa);
 #endif
-  int fd = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (fd < 0) return;
-
-  struct sockaddr_in dest;
-  memset(&dest, 0, sizeof(dest));
-  dest.sin_family = AF_INET;
-  dest.sin_port = htons((unsigned short)ns_port);
-  inet_pton(AF_INET, ns, &dest.sin_addr);
-
-  struct timeval tv;
-  tv.tv_sec = 3; tv.tv_usec = 0;
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
-
-  if (sendto(fd, (const char*)query, (int)qpos, 0, (struct sockaddr*)&dest, sizeof(dest)) < 0) {
-    JSRT_CLOSE_SOCKET(fd);
-    return;
+  /* Candidate list: explicit dns.setServers/JSRT_DNS_SERVER first, then
+   * resolv.conf (POSIX), then the public resolvers (Ali/Tencent first). */
+  const char* candidates[8];
+  int ncand = 0;
+  char resolv_ns[64];
+  if (ns[0]) {
+    candidates[ncand++] = ns;
+  } else if (parse_resolv_conf(resolv_ns, sizeof(resolv_ns))) {
+    candidates[ncand++] = resolv_ns;
+  }
+  for (int i = 0; ncand < 8 && i < PUBLIC_DNS_COUNT; i++) {
+    candidates[ncand++] = PUBLIC_DNS[i];
   }
 
-  unsigned char resp[4096];
-  struct sockaddr_in from;
-  socklen_t fromlen = sizeof(from);
-  int got = recvfrom(fd, (char*)resp, sizeof(resp), 0, (struct sockaddr*)&from, &fromlen);
-  JSRT_CLOSE_SOCKET(fd);
-  if (got < 12) return;
+  for (int ci = 0; ci < ncand && r->error != 0; ci++) {
+    const char* server = candidates[ci];
+    txid = (unsigned short)(rand() & 0xffff);
+    query[0] = (unsigned char)(txid >> 8); query[1] = (unsigned char)txid;
+    int fd = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return;
 
-  unsigned short rtxid = rd16(resp);
-  int rcode = resp[3] & 0x0f;
-  if (rtxid != txid || rcode != 0) return;
+    struct sockaddr_in dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons((unsigned short)ns_port);
+    inet_pton(AF_INET, server, &dest.sin_addr);
 
-  r->buf = (unsigned char*)malloc((size_t)got);
-  if (!r->buf) return;
-  memcpy(r->buf, resp, (size_t)got);
-  r->buf_len = (size_t)got;
-  r->error = 0;
+    struct timeval tv;
+    tv.tv_sec = 2; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+
+    if (sendto(fd, (const char*)query, (int)qpos, 0, (struct sockaddr*)&dest, sizeof(dest)) < 0) {
+      JSRT_CLOSE_SOCKET(fd);
+      continue;
+    }
+
+    unsigned char resp[4096];
+    struct sockaddr_in from;
+    socklen_t fromlen = sizeof(from);
+    int got = recvfrom(fd, (char*)resp, sizeof(resp), 0, (struct sockaddr*)&from, &fromlen);
+    JSRT_CLOSE_SOCKET(fd);
+    if (got < 12) continue;
+
+    unsigned short rtxid = rd16(resp);
+    int rcode = resp[3] & 0x0f;
+    if (rtxid != txid || rcode != 0) continue;
+
+    r->buf = (unsigned char*)malloc((size_t)got);
+    if (!r->buf) return;
+    memcpy(r->buf, resp, (size_t)got);
+    r->buf_len = (size_t)got;
+    r->error = 0;
+  }
 }
 
 /* ---- uv work request ---- */
