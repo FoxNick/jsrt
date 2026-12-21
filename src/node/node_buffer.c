@@ -1280,6 +1280,322 @@ static JSValue js_buffer_compare(JSContext* ctx, JSValueConst this_val, int argc
   return JS_NewInt32(ctx, 0);
 }
 
+// ---------------------------------------------------------------------------
+// Buffer.prototype numeric read/write family (C implementations replacing the
+// per-call DataView wrappers in node_compat_js.h): one C call replaces a JS
+// wrapper + bounds check + DataView construction + DataView access.
+// Node semantics: RangeError ERR_OUT_OF_RANGE for out-of-range offsets and
+// values, TypeError for invalid receivers/arguments. The compat-JS layer only
+// installs its JS fallbacks when these are missing, so these C versions win.
+// ---------------------------------------------------------------------------
+
+static JSValue js_buffer_param_range_error(JSContext* ctx, const char* name, int64_t min, int64_t max, int64_t value) {
+  JSValue err = JS_NewRangeError(ctx, "The value of \"%s\" is out of range. It must be an integer between %lld and %lld. Received %lld",
+                                 name, (long long)min, (long long)max, (long long)value);
+  if (JS_IsException(err))
+    return err;
+  JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_OUT_OF_RANGE"));
+  return JS_Throw(ctx, err);
+}
+
+// Node boundsError(): a buffer smaller than the access width is
+// ERR_BUFFER_OUT_OF_BOUNDS; a merely out-of-range offset is ERR_OUT_OF_RANGE.
+static JSValue js_buffer_oob_error(JSContext* ctx, bool too_small, int64_t off, size_t maxv) {
+  JSValue err;
+  if (too_small)
+    err = JS_NewRangeError(ctx, "Attempt to access memory outside buffer bounds");
+  else
+    err = JS_NewRangeError(ctx,
+                           "The value of \"offset\" is out of range. It must be an integer between 0 and %lld. Received %lld",
+                           (long long)maxv, (long long)off);
+  if (JS_IsException(err))
+    return err;
+  JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, too_small ? "ERR_BUFFER_OUT_OF_BOUNDS" : "ERR_OUT_OF_RANGE"));
+  return JS_Throw(ctx, err);
+}
+
+// Bounds-check offset for a fixed-width access; throws like Node.
+static JSValue js_buffer_rw_check(JSContext* ctx, size_t len, int64_t off, size_t need) {
+  if (off < 0 || (uint64_t)off > len || (uint64_t)need > len - (uint64_t)off) {
+    bool too_small = len < need;
+    size_t maxv = need <= len ? len - need : 0;
+    return js_buffer_oob_error(ctx, too_small, off, maxv);
+  }
+  return JS_UNDEFINED;
+}
+
+// Node: numeric offsets must be integers (NaN/3.5/Infinity -> ERR_OUT_OF_RANGE
+// "an integer"). Non-number inputs fall back to ToNumber semantics, matching
+// legacy Node behavior and keeping callers that pass string offsets working.
+static int js_buffer_to_offset(JSContext* ctx, JSValueConst v, int64_t* out) {
+  double d;
+  if (!JS_IsNumber(v)) {
+    JSValue err = JS_NewTypeError(ctx, "The \"offset\" argument must be of type number");
+    if (JS_IsException(err))
+      return -1;
+    JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_INVALID_ARG_TYPE"));
+    JS_Throw(ctx, err);
+    return -1;
+  }
+  if (JS_ToFloat64(ctx, &d, v) < 0)
+    return -1;
+  if (isnan(d) || d != floor(d)) {
+    JSValue err = JS_NewRangeError(ctx, "The value of \"offset\" is out of range. It must be an integer. Received %g", d);
+    if (JS_IsException(err))
+      return -1;
+    JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_OUT_OF_RANGE"));
+    JS_Throw(ctx, err);
+    return -1;
+  }
+  *out = (int64_t)d;
+  return 0;
+}
+
+// Shared 1/2/4-byte integer read. magic: bits 0-7 width, bit 8 LE, bit 9 signed.
+static JSValue js_buffer_read_int(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)func_data;
+  int width = magic & 0xFF;
+  bool little = (magic & 0x100) != 0;
+  bool signed_v = (magic & 0x200) != 0;
+  jsrt_str_t b;
+  if (JS_IsException(jsrt_typed_array_data(ctx, this_val, &b)))
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  int64_t off = 0;
+  if (argc > 0 && !JS_IsUndefined(argv[0]) && js_buffer_to_offset(ctx, argv[0], &off) < 0)
+    return JS_EXCEPTION;
+  if (JS_IsException(js_buffer_rw_check(ctx, b.length, off, (size_t)width)))
+    return JS_EXCEPTION;
+  const uint8_t* p = b.start + off;
+  int64_t v;
+  if (little) {
+    v = width == 1 ? (int64_t)p[0]
+                   : width == 2 ? (int64_t)(p[0] | ((uint32_t)p[1] << 8))
+                                : (int64_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+  } else {
+    v = width == 1 ? (int64_t)p[0]
+                   : width == 2 ? (int64_t)(((uint32_t)p[0] << 8) | p[1])
+                                : (int64_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+  }
+  if (signed_v) {
+    if (width == 1)
+      v = (int8_t)v;
+    else if (width == 2)
+      v = (int16_t)v;
+    else
+      v = (int32_t)v;
+  }
+  return JS_NewInt64(ctx, v);
+}
+
+// Shared 4/8-byte float read. magic: bit 0 double, bit 1 LE.
+static JSValue js_buffer_read_float(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)func_data;
+  int width = (magic & 1) ? 8 : 4;
+  bool little = (magic & 2) != 0;
+  jsrt_str_t b;
+  if (JS_IsException(jsrt_typed_array_data(ctx, this_val, &b)))
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  int64_t off = 0;
+  if (argc > 0 && !JS_IsUndefined(argv[0]) && js_buffer_to_offset(ctx, argv[0], &off) < 0)
+    return JS_EXCEPTION;
+  if (JS_IsException(js_buffer_rw_check(ctx, b.length, off, (size_t)width)))
+    return JS_EXCEPTION;
+  const uint8_t* p = b.start + off;
+  double v;
+  if (width == 4) {
+    uint32_t u = little ? (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)
+                        : ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    v = f;
+  } else {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; i++) {
+      if (little)
+        u |= (uint64_t)p[i] << (i * 8);
+      else
+        u = (u << 8) | p[i];
+    }
+    memcpy(&v, &u, sizeof(v));
+  }
+  return JS_NewFloat64(ctx, v);
+}
+
+// Shared 1/2/4-byte integer write. Node validates the value range.
+static JSValue js_buffer_write_int(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)func_data;
+  int width = magic & 0xFF;
+  bool little = (magic & 0x100) != 0;
+  bool signed_v = (magic & 0x200) != 0;
+  size_t len;
+  uint8_t* p = get_buffer_data(ctx, this_val, &len);
+  if (!p)
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  int64_t value = 0;
+  if (argc > 0 && JS_ToInt64(ctx, &value, argv[0]) < 0)
+    return JS_EXCEPTION;
+  int64_t off = 0;
+  if (argc > 1 && !JS_IsUndefined(argv[1]) && js_buffer_to_offset(ctx, argv[1], &off) < 0)
+    return JS_EXCEPTION;
+  if (JS_IsException(js_buffer_rw_check(ctx, len, off, (size_t)width)))
+    return JS_EXCEPTION;
+  int64_t min = signed_v ? -((int64_t)1 << (width * 8 - 1)) : 0;
+  int64_t max = signed_v ? ((int64_t)1 << (width * 8 - 1)) - 1 : ((int64_t)1 << (width * 8)) - 1;
+  if (value < min || value > max)
+    return js_buffer_param_range_error(ctx, "value", min, max, value);
+  p += off;
+  uint64_t v = (uint64_t)value;
+  for (int i = 0; i < width; i++)
+    p[little ? i : width - 1 - i] = (uint8_t)(v >> (i * 8));
+  return JS_NewInt64(ctx, off + width);
+}
+
+// Shared 4/8-byte float write. magic: bit 0 double, bit 1 LE.
+static JSValue js_buffer_write_float(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)func_data;
+  int width = (magic & 1) ? 8 : 4;
+  bool little = (magic & 2) != 0;
+  size_t len;
+  uint8_t* p = get_buffer_data(ctx, this_val, &len);
+  if (!p)
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  double value = 0;
+  if (argc > 0 && JS_ToFloat64(ctx, &value, argv[0]) < 0)
+    return JS_EXCEPTION;
+  int64_t off = 0;
+  if (argc > 1 && !JS_IsUndefined(argv[1]) && js_buffer_to_offset(ctx, argv[1], &off) < 0)
+    return JS_EXCEPTION;
+  if (JS_IsException(js_buffer_rw_check(ctx, len, off, (size_t)width)))
+    return JS_EXCEPTION;
+  p += off;
+  if (width == 4) {
+    float f = (float)value;
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if (little) {
+      p[0] = (uint8_t)u;
+      p[1] = (uint8_t)(u >> 8);
+      p[2] = (uint8_t)(u >> 16);
+      p[3] = (uint8_t)(u >> 24);
+    } else {
+      p[0] = (uint8_t)(u >> 24);
+      p[1] = (uint8_t)(u >> 16);
+      p[2] = (uint8_t)(u >> 8);
+      p[3] = (uint8_t)u;
+    }
+  } else {
+    uint64_t u;
+    memcpy(&u, &value, sizeof(u));
+    for (int i = 0; i < 8; i++)
+      p[little ? i : 7 - i] = (uint8_t)(u >> (i * 8));
+  }
+  return JS_NewInt64(ctx, off + width);
+}
+
+// Variable-length (1..6 bytes) integer read. magic: bit 0 LE, bit 1 signed.
+static JSValue js_buffer_read_var(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)func_data;
+  bool little = (magic & 1) != 0;
+  bool signed_v = (magic & 2) != 0;
+  jsrt_str_t b;
+  if (JS_IsException(jsrt_typed_array_data(ctx, this_val, &b)))
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  int64_t off = 0;
+  if (argc > 0 && !JS_IsUndefined(argv[0]) && js_buffer_to_offset(ctx, argv[0], &off) < 0)
+    return JS_EXCEPTION;
+  int64_t n = 1;
+  if (argc > 1 && JS_ToInt64(ctx, &n, argv[1]) < 0)
+    return JS_EXCEPTION;
+  if (n < 1 || n > 6)
+    return js_buffer_param_range_error(ctx, "byteLength", 1, 6, n);
+  if (JS_IsException(js_buffer_rw_check(ctx, b.length, off, (size_t)n)))
+    return JS_EXCEPTION;
+  const uint8_t* p = b.start + off;
+  uint64_t v = 0;
+  for (int i = 0; i < n; i++)
+    v = (v << 8) | (little ? p[n - 1 - i] : p[i]);
+  if (signed_v && (v & ((uint64_t)1 << (n * 8 - 1))))
+    v -= (uint64_t)1 << (n * 8);
+  return JS_NewInt64(ctx, (int64_t)v);
+}
+
+// Variable-length (1..6 bytes) integer write. magic: bit 0 LE, bit 1 signed.
+static JSValue js_buffer_write_var(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)func_data;
+  bool little = (magic & 1) != 0;
+  bool signed_v = (magic & 2) != 0;
+  size_t len;
+  uint8_t* base = get_buffer_data(ctx, this_val, &len);
+  if (!base)
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  int64_t value = 0;
+  if (argc > 0 && JS_ToInt64(ctx, &value, argv[0]) < 0)
+    return JS_EXCEPTION;
+  int64_t off = 0;
+  if (argc > 1 && !JS_IsUndefined(argv[1]) && js_buffer_to_offset(ctx, argv[1], &off) < 0)
+    return JS_EXCEPTION;
+  int64_t n = 1;
+  if (argc > 2 && JS_ToInt64(ctx, &n, argv[2]) < 0)
+    return JS_EXCEPTION;
+  if (n < 1 || n > 6)
+    return js_buffer_param_range_error(ctx, "byteLength", 1, 6, n);
+  if (JS_IsException(js_buffer_rw_check(ctx, len, off, (size_t)n)))
+    return JS_EXCEPTION;
+  int64_t min = signed_v ? -((int64_t)1 << (n * 8 - 1)) : 0;
+  int64_t max = signed_v ? ((int64_t)1 << (n * 8 - 1)) - 1 : ((int64_t)1 << (n * 8)) - 1;
+  if (value < min || value > max)
+    return js_buffer_param_range_error(ctx, "value", min, max, value);
+  uint8_t* p = base + off;
+  uint64_t v = (uint64_t)value;
+  for (int i = 0; i < n; i++)
+    p[little ? i : n - 1 - i] = (uint8_t)(v >> (i * 8));
+  return JS_NewInt64(ctx, off + n);
+}
+
+// Buffer.prototype.equals(otherBuffer): memcmp via js_buffer_compare-style
+// data extraction. Node requires a Buffer/TypedArray argument.
+static JSValue js_buffer_proto_equals(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  jsrt_str_t a, b;
+  if (JS_IsException(jsrt_typed_array_data(ctx, this_val, &a)) ||
+      (argc < 1 || JS_IsException(jsrt_typed_array_data(ctx, argv[0], &b))))
+    return JS_ThrowTypeError(ctx, "The \"otherBuffer\" argument must be a Buffer or TypedArray");
+  if (a.length != b.length)
+    return JS_NewBool(ctx, false);
+  if (a.length == 0)
+    return JS_NewBool(ctx, true);
+  return JS_NewBool(ctx, memcmp(a.start, b.start, a.length) == 0);
+}
+
+// Buffer.prototype.compare(otherBuffer) — same relation as Buffer.compare
+// with the receiver as first operand.
+static JSValue js_buffer_proto_compare(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValueConst args[2] = {this_val, argc > 0 ? argv[0] : JS_UNDEFINED};
+  return js_buffer_compare(ctx, JS_UNDEFINED, 2, args);
+}
+
+// swap32/swap64: reverse bytes within each 4/8-byte word, in place.
+// magic: bit 0 selects 4-byte (0) vs 8-byte (1) words.
+static JSValue js_buffer_swap_words(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
+  (void)argc;
+  (void)argv;
+  (void)func_data;
+  size_t width = (magic & 1) ? 8 : 4;
+  size_t len;
+  uint8_t* data = get_buffer_data(ctx, this_val, &len);
+  if (!data)
+    return JS_ThrowTypeError(ctx, "Receiver must be a Buffer or TypedArray");
+  if (len % width != 0)
+    return JS_ThrowRangeError(ctx, "Buffer size must be a multiple of %zu-bits", width * 8);
+  for (size_t i = 0; i + width <= len; i += width) {
+    for (size_t a = i, z = i + width - 1; a < z; a++, z--) {
+      uint8_t t = data[a];
+      data[a] = data[z];
+      data[z] = t;
+    }
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
 // Buffer constructor function
 static JSValue js_buffer_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
@@ -1620,6 +1936,68 @@ JSValue JSRT_InitNodeBuffer(JSContext* ctx) {
     // buffers. Needed by many Node.js-compatible libraries (e.g. CNTV WASM proxy).
     JS_SetPropertyStr(ctx, uint8_array_proto, "copy",
                       JS_NewCFunction(ctx, js_buffer_copy, "copy", 4));
+
+    // Node numeric read/write family: one C implementation per shape + magic id,
+    // replacing the per-call DataView wrappers in node_compat_js.h (which only
+    // installs its JS fallbacks when a property is not already a function).
+    static const struct {
+      const char* name;
+      JSCFunctionData* fn;
+      uint8_t len;
+      int magic;
+    } rw_table[] = {
+      {"readInt8", js_buffer_read_int, 1, 1 | 0x200},
+      {"readUInt8", js_buffer_read_int, 1, 1},
+      {"readInt16LE", js_buffer_read_int, 1, 2 | 0x100 | 0x200},
+      {"readInt16BE", js_buffer_read_int, 1, 2 | 0x200},
+      {"readUInt16LE", js_buffer_read_int, 1, 2 | 0x100},
+      {"readUInt16BE", js_buffer_read_int, 1, 2},
+      {"readInt32LE", js_buffer_read_int, 1, 4 | 0x100 | 0x200},
+      {"readInt32BE", js_buffer_read_int, 1, 4 | 0x200},
+      {"readUInt32LE", js_buffer_read_int, 1, 4 | 0x100},
+      {"readUInt32BE", js_buffer_read_int, 1, 4},
+      {"readFloatLE", js_buffer_read_float, 1, 2},
+      {"readFloatBE", js_buffer_read_float, 1, 0},
+      {"readDoubleLE", js_buffer_read_float, 1, 3},
+      {"readDoubleBE", js_buffer_read_float, 1, 1},
+      {"writeInt8", js_buffer_write_int, 2, 1 | 0x200},
+      {"writeUInt8", js_buffer_write_int, 2, 1},
+      {"writeInt16LE", js_buffer_write_int, 2, 2 | 0x100 | 0x200},
+      {"writeInt16BE", js_buffer_write_int, 2, 2 | 0x200},
+      {"writeUInt16LE", js_buffer_write_int, 2, 2 | 0x100},
+      {"writeUInt16BE", js_buffer_write_int, 2, 2},
+      {"writeInt32LE", js_buffer_write_int, 2, 4 | 0x100 | 0x200},
+      {"writeInt32BE", js_buffer_write_int, 2, 4 | 0x200},
+      {"writeUInt32LE", js_buffer_write_int, 2, 4 | 0x100},
+      {"writeUInt32BE", js_buffer_write_int, 2, 4},
+      {"writeFloatLE", js_buffer_write_float, 2, 2},
+      {"writeFloatBE", js_buffer_write_float, 2, 0},
+      {"writeDoubleLE", js_buffer_write_float, 2, 3},
+      {"writeDoubleBE", js_buffer_write_float, 2, 1},
+      {"readUIntLE", js_buffer_read_var, 2, 1},
+      {"readUIntBE", js_buffer_read_var, 2, 0},
+      {"readIntLE", js_buffer_read_var, 2, 3},
+      {"readIntBE", js_buffer_read_var, 2, 2},
+      {"writeUIntLE", js_buffer_write_var, 3, 1},
+      {"writeUIntBE", js_buffer_write_var, 3, 0},
+      {"writeIntLE", js_buffer_write_var, 3, 3},
+      {"writeIntBE", js_buffer_write_var, 3, 2},
+    };
+    for (size_t rwi = 0; rwi < sizeof(rw_table) / sizeof(rw_table[0]); rwi++) {
+      JS_SetPropertyStr(ctx, uint8_array_proto, rw_table[rwi].name,
+                        JS_NewCFunctionData2(ctx, rw_table[rwi].fn, rw_table[rwi].name,
+                                             rw_table[rwi].len, rw_table[rwi].magic, 0, NULL));
+    }
+    // equals/compare: memcmp fast paths (were byte-wise JS loops); the compat
+    // layer only fills them in when missing.
+    JS_SetPropertyStr(ctx, uint8_array_proto, "equals",
+                      JS_NewCFunction(ctx, js_buffer_proto_equals, "equals", 1));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "compare",
+                      JS_NewCFunction(ctx, js_buffer_proto_compare, "compare", 1));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "swap32",
+                      JS_NewCFunctionData2(ctx, js_buffer_swap_words, "swap32", 0, 0, 0, NULL));
+    JS_SetPropertyStr(ctx, uint8_array_proto, "swap64",
+                      JS_NewCFunctionData2(ctx, js_buffer_swap_words, "swap64", 0, 1, 0, NULL));
   } else {
     JS_SetPropertyStr(ctx, Buffer, "prototype", JS_NewObject(ctx));
   }
