@@ -1014,7 +1014,7 @@ JSValue JSRT_InitNodeHttps(JSContext* ctx) {
       "        }\n"
       "        F(url, init).then(function(resp){\n"
       "          var h = {};\n"
-      "          if (resp.headers && resp.headers.forEach) resp.headers.forEach(function(v,k){ h[k]=v; });\n"
+      "          if (resp.headers && resp.headers.forEach) resp.headers.forEach(function(v,k){ if(k!=='content-encoding' && k!=='content-length') h[k]=v; });\n"
       "          var chunks = [];\n"
       "          var resListeners = {};\n"
       "          var reading = false;\n"

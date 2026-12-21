@@ -18,6 +18,28 @@ static JSValue js_stream_pipeline(JSContext* ctx, JSValueConst this_val, int arg
     return JS_ThrowTypeError(ctx, "pipeline() requires callback as last argument");
   }
 
+  /* Node supports both pipeline(a, b, cb) and pipeline([a, b], cb).
+   * axios' http adapter uses the array form for gzip/deflate decompression;
+   * flatten it so stream_count and the returned destination are correct. */
+  if (argc == 2 && JS_IsArray(ctx, argv[0])) {
+    JSValue arr = argv[0];
+    JSValue len_val = JS_GetPropertyStr(ctx, arr, "length");
+    uint32_t n = 0;
+    JS_ToUint32(ctx, &n, len_val);
+    JS_FreeValue(ctx, len_val);
+    if (n == 0) {
+      return JS_DupValue(ctx, callback);
+    }
+    JSValue* flat = (JSValue*)js_malloc(ctx, (n + 1) * sizeof(JSValue));
+    if (!flat) return JS_ThrowOutOfMemory(ctx);
+    for (uint32_t i = 0; i < n; i++) flat[i] = JS_GetPropertyUint32(ctx, arr, i);
+    flat[n] = callback;
+    JSValue result = js_stream_pipeline(ctx, this_val, n + 1, flat);
+    for (uint32_t i = 0; i < n; i++) JS_FreeValue(ctx, flat[i]);
+    js_free(ctx, flat);
+    return result;
+  }
+
   int stream_count = argc - 1;  // All arguments except callback are streams
 
   // For now, simplified implementation: pipe streams together
@@ -79,7 +101,11 @@ static JSValue js_stream_pipeline(JSContext* ctx, JSValueConst this_val, int arg
   JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 1, cb_args);
   JS_FreeValue(ctx, result);
 
-  return JS_UNDEFINED;
+  /* Node semantics: pipeline(...streams, cb) returns the last stream
+   * (destination). Callers such as axios' http adapter use that return value
+   * to attach 'data'/'end' listeners; returning undefined made them throw
+   * "cannot read property 'on' of undefined" on gzip-compressed responses. */
+  return JS_DupValue(ctx, last_stream);
 }
 
 // stream.finished(stream[, options], callback) - Node.js standard API
