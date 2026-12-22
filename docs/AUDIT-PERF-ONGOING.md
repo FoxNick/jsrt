@@ -1,0 +1,62 @@
+# jsrt 逐模块深入审计与性能优化（持续进行）
+
+> 铁律：严格 Node/WHATWG 标准 · 代码精简 · 无崩溃 · 无泄漏 · 运行稳定 · 按平台最优方案增强性能。
+> 新增铁律：每次审计都要模拟各种环境、各种用法和复杂混合代码，进行逐个方法反复压测。
+
+## 测量方法（重要）
+
+**必须用 `process.hrtime.bigint()`，不能用 `Date.now()` 做紧密循环计时**：
+在 proot/Android 环境里 `Date.now()` 每次调用都是 syscall，紧密循环里会把被测值抬高到 1000 倍（例如 `util.inspect` 被误测成 10ms，实际 10µs）。
+所有基线以 `bench_suite2.mjs`（hrtime 版）为准。
+
+压测框架（非共享目录 `data/local_workspaces/Jsrt/`）：
+- `bench_suite2.mjs` — 30 个高频 API 精确基线
+- `bench_mixed.mjs` — 复杂混合负载（Buffer/URL/path/inspect/JSON/events 交织）
+- `bench_inspect*.mjs` — inspect 隔离测量
+- `bench_global.mjs` — global 属性访问
+- `bench_clock.mjs` — 时钟开销校验
+
+## 基线快照（hrtime 精确，µs/call）
+
+| 方法 | glibc | Android静态 |
+|---|---:|---:|
+| Buffer.from(string) | 0.566 | (见 bench2_android_base.txt) |
+| Buffer.concat(2) | 0.735 | |
+| Buffer.indexOf | 0.246 | |
+| TextDecoder.decode | 1.044 | |
+| util.inspect(obj) | 10.679 | |
+| util.inspect(1) | 1.047 | |
+| URL.ctor | 4.040 | |
+| URL.href.reparse | 5.791 | |
+| path.join | 0.547 | |
+| path.relative | 0.612 | |
+| JSON.parse | 0.794 | |
+| structuredClone | 1.794 | |
+| process.memoryUsage | 1.475 | |
+
+混合负载（bench_mixed, 3000 iter）：glibc 43µs/iter、Android 43µs/iter，双环境一致。
+
+## 已排查结论
+
+1. `process.cwd()` ≈270µs：底层 `getcwd()` syscall 在此环境本身就是 276µs（C 微测试证实），非 jsrt 开销，Node 语义允许缓存但 path 模块已有按需优化；暂不改。
+2. `util.inspect` 10ms 是 `Date.now()` 测量假象，实际 10µs；`jsrt_cached_fn` 已缓存编译，工作正常。
+3. global 属性查找 0.1µs，非热点。
+4. Android 构建注释声称 ThinLTO 但实际 CFLAGS 未含 `-flto=thin`（仅外部预编译库有）——这是"平台最优方案"的候选优化点，待 A/B 评估。
+
+## 逐模块审计进度
+
+**Round 19 已完成**：测量方法论修正（hrtime）、6 个伪热点排除、TextDecoder ASCII 快路径（7× 实测收益，双环境部署）。详见 `ENGINE-MODULE-OPTIMIZATION-ROUND19.md`。
+
+待深入（按热点+频率排序）：
+- [ ] URL 模块（10.8k 行）— ParseURL 路径、编码、主机名校验（URL.ctor 4µs / reparse 5.8µs）
+- [ ] util（node_util.c）— inspect 嵌入式 JS（10µs，已排除正则/缓存微优化）
+- [ ] Buffer（node_buffer.c 2.1k）— concat/from（已排除 ascii 快路径，负收益）
+- [ ] fs（fs_promises.c 3.6k / fs_async_core.c 2.75k）
+- [ ] crypto（crypto_subtle.c 3.4k + 各子模块）
+- [ ] http/fetch（fetch.c 3k + parser.c 1.2k）
+- [ ] std/ffi.c（2.7k）、webassembly.c（1.9k）
+- [ ] module 系统（module_api.c 2.3k + loaders）
+- [ ] stream 系列
+- [x] 编译期优化（LTO 已评估，架构约束不可行）
+
+每轮：静态审计 → 针对性行为测试 → 多环境反复压测 → A/B 对比 → 只保留有实测收益的改动。

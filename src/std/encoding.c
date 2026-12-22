@@ -1117,6 +1117,22 @@ static JSValue JSRT_DecodeUTF8Chunk(JSContext* ctx, JSRT_TextDecoder* decoder,
   const uint8_t* end = combined + combined_len;
 
   while (p < end) {
+    // ASCII fast path: copy runs of 1-byte code points in one dbuf_put instead
+    // of one call per character. TextDecoder is a hot path for HTTP/streaming
+    // bodies which are overwhelmingly ASCII.
+    if (*p < 0x80) {
+      const uint8_t* run = p + 1;
+      while (run < end && *run < 0x80)
+        run++;
+      if (dbuf_put(&output, p, run - p)) {
+        dbuf_free(&output);
+        free(combined_buf);
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      p = run;
+      continue;
+    }
+
     const uint8_t* next;
     int c = validate_utf8_sequence(p, end - p, &next);
     if (c >= 0) {
