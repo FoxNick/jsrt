@@ -1,4 +1,5 @@
 #include "process_node.h"
+#include "process.h"
 #include <quickjs.h>
 #include <stdlib.h>
 
@@ -104,7 +105,11 @@ void jsrt_process_execute_next_tick(JSContext* ctx) {
   // Execute the callback
   JSValue result = JS_Call(ctx, entry.callback, JS_UNDEFINED, entry.argc, entry.args);
   if (JS_IsException(result)) {
-    js_std_dump_error(ctx);
+    // Node semantics: a throw in process.nextTick is an uncaught exception.
+    JSValue e = JS_GetException(ctx);
+    bool handled = jsrt_process_emit_uncaught_exception(ctx, e);
+    if (!handled) js_std_dump_error(ctx);
+    JS_FreeValue(ctx, e);
   }
   JS_FreeValue(ctx, result);
   JS_FreeValue(ctx, entry.callback);
