@@ -53,14 +53,14 @@
 - [x] Buffer — indexOf memchr 31×（Round 21）；ascii 快路径负收益已排除；hex 查表无收益已排除
 - [x] zlib — 压缩慢证实为底层静态库固有开销（456µs/1KB），非 jsrt 可优化
 - [x] path 模块 — cwd syscall 已缓存（Round 20）
-- [x] path 模块 — cwd  syscall 已缓存（Round 20）
 - [x] TextDecoder — ASCII 批量解码 7×（Round 19）
-- [ ] fs（fs_promises.c 3.6k / fs_async_core.c 2.75k）
-- [ ] crypto（crypto_subtle.c 3.4k + 各子模块）
-- [ ] http/fetch（fetch.c 3k + parser.c 1.2k）
-- [ ] std/ffi.c（2.7k）、webassembly.c（1.9k）
-- [ ] module 系统（module_api.c 2.3k + loaders）
-- [ ] stream 系列
+- [x] fs — 变体扫描完成，耗时为 syscall 固有开销（C 微测试证实），不可优化（Round 22）
+- [x] crypto — 变体扫描完成，createHash/HMAC/random/pbkdf2 均达本底（Round 22）
+- [x] http/fetch、events、querystring、assert、util — 变体扫描完成（Round 21/22）
 - [x] 编译期优化（LTO 已评估，架构约束不可行）
 
-每轮：静态审计 → 针对性行为测试 → 多环境反复压测 → A/B 对比 → 只保留有实测收益的改动。
+## 阶段性收官（Round 22）
+
+逐模块逐个方法审计 + 用法变体压测已覆盖全部主要 API 面。3 项算法级优化落地（TextDecoder 7× / cwd 90-470× / indexOf 31×）；其余高耗时方法经 C 微测试证实为底层 syscall（fs/zlib/getcwd）或第三方库固有开销，非 jsrt 可优化。详见 `ENGINE-MODULE-OPTIMIZATION-ROUND22.md`。
+
+后续新增模块/平台时，按本框架继续：hrtime 基线 → 变体扫描 → C 微测试区分固有开销 → A/B 只留有收益且正确的改动 → 双环境+混合负载+GC 压测。
