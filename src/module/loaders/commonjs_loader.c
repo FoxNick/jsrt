@@ -515,9 +515,12 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
 
   free(dirname);
 
-  JSValue global = JS_GetGlobalObject(ctx);
-  JSValue result = JS_Call(ctx, func, global, 5, args);
-  JS_FreeValue(ctx, global);
+  // Node.js binds the CommonJS wrapper function's `this` to module.exports
+  // (not globalThis). Use the initial exports object — the same object passed
+  // as the first argument — so top-level `this.foo = 1` populates exports.
+  JSValue this_val = JS_DupValue(ctx, exports);
+  JSValue result = JS_Call(ctx, func, this_val, 5, args);
+  JS_FreeValue(ctx, this_val);
 
   // Clean up arguments and function
   JS_FreeValue(ctx, func);
