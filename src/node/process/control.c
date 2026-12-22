@@ -24,7 +24,7 @@ JSValue js_process_exit(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     }
   } else {
     // No argument provided, use exitCode property if set
-    exit_code = jsrt_process_get_exit_code_internal();
+    exit_code = jsrt_process_get_exit_code_internal(ctx);
   }
 
   // Ensure exit code is in valid range (0-255 on most platforms)

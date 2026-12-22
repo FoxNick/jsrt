@@ -12,6 +12,14 @@
  * had lost nextTick/cwd/pid/emit). Teardown was broken too: freeing any
  * runtime ran the shared cleanup and wiped the other runtime's listeners.
  *
+ * Plain C scalars that must stay per-runtime live here too (exit_code): a
+ * worker writing process.exitCode changed what the MAIN thread's
+ * process.exit() passed to exit(), which is not Node behaviour.
+ *
+ * NOT here: process.title / process.execPath. Those are PROCESS-wide in Node
+ * (setting the title from a worker renames the whole process), so they stay
+ * process-global in properties.c behind a mutex.
+ *
  * The state is reached through JS_GetRuntimeOpaque(), so child contexts created
  * by node:vm (JS_NewContext on the same runtime) correctly share one state.
  */
@@ -55,9 +63,16 @@ typedef struct JSRTProcessSignal {
 /* IPC state is private to process_ipc.c. */
 typedef struct JSRTProcessIPC JSRTProcessIPC;
 
+/* process.exitCode is PER-RUNTIME: every worker gets its own process object,
+ * so a worker's exitCode must not change what the main thread's process.exit()
+ * uses (R36 made the rest of process state per-runtime; this was missed). */
 typedef struct JSRTProcessState {
   /* The process object of THIS runtime (JS_NULL until created). */
   JSValue module_obj;
+
+  /* properties.c */
+  int exit_code_set;
+  int32_t exit_code;
 
   /* events.c */
   JSRTProcessListener* listeners;
