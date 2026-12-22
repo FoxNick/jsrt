@@ -45,12 +45,14 @@
 
 ## 逐模块审计进度
 
-**Round 20 已完成**：cwd 缓存（平台最优方案，process.cwd ~388×、path.resolve 相对路径 ~90-470×，双环境+Nodecat 端到端验证）。详见 `ENGINE-MODULE-OPTIMIZATION-ROUND20.md`。
+**Round 21 已完成**：用法变体矩阵扫描；Buffer.indexOf memchr 快路径（31×，含边界修复）；zlib 压缩慢证实为底层库固有开销（排除）。详见 `ENGINE-MODULE-OPTIMIZATION-ROUND21.md`。
 
 待深入（按热点+频率排序）：
-- [ ] URL 模块（10.8k 行）— ParseURL 路径、编码、主机名校验（URL.ctor 4µs / reparse 5.8µs；strdup 空串占 7%，风险高暂缓）
+- [ ] URL 模块（10.8k 行）— ParseURL 路径、编码、主机名校验（相对 base 6.4µs；空串 strdup 占 0.29µs，风险高暂缓）
 - [ ] util（node_util.c）— inspect 嵌入式 JS（10µs；正则/缓存/闭包外提均已 A/B 排除）
-- [ ] Buffer（node_buffer.c 2.1k）— concat/from（ascii 快路径已排除，负收益）
+- [x] Buffer — indexOf memchr 31×（Round 21）；ascii 快路径负收益已排除；hex 查表无收益已排除
+- [x] zlib — 压缩慢证实为底层静态库固有开销（456µs/1KB），非 jsrt 可优化
+- [x] path 模块 — cwd syscall 已缓存（Round 20）
 - [x] path 模块 — cwd  syscall 已缓存（Round 20）
 - [x] TextDecoder — ASCII 批量解码 7×（Round 19）
 - [ ] fs（fs_promises.c 3.6k / fs_async_core.c 2.75k）

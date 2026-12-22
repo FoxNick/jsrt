@@ -996,9 +996,9 @@ static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int a
         if (buf_data[i - 1] == target) return JS_NewInt32(ctx, (int32_t)(i - 1));
       }
     } else {
-      for (size_t i = byte_offset; i < buf_size; i++) {
-        if (buf_data[i] == target) return JS_NewInt32(ctx, (int32_t)i);
-      }
+      const uint8_t* hit = (const uint8_t*)memchr(buf_data + byte_offset, target, buf_size - byte_offset);
+      if (hit) return JS_NewInt32(ctx, (int32_t)(hit - buf_data));
+      return JS_NewInt32(ctx, -1);
     }
     return JS_NewInt32(ctx, -1);
   }
@@ -1075,8 +1075,25 @@ static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int a
       }
     }
   } else {
-    for (size_t i = byte_offset; i + needle_len <= buf_size; i++) {
-      if (memcmp(buf_data + i, needle_data, needle_len) == 0) { result = (int32_t)i; break; }
+    // Fast skip: find candidate positions by the needle's first byte with
+    // memchr (SIMD-backed) before paying for a full memcmp at each position.
+    // For long buffers where the first byte is rare this turns O(n*needle_len)
+    // comparisons into O(n) byte scan plus a handful of memcmp.
+    uint8_t first = needle_data[0];
+    size_t pos = byte_offset;
+    if (needle_len > buf_size) {
+      // Needle longer than the whole buffer can never match; avoid the
+      // buf_size - needle_len underflow below.
+      if (needle_allocated) free(needle_data);
+      else if (JS_IsString(argv[0])) JS_FreeCString(ctx, (const char*)needle_data);
+      return JS_NewInt32(ctx, -1);
+    }
+    size_t limit = buf_size - needle_len;  // last valid start
+    while (pos <= limit) {
+      uint8_t* hit = (uint8_t*)memchr(buf_data + pos, first, limit - pos + 1);
+      if (!hit) break;
+      if (memcmp(hit, needle_data, needle_len) == 0) { result = (int32_t)(hit - buf_data); break; }
+      pos = (size_t)(hit - buf_data) + 1;
     }
   }
 
