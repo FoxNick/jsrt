@@ -166,21 +166,17 @@ JSValue js_event_emitter_emit(JSContext* ctx, JSValueConst this_val, int argc, J
           }
 
           if (JS_IsException(result)) {
-            // Node.js standard: emit 'error' event when listener throws
+            // Node semantics: a listener throw aborts emit immediately —
+            // remaining listeners must NOT run, and the exception propagates
+            // to the emit() caller. (Continuing here left collectors/data in
+            // an inconsistent state and silently swallowed the failure.)
             JSValue exception = JS_GetException(ctx);
-            JSValue error_args[2] = {JS_NewString(ctx, "error"), exception};
-
-            // Recursive call to emit error - but avoid infinite recursion
-            if (strcmp(event_name, "error") != 0) {
-              js_event_emitter_emit(ctx, this_val, 2, error_args);
-            }
-
-            JS_FreeValue(ctx, error_args[0]);
-            JS_FreeValue(ctx, exception);
-            JS_FreeValue(ctx, result);
-          } else {
-            JS_FreeValue(ctx, result);
+            JS_FreeValue(ctx, listener);
+            JS_FreeValue(ctx, events_obj);
+            JS_FreeCString(ctx, event_name);
+            return JS_Throw(ctx, exception);
           }
+          JS_FreeValue(ctx, result);
         }
         JS_FreeValue(ctx, listener);
       }
