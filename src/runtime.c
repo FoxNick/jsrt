@@ -27,6 +27,7 @@
 #include "node/node_modules.h"
 #include "node/process/process.h"
 #include "node/process/process_node.h"
+#include "node/process/process.h"
 #include "node/worker_threads.h"
 #include "runtime/node_compat_js.h"
 
@@ -149,6 +150,17 @@ static void jsrt_setup_error_stack_fix(JSRT_Runtime* rt) {
   JS_FreeValue(ctx, result);
 }
 
+// Promise rejection tracker: surfaces unhandled rejections to process-level
+// handlers (unhandledRejection / rejectionHandled), matching Node semantics.
+static void jsrt_promise_rejection_tracker(JSContext* ctx, JSValueConst promise,
+                                           JSValueConst reason, bool is_handled, void* opaque) {
+  (void)opaque;
+  if (is_handled) {
+    jsrt_process_emit_rejection_handled(ctx, promise);
+  } else {
+    jsrt_process_emit_unhandled_rejection(ctx, reason, promise);
+  }
+}
 JSRT_Runtime* JSRT_RuntimeNew() {
   JSRT_Runtime* rt = malloc(sizeof(JSRT_Runtime));
   if (rt == NULL) {
@@ -168,6 +180,7 @@ JSRT_Runtime* JSRT_RuntimeNew() {
     return NULL;
   }
   JS_SetRuntimeOpaque(rt->rt, rt);
+  JS_SetHostPromiseRejectionTracker(rt->rt, jsrt_promise_rejection_tracker, NULL);
   /* QuickJS-Turbo(NG): 让 JS_NewClassID 兼容层拿到真实 rt 分配 class_id */
   jsrt_compat_set_runtime(rt->rt);
   /* Process-wide refcounted SharedArrayBuffer allocator (cross-runtime/worker). */
@@ -877,9 +890,15 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
      * 必须用同一个 ctx 取异常并释放，否则取错 context 导致异常丢失/泄漏。 */
     JSContext* err_ctx = ctx1 ? ctx1 : rt->ctx;
     JSValue e = JS_GetException(err_ctx);
-    char* s = JSRT_RuntimeGetExceptionString(rt, e);
-    fprintf(stderr, "%s\n", s);
-    free(s);
+    // A throw from a microtask job is an uncaught exception in Node: give
+    // process.uncaughtException listeners a chance to handle it before the
+    // default print-and-abort path.
+    bool handled = jsrt_process_emit_uncaught_exception(err_ctx, e);
+    if (!handled) {
+      char* s = JSRT_RuntimeGetExceptionString(rt, e);
+      fprintf(stderr, "%s\n", s);
+      free(s);
+    }
     JS_FreeValue(err_ctx, e);
     return false;
   }

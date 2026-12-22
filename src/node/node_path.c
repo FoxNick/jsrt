@@ -184,6 +184,10 @@ static JSValue js_path_join(JSContext* ctx, JSValueConst this_val, int argc, JSV
   // Calculate total length needed
   size_t total_len = 0;
   for (int i = 0; i < argc; i++) {
+    // Node requires every path.join() argument to be a string.
+    if (!JS_IsString(argv[i])) {
+      return node_throw_error(ctx, NODE_ERR_INVALID_ARG_TYPE, "path.join argument must be a string");
+    }
     size_t len;
     const char* str = JS_ToCStringLen(ctx, &len, argv[i]);
     if (!str)
@@ -263,6 +267,11 @@ static JSValue js_path_resolve(JSContext* ctx, JSValueConst this_val, int argc, 
 
   // Process arguments from right to left
   for (int i = argc - 1; i >= 0 && !absolute; i--) {
+    // Node requires every path.resolve() argument to be a string.
+    if (!JS_IsString(argv[i])) {
+      free(resolved);
+      return node_throw_error(ctx, NODE_ERR_INVALID_ARG_TYPE, "path.resolve argument must be a string");
+    }
     const char* path = JS_ToCString(ctx, argv[i]);
     if (!path) { free(resolved); return JS_EXCEPTION; }
 

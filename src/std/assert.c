@@ -35,12 +35,25 @@ static void print_assertion_error(JSContext* ctx, const char* message, JSValueCo
 }
 
 // Enhanced function to create AssertionError with all Node.js properties
+// Cached AssertionError constructor (set by JSRT_CreateAssertModule). Using
+// the real constructor gives thrown assertions the correct prototype so
+// `err instanceof assert.AssertionError` works, matching Node.
+static __thread JSValue s_assertion_error_ctor = JS_UNDEFINED;
+
 static JSValue create_assertion_error(JSContext* ctx, const char* message, JSValueConst actual, JSValueConst expected,
                                       const char* operator, int generated_message) {
-  JSValue error = JS_NewError(ctx);
-  JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AssertionError"));
+  JSValue error;
+  if (JS_IsFunction(ctx, s_assertion_error_ctor)) {
+    JSValue msg = JS_NewString(ctx, message);
+    error = JS_CallConstructor(ctx, s_assertion_error_ctor, 1, &msg);
+    JS_FreeValue(ctx, msg);
+    if (JS_IsException(error)) return error;
+  } else {
+    error = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, error, "name", JS_NewString(ctx, "AssertionError"));
+    JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "ERR_ASSERTION"));
+  }
   JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, message));
-  JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "ERR_ASSERTION"));
 
   // Add actual and expected values if provided
   if (!JS_IsUndefined(actual)) {
@@ -1546,6 +1559,8 @@ JSValue JSRT_CreateAssertModule(JSContext* ctx) {
 
   // Export AssertionError on the assert module object
   JS_SetPropertyStr(ctx, assert_func, "AssertionError", AssertionError_ctor);
+  if (!JS_IsUndefined(s_assertion_error_ctor)) JS_FreeValue(ctx, s_assertion_error_ctor);
+  s_assertion_error_ctor = JS_DupValue(ctx, AssertionError_ctor);
 
   // assert.partialDeepStrictEqual(actual, expected[, message]) — Node 18+.
   // Assert expected is a deep subset of actual: recursively walk expected's own

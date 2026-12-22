@@ -6,6 +6,7 @@
 
 #include "../util/jsutils.h"
 #include "../util/macro.h"
+#include "../node/process/process.h"
 
 typedef struct JSRT_Timer {
   JSRT_Runtime* rt;
@@ -274,7 +275,12 @@ void jsrt_on_timer_callback(uv_timer_t* uv_timer) {
   JSValue ret = JS_Call(timer->rt->ctx, callback, this_val, argc, argv);
   if (JS_IsException(ret)) {
     JSValue e = JS_GetException(timer->rt->ctx);
-    JSRT_RuntimeAddExceptionValue(timer->rt, e);
+    // Node semantics: an exception thrown in a timer callback goes through
+    // process.uncaughtException when a listener exists. Only fall back to the
+    // deferred print-and-exit path when it was not handled.
+    bool handled = jsrt_process_emit_uncaught_exception(timer->rt->ctx, e);
+    if (!handled) JSRT_RuntimeAddExceptionValue(timer->rt, e);
+    else JSRT_RuntimeFreeValue(timer->rt, e);
   }
   JSRT_RuntimeFreeValue(timer->rt, ret);
 

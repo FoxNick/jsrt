@@ -330,13 +330,19 @@ bool jsrt_process_emit_unhandled_rejection(JSContext* ctx, JSValue reason, JSVal
   if (!handled) {
     // Default behavior: print warning
     fprintf(stderr, "(node) UnhandledPromiseRejectionWarning: ");
-    if (JS_IsError(ctx, reason)) {
-      js_std_dump_error(ctx);
+    // Print the rejection reason itself — there is no pending exception here,
+    // so js_std_dump_error() would print "[uninitialized]" instead of the message.
+    JSValue msg = JS_GetPropertyStr(ctx, reason, "message");
+    if (!JS_IsUndefined(msg) && !JS_IsException(msg)) {
+      const char* str = JS_ToCString(ctx, msg);
+      fprintf(stderr, "%s\n", str ? str : "Unknown error");
+      JS_FreeCString(ctx, str);
     } else {
       const char* str = JS_ToCString(ctx, reason);
       fprintf(stderr, "%s\n", str ? str : "Unknown error");
       JS_FreeCString(ctx, str);
     }
+    if (!JS_IsException(msg)) JS_FreeValue(ctx, msg);
   }
 
   return handled;
