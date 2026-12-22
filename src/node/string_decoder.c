@@ -863,20 +863,22 @@ JSValue JSRT_InitNodeStringDecoder(JSContext* ctx) {
   // inherit the methods even when bypassing the JS constructor.
   JS_SetClassProto(ctx, js_string_decoder_class_id, JS_DupValue(ctx, proto));
 
-  // CommonJS: require('string_decoder') returns { StringDecoder: ctor }
-  JSValue module_obj = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, module_obj, "StringDecoder", ctor);
-  return module_obj;
+
+  // Node.js: require('string_decoder') is the StringDecoder constructor itself,
+  // with a self-referential `.StringDecoder` property so both
+  // `new require('string_decoder')()` and
+  // `new require('string_decoder').StringDecoder()` work.
+  JS_SetPropertyStr(ctx, ctor, "StringDecoder", JS_DupValue(ctx, ctor));
+  return ctor;
 }
 
 // ES module initialization
 int js_node_string_decoder_init(JSContext* ctx, JSModuleDef* m) {
   JSValue decoder = JSRT_InitNodeStringDecoder(ctx);
 
-  JS_SetModuleExport(ctx, m, "StringDecoder", decoder);
-  // `decoder`'s reference was transferred to the "StringDecoder" export above,
-  // so dup before exporting again as the default export.
-  JS_SetModuleExport(ctx, m, "default", JS_DupValue(ctx, decoder));
+  JS_SetModuleExport(ctx, m, "StringDecoder", JS_DupValue(ctx, decoder));
+  // Node's ESM default export for a CJS module is module.exports (the ctor).
+  JS_SetModuleExport(ctx, m, "default", decoder);
 
   return 0;
 }

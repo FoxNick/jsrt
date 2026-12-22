@@ -136,6 +136,9 @@ void js_node_dh_init_class(JSRuntime* rt);
 // KeyObject API functions
 JSValue js_node_keyobject_from_cryptokey(JSContext* ctx, JSValue crypto_key);
 JSValue js_node_keyobject_from_cryptokey_wrapper(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+// Unwrap a Node KeyObject to its underlying WebCrypto CryptoKey.
+// Returns JS_UNDEFINED if `key` is not a KeyObject instance.
+JSValue js_node_keyobject_get_cryptokey(JSContext* ctx, JSValueConst key);
 void js_node_keyobject_init_class(JSRuntime* rt);
 JSValue js_crypto_create_secret_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

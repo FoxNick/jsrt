@@ -270,7 +270,7 @@ int jsrt_ssl_client_handshake(jsrt_ssl_client_t* client) {
   if (result == 1) {
     // Capture negotiated ALPN protocol for HTTP/2 clients.
     const unsigned char* alpn = NULL;
-    unsigned char alpn_len = 0;
+    unsigned int alpn_len = 0;
     SSL_get0_alpn_selected((SSL*)client->ssl, &alpn, &alpn_len);
     if (alpn && alpn_len > 0 && alpn_len < sizeof(client->alpn_selected)) {
       memcpy(client->alpn_selected, alpn, alpn_len);

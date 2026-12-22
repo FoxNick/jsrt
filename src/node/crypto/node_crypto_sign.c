@@ -45,13 +45,14 @@ static JSValue js_node_sign_update(JSContext* ctx, JSValueConst this_val, int ar
     return JS_ThrowTypeError(ctx, "sign.update() requires data argument");
   }
 
-  // Get data via unified extractor (Buffer / TypedArray / DataView / AB / SAB).
-  jsrt_str_t data_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
-    return JS_ThrowTypeError(ctx, "data must be a Buffer or TypedArray");
+  // Get data via unified extractor (String / Buffer / TypedArray / DataView / AB),
+  // matching hash.update()/hmac.update() semantics.
+  jsrt_bytes_t data_bytes;
+  if (jsrt_to_bytes(ctx, &data_bytes, argv[0]) != 0) {
+    return JS_ThrowTypeError(ctx, "data must be a Buffer, TypedArray, DataView, or string");
   }
-  const uint8_t* data = data_view.start;
-  size_t data_len = data_view.length;
+  const uint8_t* data = data_bytes.start;
+  size_t data_len = data_bytes.length;
 
   // Append to buffer
   size_t new_len = sign_ctx->buffer_len + data_len;
@@ -61,6 +62,7 @@ static JSValue js_node_sign_update(JSContext* ctx, JSValueConst this_val, int ar
       new_capacity = 1024;
     uint8_t* new_buffer = js_realloc(ctx, sign_ctx->buffer, new_capacity);
     if (!new_buffer) {
+      jsrt_bytes_free(ctx, &data_bytes);
       return JS_ThrowOutOfMemory(ctx);
     }
     sign_ctx->buffer = new_buffer;
@@ -69,6 +71,8 @@ static JSValue js_node_sign_update(JSContext* ctx, JSValueConst this_val, int ar
 
   memcpy(sign_ctx->buffer + sign_ctx->buffer_len, data, data_len);
   sign_ctx->buffer_len = new_len;
+
+  jsrt_bytes_free(ctx, &data_bytes);
 
   return JS_DupValue(ctx, this_val);
 }
@@ -90,9 +94,16 @@ static JSValue js_node_sign_sign(JSContext* ctx, JSValueConst this_val, int argc
 
   sign_ctx->finalized = true;
 
+  // Accept a Node KeyObject (from generateKeyPairSync etc.) or a raw CryptoKey.
+  JSValue crypto_key = js_node_keyobject_get_cryptokey(ctx, argv[0]);
+  if (JS_IsUndefined(crypto_key)) {
+    crypto_key = JS_DupValue(ctx, argv[0]);
+  }
+
   // Extract private key from CryptoKey object
-  JSValue key_data_val = JS_GetPropertyStr(ctx, argv[0], "__keyData");
+  JSValue key_data_val = JS_GetPropertyStr(ctx, crypto_key, "__keyData");
   if (JS_IsUndefined(key_data_val)) {
+    JS_FreeValue(ctx, crypto_key);
     JS_FreeValue(ctx, key_data_val);
     return JS_ThrowTypeError(ctx, "Invalid private key");
   }
@@ -105,7 +116,7 @@ static JSValue js_node_sign_sign(JSContext* ctx, JSValueConst this_val, int argc
   }
 
   // Get algorithm from key
-  JSValue alg_obj = JS_GetPropertyStr(ctx, argv[0], "algorithm");
+  JSValue alg_obj = JS_GetPropertyStr(ctx, crypto_key, "algorithm");
   JSValue alg_name = JS_GetPropertyStr(ctx, alg_obj, "name");
   const char* algorithm_name = JS_ToCString(ctx, alg_name);
   JS_FreeValue(ctx, alg_name);
@@ -283,13 +294,14 @@ static JSValue js_node_verify_update(JSContext* ctx, JSValueConst this_val, int 
     return JS_ThrowTypeError(ctx, "verify.update() requires data argument");
   }
 
-  // Get data via unified extractor (Buffer / TypedArray / DataView / AB / SAB).
-  jsrt_str_t data_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &data_view))) {
-    return JS_ThrowTypeError(ctx, "data must be a Buffer or TypedArray");
+  // Get data via unified extractor (String / Buffer / TypedArray / DataView / AB),
+  // matching hash.update()/hmac.update() semantics.
+  jsrt_bytes_t data_bytes;
+  if (jsrt_to_bytes(ctx, &data_bytes, argv[0]) != 0) {
+    return JS_ThrowTypeError(ctx, "data must be a Buffer, TypedArray, DataView, or string");
   }
-  const uint8_t* data = data_view.start;
-  size_t data_len = data_view.length;
+  const uint8_t* data = data_bytes.start;
+  size_t data_len = data_bytes.length;
 
   // Append to buffer
   size_t new_len = verify_ctx->buffer_len + data_len;
@@ -299,6 +311,7 @@ static JSValue js_node_verify_update(JSContext* ctx, JSValueConst this_val, int 
       new_capacity = 1024;
     uint8_t* new_buffer = js_realloc(ctx, verify_ctx->buffer, new_capacity);
     if (!new_buffer) {
+      jsrt_bytes_free(ctx, &data_bytes);
       return JS_ThrowOutOfMemory(ctx);
     }
     verify_ctx->buffer = new_buffer;
@@ -308,7 +321,62 @@ static JSValue js_node_verify_update(JSContext* ctx, JSValueConst this_val, int 
   memcpy(verify_ctx->buffer + verify_ctx->buffer_len, data, data_len);
   verify_ctx->buffer_len = new_len;
 
+  jsrt_bytes_free(ctx, &data_bytes);
+
   return JS_DupValue(ctx, this_val);
+}
+
+// Decode a hex or base64 string into bytes (malloc'd; caller frees with free()).
+// Used by Verify.verify() to honor the signatureEncoding argument.
+static uint8_t* js_node_sign_decode_sig(const char* enc, const char* input, size_t input_len,
+                                        size_t* out_len) {
+  if (enc && (strcmp(enc, "hex") == 0)) {
+    if (input_len % 2 != 0)
+      return NULL;
+    uint8_t* out = (uint8_t*)malloc(input_len / 2 + 1);
+    if (!out)
+      return NULL;
+    for (size_t i = 0; i < input_len / 2; i++) {
+      unsigned hi, lo;
+      if (sscanf(input + i * 2, "%2x", &hi) != 1) {
+        free(out);
+        return NULL;
+      }
+      out[i] = (uint8_t)hi;
+      (void)lo;
+    }
+    *out_len = input_len / 2;
+    return out;
+  }
+  // base64 (default per Node when a string signature is given)
+  static const int8_t tbl[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+  };
+  uint8_t* out = (uint8_t*)malloc(input_len * 3 / 4 + 4);
+  if (!out)
+    return NULL;
+  size_t oi = 0;
+  int acc = 0, bits = 0;
+  for (size_t i = 0; i < input_len; i++) {
+    int8_t v = tbl[(unsigned char)input[i]];
+    if (v < 0)
+      continue;  // skip whitespace / padding
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[oi++] = (uint8_t)((acc >> bits) & 0xFF);
+    }
+  }
+  if (oi == 0) {
+    free(out);
+    return NULL;
+  }
+  *out_len = oi;
+  return out;
 }
 
 // Verify.verify(publicKey, signature, [signatureEncoding])
@@ -328,9 +396,16 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
 
   verify_ctx->finalized = true;
 
+  // Accept a Node KeyObject (from generateKeyPairSync etc.) or a raw CryptoKey.
+  JSValue crypto_key = js_node_keyobject_get_cryptokey(ctx, argv[0]);
+  if (JS_IsUndefined(crypto_key)) {
+    crypto_key = JS_DupValue(ctx, argv[0]);
+  }
+
   // Extract public key from CryptoKey object
-  JSValue key_data_val = JS_GetPropertyStr(ctx, argv[0], "__keyData");
+  JSValue key_data_val = JS_GetPropertyStr(ctx, crypto_key, "__keyData");
   if (JS_IsUndefined(key_data_val)) {
+    JS_FreeValue(ctx, crypto_key);
     JS_FreeValue(ctx, key_data_val);
     return JS_ThrowTypeError(ctx, "Invalid public key");
   }
@@ -342,17 +417,41 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
     return JS_ThrowTypeError(ctx, "Invalid public key data");
   }
 
-  // Get signature data via unified extractor.
+  // Get signature data: Buffer/TypedArray, or a string with signatureEncoding
+  // (hex/base64 per Node's Verify.verify(publicKey, signature, [encoding])).
   jsrt_str_t sig_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &sig_view))) {
+  uint8_t* sig_decoded = NULL;
+  size_t sig_len = 0;
+  const uint8_t* sig_data;
+  if (JS_IsString(argv[1])) {
+    const char* sig_str = JS_ToCString(ctx, argv[1]);
+    if (!sig_str) {
+      JS_FreeValue(ctx, key_data_val);
+      return JS_EXCEPTION;
+    }
+    const char* enc = NULL;
+    if (argc > 2 && JS_IsString(argv[2])) {
+      enc = JS_ToCString(ctx, argv[2]);
+    }
+    sig_decoded = js_node_sign_decode_sig(enc, sig_str, strlen(sig_str), &sig_len);
+    if (enc)
+      JS_FreeCString(ctx, enc);
+    JS_FreeCString(ctx, sig_str);
+    if (!sig_decoded) {
+      JS_FreeValue(ctx, key_data_val);
+      return JS_ThrowTypeError(ctx, "invalid signature encoding");
+    }
+    sig_data = sig_decoded;
+  } else if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &sig_view))) {
     JS_FreeValue(ctx, key_data_val);
-    return JS_ThrowTypeError(ctx, "signature must be a Buffer or TypedArray");
+    return JS_ThrowTypeError(ctx, "signature must be a Buffer, TypedArray, or string");
+  } else {
+    sig_len = sig_view.length;
+    sig_data = sig_view.start;
   }
-  const uint8_t* sig_data = sig_view.start;
-  size_t sig_len = sig_view.length;
 
   // Get algorithm from key
-  JSValue alg_obj = JS_GetPropertyStr(ctx, argv[0], "algorithm");
+  JSValue alg_obj = JS_GetPropertyStr(ctx, crypto_key, "algorithm");
   JSValue alg_name = JS_GetPropertyStr(ctx, alg_obj, "name");
   const char* algorithm_name = JS_ToCString(ctx, alg_name);
   JS_FreeValue(ctx, alg_name);
@@ -367,6 +466,7 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
     if (!pkey) {
       JS_FreeCString(ctx, algorithm_name);
       JS_FreeValue(ctx, key_data_val);
+      free(sig_decoded);
       return JS_ThrowInternalError(ctx, "Failed to load RSA public key");
     }
 
@@ -386,6 +486,7 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
     if (!pkey) {
       JS_FreeCString(ctx, algorithm_name);
       JS_FreeValue(ctx, key_data_val);
+      free(sig_decoded);
       return JS_ThrowInternalError(ctx, "Failed to load EC public key");
     }
 
@@ -404,6 +505,7 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
     if (JS_IsException(verify_result)) {
       JS_FreeCString(ctx, algorithm_name);
       JS_FreeValue(ctx, key_data_val);
+      free(sig_decoded);
       return verify_result;
     }
 
@@ -413,11 +515,13 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
   } else {
     JS_FreeCString(ctx, algorithm_name);
     JS_FreeValue(ctx, key_data_val);
+    free(sig_decoded);
     return JS_ThrowTypeError(ctx, "Unsupported key type");
   }
 
   JS_FreeCString(ctx, algorithm_name);
   JS_FreeValue(ctx, key_data_val);
+  free(sig_decoded);
 
   return JS_NewBool(ctx, verification_result);
 }
@@ -431,6 +535,8 @@ static int parse_sign_algorithm(const char* algorithm, jsrt_rsa_algorithm_t* rsa
                                 jsrt_rsa_hash_algorithm_t* hash_alg) {
   // Node.js sign algorithms: RSA-SHA256, RSA-SHA384, RSA-SHA512, RSA-PSS, etc.
   // ECDSA: ecdsa-with-SHA256, ecdsa-with-SHA384, ecdsa-with-SHA512
+  // Plain hash names ("SHA256", "sha512", "sha1") are the canonical Node form
+  // for createSign()/createVerify() and mean RSA PKCS#1 v1.5 with that digest.
 
   if (strstr(algorithm, "RSA-PSS") != NULL) {
     *rsa_alg = JSRT_RSA_PSS;
@@ -438,6 +544,12 @@ static int parse_sign_algorithm(const char* algorithm, jsrt_rsa_algorithm_t* rsa
     *rsa_alg = JSRT_RSASSA_PKCS1_V1_5;
   } else if (strstr(algorithm, "ecdsa") != NULL || strstr(algorithm, "ECDSA") != NULL) {
     *rsa_alg = JSRT_RSASSA_PKCS1_V1_5;  // Use same enum for simplicity
+  } else if (strstr(algorithm, "SHA1") != NULL || strstr(algorithm, "sha1") != NULL ||
+             strstr(algorithm, "SHA256") != NULL || strstr(algorithm, "sha256") != NULL ||
+             strstr(algorithm, "SHA384") != NULL || strstr(algorithm, "sha384") != NULL ||
+             strstr(algorithm, "SHA512") != NULL || strstr(algorithm, "sha512") != NULL) {
+    // Plain digest name: RSA PKCS#1 v1.5 with the digest below.
+    *rsa_alg = JSRT_RSASSA_PKCS1_V1_5;
   } else {
     return -1;  // Unknown algorithm
   }

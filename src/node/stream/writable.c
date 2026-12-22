@@ -430,6 +430,23 @@ JSValue js_writable_end(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     process_write_callbacks(ctx, stream, JS_UNDEFINED);
   }
 
+  // Invoke the user-provided _flush(callback) if present. This is the Transform
+  // contract for emitting trailing transformed data before the readable side
+  // ends (e.g. zlib deflate trailer); _final below is the Writable contract.
+  JSValue flush_fn = JS_GetPropertyStr(ctx, this_val, "_flush");
+  if (JS_IsFunction(ctx, flush_fn)) {
+    JSValue flush_cb = JS_NewCFunction(ctx, js_writable_noop_callback, "callback", 0);
+    JSValue flush_result = JS_Call(ctx, flush_fn, this_val, 1, &flush_cb);
+    JS_FreeValue(ctx, flush_cb);
+    if (JS_IsException(flush_result)) {
+      JS_FreeValue(ctx, flush_fn);
+      JS_FreeValue(ctx, flush_result);
+      return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, flush_result);
+  }
+  JS_FreeValue(ctx, flush_fn);
+
   // Invoke the user-provided _final(callback) if present. This is the Writable
   // contract for performing any remaining sink work (e.g. flushing trailing
   // bytes) before the stream transitions to the finished state.

@@ -82,24 +82,19 @@ static JSValue js_stream_pipeline(JSContext* ctx, JSValueConst this_val, int arg
     JS_FreeValue(ctx, on_method);
   }
 
-  // Listen for 'finish' on the last stream (destination)
+  // Listen for 'finish' on the last stream (destination). Node's pipeline
+  // invokes its callback only after the destination finishes (or errors),
+  // never eagerly on setup.
   JSValue last_stream = argv[stream_count - 1];
   JSValue on_method = JS_GetPropertyStr(ctx, last_stream, "on");
   if (JS_IsFunction(ctx, on_method)) {
-    // Create finish handler that calls callback with no error
     JSValue finish_str = JS_NewString(ctx, "finish");
-
-    // Create a wrapper function that calls callback()
-    // For now, simplified: just call callback immediately after piping completes
-    // In a real implementation, we'd wait for the 'finish' event
+    JSValue handler_args[] = {finish_str, callback};
+    JSValue result = JS_Call(ctx, on_method, last_stream, 2, handler_args);
+    JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, finish_str);
   }
   JS_FreeValue(ctx, on_method);
-
-  // Call callback with no error (simplified - should wait for actual completion)
-  JSValue cb_args[] = {JS_NULL};
-  JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 1, cb_args);
-  JS_FreeValue(ctx, result);
 
   /* Node semantics: pipeline(...streams, cb) returns the last stream
    * (destination). Callers such as axios' http adapter use that return value
@@ -487,6 +482,10 @@ void js_stream_init_utilities(JSContext* ctx, JSValue stream_module) {
       "        self.once('error', reject);\n"
       "      });\n"
       "    };\n"
+      "    // Node's Readable implements Symbol.asyncIterator for `for await`.\n"
+      "    if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) {\n"
+      "      try { RP[Symbol.asyncIterator] = RP.iterator; } catch (e) {}\n"
+      "    }\n"
       "  }\n"
       "  return m;\n"
       "})\n";

@@ -116,6 +116,33 @@ static JSValue zlib_stream_process(JSContext* ctx, ZlibStreamData* zstream, cons
   return JS_UNDEFINED;
 }
 
+// Create a Buffer chunk (Uint8Array with .length) for the readable side.
+// Node's zlib streams emit Buffer chunks; plain ArrayBuffer has no .length
+// and breaks downstream consumers (pipe / pipeline / axios).
+static JSValue zlib_make_chunk(JSContext* ctx, const uint8_t* data, size_t len) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue buf_ctor = JS_GetPropertyStr(ctx, global, "Buffer");
+  JSValue chunk = JS_UNDEFINED;
+  if (JS_IsFunction(ctx, buf_ctor)) {
+    JSValue fn = JS_GetPropertyStr(ctx, buf_ctor, "from");
+    if (JS_IsFunction(ctx, fn)) {
+      JSValue ab = JS_NewArrayBufferCopy(ctx, data, len);
+      chunk = JS_Call(ctx, fn, buf_ctor, 1, &ab);
+      JS_FreeValue(ctx, ab);
+      if (JS_IsException(chunk)) {
+        js_std_dump_error(ctx);
+        chunk = JS_UNDEFINED;
+      }
+    }
+    JS_FreeValue(ctx, fn);
+  }
+  JS_FreeValue(ctx, buf_ctor);
+  JS_FreeValue(ctx, global);
+  if (JS_IsUndefined(chunk))
+    chunk = JS_NewUint8ArrayCopy(ctx, data, len);
+  return chunk;
+}
+
 // _transform implementation for zlib streams
 static JSValue zlib_stream_transform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 3) {
@@ -132,13 +159,11 @@ static JSValue zlib_stream_transform(JSContext* ctx, JSValueConst this_val, int 
   // JSValue encoding = argv[1];  // Unused
   JSValue callback = argv[2];
 
-  // Get input data (TypedArray / DataView / ArrayBuffer). jsrt_typed_array_data
-  // honours byteOffset so subarray chunks compress correctly (the previous
-  // JS_GetTypedArrayBuffer(... NULL, NULL, NULL) lookup ignored byteOffset).
-  const uint8_t* input;
-  size_t input_len;
-  jsrt_str_t chunk_data;
-  if (JS_IsException(jsrt_typed_array_data(ctx, chunk, &chunk_data))) {
+  // Get input data (String / TypedArray / DataView / ArrayBuffer). jsrt_to_bytes
+  // honours byteOffset for TypedArray/DataView and handles string chunks as utf8,
+  // matching Node's zlib stream write() semantics.
+  jsrt_bytes_t chunk_data;
+  if (jsrt_to_bytes(ctx, &chunk_data, chunk) != 0) {
     JSValue args[] = {JS_NewString(ctx, "Invalid chunk type")};
     JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 1, args);
     if (JS_IsException(result)) {
@@ -147,8 +172,8 @@ static JSValue zlib_stream_transform(JSContext* ctx, JSValueConst this_val, int 
     JS_FreeValue(ctx, args[0]);
     return result;
   }
-  input = chunk_data.start;
-  input_len = chunk_data.length;
+  const uint8_t* input = chunk_data.start;
+  size_t input_len = chunk_data.length;
 
   // Process chunk through zlib
   uint8_t* output;
@@ -162,12 +187,13 @@ static JSValue zlib_stream_transform(JSContext* ctx, JSValueConst this_val, int 
       js_std_dump_error(ctx);
     }
     JS_FreeValue(ctx, err);
+    jsrt_bytes_free(ctx, &chunk_data);
     return result;
   }
 
   // Push output to readable side if any
   if (output_len > 0) {
-    JSValue output_buf = JS_NewArrayBufferCopy(ctx, output, output_len);
+    JSValue output_buf = zlib_make_chunk(ctx, output, output_len);
     zlib_buffer_release(output, output_len);
 
     JSValue push_fn = JS_GetPropertyStr(ctx, this_val, "push");
@@ -184,6 +210,8 @@ static JSValue zlib_stream_transform(JSContext* ctx, JSValueConst this_val, int 
   } else {
     zlib_buffer_release(output, output_len);
   }
+
+  jsrt_bytes_free(ctx, &chunk_data);
 
   // Call callback to signal completion
   JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 0, NULL);
@@ -223,7 +251,7 @@ static JSValue zlib_stream_flush(JSContext* ctx, JSValueConst this_val, int argc
 
   // Push final output
   if (output_len > 0) {
-    JSValue output_buf = JS_NewArrayBufferCopy(ctx, output, output_len);
+    JSValue output_buf = zlib_make_chunk(ctx, output, output_len);
     zlib_buffer_release(output, output_len);
 
     JSValue push_fn = JS_GetPropertyStr(ctx, this_val, "push");

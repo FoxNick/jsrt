@@ -192,6 +192,12 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
 
   // For intervals, ensure repeat interval is at least 1ms (0 means no repeat in libuv)
   uint64_t repeat_interval = is_interval ? (timer->timeout > 0 ? timer->timeout : 1) : 0;
+  // uv_timer_start bases the deadline on loop->time, which libuv only refreshes
+  // at the start of uv_run(). Without an explicit update here, a timer created
+  // after a long stretch of JS execution (or between loop iterations) can fire
+  // almost immediately. Node's getLibuvNow() refreshes the cached time on every
+  // read, so mirror that behaviour before computing the deadline.
+  uv_update_time(rt->uv_loop);
   int status = uv_timer_start(&timer->uv_timer, jsrt_on_timer_callback, timer->timeout, repeat_interval);
   if (status != 0) {
     // uv_timer_start failed: the handle was init'd but never started and was

@@ -559,14 +559,14 @@ int jsrt_crypto_rsa_extract_public_key_data(void* public_key, uint8_t** key_data
 
   *key_data = malloc(der_length);
   if (!*key_data) {
-    free(der_data);
+    jsrt_static_openssl_free(der_data);
     JSRT_Debug("JSRT_Crypto_RSA: Failed to allocate key data buffer");
     return -1;
   }
 
   memcpy(*key_data, der_data, der_length);
   *key_data_length = der_length;
-  free(der_data);
+  jsrt_static_openssl_free(der_data);
 
   JSRT_Debug("JSRT_Crypto_RSA: Successfully extracted public key data (%zu bytes)", *key_data_length);
   return 0;
@@ -589,14 +589,14 @@ int jsrt_crypto_rsa_extract_private_key_data(void* private_key, uint8_t** key_da
 
   *key_data = malloc(der_length);
   if (!*key_data) {
-    free(der_data);
+    jsrt_static_openssl_free(der_data);
     JSRT_Debug("JSRT_Crypto_RSA: Failed to allocate key data buffer");
     return -1;
   }
 
   memcpy(*key_data, der_data, der_length);
   *key_data_length = der_length;
-  free(der_data);
+  jsrt_static_openssl_free(der_data);
 
   JSRT_Debug("JSRT_Crypto_RSA: Successfully extracted private key data (%zu bytes)", *key_data_length);
   return 0;

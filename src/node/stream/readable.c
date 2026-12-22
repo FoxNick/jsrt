@@ -1,4 +1,5 @@
 #include <string.h>
+#include <quickjs-libc.h>
 #include "../../util/debug.h"
 #include "../../util/jsutils.h"
 #include "stream_internal.h"
@@ -417,25 +418,32 @@ JSValue js_readable_pipe(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   // Note: End forwarding is handled directly in C when 'end' is emitted
   // (see stream_end_pipes calls in push(null) and resume paths)
 
-  // Start flowing by calling resume() which will call _read()
-  if (!src->flowing) {
+  // Start flowing on nextTick so callers (e.g. stream/promises.pipeline)
+  // can attach 'end'/'finish' listeners before buffered data and EOF are
+  // emitted. Node.js always schedules flowing mode asynchronously.
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue proc = JS_GetPropertyStr(ctx, global, "process");
+  JS_FreeValue(ctx, global);
+  JSValue next_tick = JS_GetPropertyStr(ctx, proc, "nextTick");
+  JS_FreeValue(ctx, proc);
+  if (JS_IsFunction(ctx, next_tick)) {
+    JSValue resume_fn = JS_NewCFunction(ctx, js_stream_deferred_resume, "resume", 0);
+    JSValue stream_ref = JS_DupValue(ctx, this_val);
+    JSValue cb_args[2] = {resume_fn, stream_ref};
+    JSValue tick_ret = JS_Call(ctx, next_tick, JS_UNDEFINED, 2, cb_args);
+    if (JS_IsException(tick_ret))
+      js_std_dump_error(ctx);
+    JS_FreeValue(ctx, tick_ret);
+    // Ownership of cb_args[0] and cb_args[1] transferred to nextTick's queue.
+  } else {
     JSValue resume_method = JS_GetPropertyStr(ctx, this_val, "resume");
     if (JS_IsFunction(ctx, resume_method)) {
       JSValue ret = JS_Call(ctx, resume_method, this_val, 0, NULL);
       JS_FreeValue(ctx, ret);
     }
     JS_FreeValue(ctx, resume_method);
-  } else {
-    // Already flowing but might need another _read() call
-    JSValue _read_method = JS_GetPropertyStr(ctx, this_val, "_read");
-    if (JS_IsFunction(ctx, _read_method)) {
-      JSValue size_arg = JS_NewInt32(ctx, src->options.highWaterMark);
-      JSValue ret = JS_Call(ctx, _read_method, this_val, 1, &size_arg);
-      JS_FreeValue(ctx, ret);
-      JS_FreeValue(ctx, size_arg);
-    }
-    JS_FreeValue(ctx, _read_method);
   }
+  JS_FreeValue(ctx, next_tick);
 
   return JS_DupValue(ctx, dest);  // Return destination for chaining
 }

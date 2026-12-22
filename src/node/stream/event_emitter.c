@@ -1,4 +1,5 @@
 #include <string.h>
+#include <quickjs-libc.h>
 #include "../../util/debug.h"
 #include "stream_internal.h"
 
@@ -200,6 +201,22 @@ static JSValue js_stream_ensure_emitter(JSContext* ctx, JSValueConst this_val) {
 }
 
 // Wrapper methods for EventEmitter on streams
+// Deferred resume callback invoked via process.nextTick from js_stream_on.
+JSValue js_stream_deferred_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  if (argc < 1 || !JS_IsObject(argv[0]))
+    return JS_UNDEFINED;
+  JSValue resume_method = JS_GetPropertyStr(ctx, argv[0], "resume");
+  if (JS_IsFunction(ctx, resume_method)) {
+    JSValue ret = JS_Call(ctx, resume_method, argv[0], 0, NULL);
+    if (JS_IsException(ret))
+      js_std_dump_error(ctx);
+    JS_FreeValue(ctx, ret);
+  }
+  JS_FreeValue(ctx, resume_method);
+  return JS_UNDEFINED;
+}
+
 JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue emitter = js_stream_ensure_emitter(ctx, this_val);
   if (JS_IsException(emitter) || JS_IsUndefined(emitter)) {
@@ -212,18 +229,31 @@ JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueCon
   JS_FreeValue(ctx, on_method);
   JS_FreeValue(ctx, emitter);
 
-  // If listening for 'data', auto-resume the stream (Node.js flowing mode)
+  // If listening for 'data', auto-resume the stream (Node.js flowing mode).
+  // Defer to process.nextTick so listeners registered immediately after on('data')
+  // (e.g. on('end')) are in place before buffered data / EOF are emitted.
   if (!JS_IsException(result) && argc >= 1 && JS_IsString(argv[0])) {
     const char* event_name = JS_ToCString(ctx, argv[0]);
     if (event_name && strcmp(event_name, "data") == 0) {
       JS_FreeCString(ctx, event_name);
-      // Check if this is a readable stream and resume it
-      JSValue resume_method = JS_GetPropertyStr(ctx, this_val, "resume");
-      if (JS_IsFunction(ctx, resume_method)) {
-        JSValue resume_ret = JS_Call(ctx, resume_method, this_val, 0, NULL);
-        JS_FreeValue(ctx, resume_ret);
+      JSValue global = JS_GetGlobalObject(ctx);
+      JSValue proc = JS_GetPropertyStr(ctx, global, "process");
+      JS_FreeValue(ctx, global);
+      JSValue next_tick = JS_GetPropertyStr(ctx, proc, "nextTick");
+      JS_FreeValue(ctx, proc);
+      if (JS_IsFunction(ctx, next_tick)) {
+        JSValue resume_fn = JS_NewCFunction(ctx, js_stream_deferred_resume, "resume", 0);
+        JSValue stream_ref = JS_DupValue(ctx, this_val);
+        JSValue cb_args[2] = {resume_fn, stream_ref};
+        JSValue tick_ret = JS_Call(ctx, next_tick, JS_UNDEFINED, 2, cb_args);
+        if (JS_IsException(tick_ret))
+          js_std_dump_error(ctx);
+        JS_FreeValue(ctx, tick_ret);
+        // Ownership of cb_args[0] and cb_args[1] was transferred to nextTick's queue.
+        JS_FreeValue(ctx, next_tick);
+      } else {
+        JS_FreeValue(ctx, next_tick);
       }
-      JS_FreeValue(ctx, resume_method);
     } else if (event_name) {
       JS_FreeCString(ctx, event_name);
     }

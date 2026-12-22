@@ -178,6 +178,7 @@ static JSValue js_clear_immediate(JSContext* ctx, JSValueConst this_val, int arg
 }
 
 // Promise-based setImmediate implementation
+// Node.js signature: setImmediate([value]) -> Promise<value>
 static JSValue js_timers_promise_set_immediate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Create promise capability functions
   JSValue promise_funcs[2];
@@ -188,11 +189,25 @@ static JSValue js_timers_promise_set_immediate(JSContext* ctx, JSValueConst this
   JSValue resolve_func = promise_funcs[0];
   JSValue reject_func = promise_funcs[1];
 
-  // Schedule the immediate with resolve callback
-  JSValue immediate_args[1];
+  // Optional value to resolve with (Node resolves the promise with `value`).
+  JSValue value = (argc > 0) ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
+
+  // Schedule the immediate with a boundary function that resolves(value).
+  const char* code =
+      "(function(resolve, value) {"
+      "  setImmediate(function() { resolve(value); });"
+      "})";
+  JSValue fn = jsrt_cached_fn(ctx, "timers_promises_setImmediate", code,
+                             strlen(code), "<timers/promises.setImmediate>");
+  JSValue immediate_args[2];
   immediate_args[0] = JS_DupValue(ctx, resolve_func);
-  JSValue immediate_result = js_set_immediate(ctx, JS_UNDEFINED, 1, immediate_args);
+  immediate_args[1] = value;
+  JSValue immediate_result = JS_IsException(fn)
+      ? fn
+      : JS_Call(ctx, fn, JS_UNDEFINED, 2, immediate_args);
   JS_FreeValue(ctx, immediate_args[0]);
+  JS_FreeValue(ctx, immediate_args[1]);
+  if (!JS_IsException(fn)) JS_FreeValue(ctx, fn);
 
   // If immediate scheduling failed, reject the promise
   if (JS_IsException(immediate_result)) {

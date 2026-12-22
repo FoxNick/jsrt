@@ -570,8 +570,8 @@ int JSRT_CmdRunEmbeddedBytecode(const char* executable_path, int argc, char** ar
   size_t boundary_len = strlen(boundary);
   size_t min_size = boundary_len + 8;  // boundary + 8-byte size
 
-  if (exe_size < min_size) {
-    // No embedded bytecode, silently return
+  if (exe_size < 0 || (unsigned long)exe_size < min_size) {
+    // ftell failed or no embedded bytecode, silently return
     fclose(exe_file);
     return 1;
   }
@@ -613,8 +613,12 @@ int JSRT_CmdRunEmbeddedBytecode(const char* executable_path, int argc, char** ar
     return 1;
   }
 
-  // Calculate bytecode start position
-  long bytecode_start = exe_size - 8 - boundary_len - bytecode_size;
+  // Calculate bytecode start position (guarded against negative offsets)
+  if (bytecode_size > exe_size - (long)(8 + boundary_len)) {
+    fclose(exe_file);
+    return 1;
+  }
+  long bytecode_start = exe_size - 8 - (long)boundary_len - bytecode_size;
 
   // Allocate buffer for bytecode
   char* bytecode = malloc(bytecode_size);

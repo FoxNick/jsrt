@@ -82,6 +82,7 @@ JSValue init_stream_event_emitter(JSContext* ctx, JSValue stream_obj);
 void stream_emit(JSContext* ctx, JSValueConst stream_obj, const char* event_name, int argc, JSValueConst* argv);
 void stream_end_pipes(JSContext* ctx, JSStreamData* stream);
 JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue js_stream_deferred_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_stream_once(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_stream_emit(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue js_stream_off(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

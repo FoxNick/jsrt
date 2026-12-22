@@ -370,10 +370,17 @@ JSValue js_node_keyobject_from_cryptokey(JSContext* ctx, JSValue crypto_key) {
   return obj;
 }
 
+JSValue js_node_keyobject_get_cryptokey(JSContext* ctx, JSValueConst key) {
+  JSNodeKeyObject* keyobj = JS_GetOpaque(key, js_node_keyobject_class_id);
+  if (!keyobj || JS_IsUndefined(keyobj->crypto_key)) {
+    return JS_UNDEFINED;
+  }
+  return JS_DupValue(ctx, keyobj->crypto_key);
+}
+
 //==============================================================================
 // Internal helper: Synchronously unwrap a SubtleCrypto Promise
 //==============================================================================
-//
 // The WebCrypto SubtleCrypto C helpers (jsrt_subtle_generateKey,
 // jsrt_subtle_importKey, jsrt_subtle_exportKey, ...) perform their underlying
 // work synchronously and then wrap the result in an already-resolved (or

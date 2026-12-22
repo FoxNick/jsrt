@@ -321,6 +321,8 @@ static JSValue js_transform_push(JSContext* ctx, JSValueConst this_val, int argc
     if (!stream->ended_emitted && stream->buffer_size == 0) {
       stream->ended_emitted = true;
       stream_emit(ctx, this_val, "end", 0, NULL);
+      // End all pipe destinations (pipe end forwarding), matching Readable.push(null)
+      stream_end_pipes(ctx, stream);
     }
 
     return JS_NewBool(ctx, false);
