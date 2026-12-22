@@ -172,10 +172,11 @@ char* canonicalize_ipv6(const char* ipv6_str) {
       strncpy(before_dc, addr, double_colon_pos);
       before_dc[double_colon_pos] = '\0';
 
-      char* token = strtok(before_dc, ":");
+      char* saveptr = NULL;
+      char* token = strtok_r(before_dc, ":", &saveptr);
       while (token && group_count < 8) {
         groups[group_count++] = (uint16_t)strtoul(token, NULL, 16);
-        token = strtok(NULL, ":");
+        token = strtok_r(NULL, ":", &saveptr);
       }
       free(before_dc);
     }
@@ -216,10 +217,11 @@ char* canonicalize_ipv6(const char* ipv6_str) {
             strncpy(before_ipv4, after_dc, ipv4_start - after_dc - 1);
             before_ipv4[ipv4_start - after_dc - 1] = '\0';
 
-            char* token = strtok(before_ipv4, ":");
+            char* saveptr = NULL;
+            char* token = strtok_r(before_ipv4, ":", &saveptr);
             while (token && after_count < 6) {
               after_groups[after_count++] = (uint16_t)strtoul(token, NULL, 16);
-              token = strtok(NULL, ":");
+              token = strtok_r(NULL, ":", &saveptr);
             }
             free(before_ipv4);
           }
@@ -250,12 +252,13 @@ char* canonicalize_ipv6(const char* ipv6_str) {
         }
       } else {
         // Regular hex groups after ::
-        char* token = strtok(after_dc, ":");
+        char* saveptr = NULL;
+        char* token = strtok_r(after_dc, ":", &saveptr);
         int after_groups[8];
         int after_count = 0;
         while (token && after_count < 8) {
           after_groups[after_count++] = (uint16_t)strtoul(token, NULL, 16);
-          token = strtok(NULL, ":");
+          token = strtok_r(NULL, ":", &saveptr);
         }
 
         // Fill in the zero groups
@@ -293,10 +296,11 @@ char* canonicalize_ipv6(const char* ipv6_str) {
         strncpy(hex_part, addr, ipv4_start - addr - 1);
         hex_part[ipv4_start - addr - 1] = '\0';
 
-        char* token = strtok(hex_part, ":");
+        char* saveptr = NULL;
+        char* token = strtok_r(hex_part, ":", &saveptr);
         while (token && group_count < 6) {  // Max 6 hex groups + 2 IPv4 groups = 8
           groups[group_count++] = (uint16_t)strtoul(token, NULL, 16);
-          token = strtok(NULL, ":");
+          token = strtok_r(NULL, ":", &saveptr);
         }
         free(hex_part);
 
@@ -321,10 +325,11 @@ char* canonicalize_ipv6(const char* ipv6_str) {
       }
     } else {
       // Regular hex groups only
-      char* token = strtok(addr, ":");
+      char* saveptr = NULL;
+      char* token = strtok_r(addr, ":", &saveptr);
       while (token && group_count < 8) {
         groups[group_count++] = (uint16_t)strtoul(token, NULL, 16);
-        token = strtok(NULL, ":");
+        token = strtok_r(NULL, ":", &saveptr);
       }
     }
   }

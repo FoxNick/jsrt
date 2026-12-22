@@ -50,7 +50,8 @@ static JSValue parse_query_string_to_object(JSContext* ctx, const char* query) {
     return JS_ThrowOutOfMemory(ctx);
   }
 
-  char* pair = strtok(query_copy, "&");
+  char* saveptr = NULL;
+  char* pair = strtok_r(query_copy, "&", &saveptr);
   while (pair) {
     char* equals = strchr(pair, '=');
     if (equals) {
@@ -76,7 +77,7 @@ static JSValue parse_query_string_to_object(JSContext* ctx, const char* query) {
         free(decoded_key);
       }
     }
-    pair = strtok(NULL, "&");
+    pair = strtok_r(NULL, "&", &saveptr);
   }
 
   free(query_copy);

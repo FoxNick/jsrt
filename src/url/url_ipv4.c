@@ -170,7 +170,8 @@ int looks_like_ipv4_address(const char* hostname) {
     int result = 0;
     char* parts_copy = strdup(to_check);
     if (parts_copy) {
-      char* token = strtok(parts_copy, ".");
+      char* saveptr = NULL;
+      char* token = strtok_r(parts_copy, ".", &saveptr);
       int has_numeric_segment = 0;
       int part_count = 0;
       char* last_token = NULL;
@@ -228,7 +229,7 @@ int looks_like_ipv4_address(const char* hostname) {
           has_numeric_segment = 1;
         }
 
-        token = strtok(NULL, ".");
+        token = strtok_r(NULL, ".", &saveptr);
       }
 
       // Per WHATWG URL spec: treat as IPv4 if last segment looks numeric
@@ -388,10 +389,11 @@ char* canonicalize_ipv4_address(const char* input) {
     char* parts[5];  // Allow up to 5 to detect invalid IPv4 with too many parts
     int part_count = 0;
 
-    char* token = strtok(input_copy, ".");
+    char* saveptr = NULL;
+    char* token = strtok_r(input_copy, ".", &saveptr);
     while (token && part_count <= 4) {  // Allow reading one extra to detect invalid
       parts[part_count++] = token;
-      token = strtok(NULL, ".");
+      token = strtok_r(NULL, ".", &saveptr);
     }
 
     // Must have exactly 1-4 parts for valid IPv4

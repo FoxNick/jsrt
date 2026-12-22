@@ -35,7 +35,8 @@ static char** parse_domains_string(const char* domains_str, size_t* count) {
     return NULL;
   }
 
-  char* token = strtok(str_copy, ",");
+  char* saveptr = NULL;
+  char* token = strtok_r(str_copy, ",", &saveptr);
   while (token && *count < estimated_count) {
     // Skip whitespace
     while (*token == ' ' || *token == '\t')
@@ -54,7 +55,7 @@ static char** parse_domains_string(const char* domains_str, size_t* count) {
         (*count)++;
       }
     }
-    token = strtok(NULL, ",");
+    token = strtok_r(NULL, ",", &saveptr);
   }
 
   free(str_copy);

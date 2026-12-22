@@ -505,7 +505,8 @@ JSValue jsrt_transform_error_stack(JSContext* ctx, JSRT_SourceMapCache* cache, c
   size_t result_len = 0;
 
   // Process each line
-  char* line = strtok(stack_copy, "\n");
+  char* saveptr = NULL;
+  char* line = strtok_r(stack_copy, "\n", &saveptr);
   while (line) {
     char* to_append = NULL;
     bool should_free = false;
@@ -535,7 +536,7 @@ JSValue jsrt_transform_error_stack(JSContext* ctx, JSRT_SourceMapCache* cache, c
       }
     }
 
-    line = strtok(NULL, "\n");
+    line = strtok_r(NULL, "\n", &saveptr);
   }
 
   free(stack_copy);

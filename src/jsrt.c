@@ -805,10 +805,13 @@ static char* jsrt_cli_normalize_path(const char* path) {
   }
 #endif
 
-  char* token = strtok(normalized, JSRT_CLI_PATH_SEPARATOR_STR);
+  // strtok() keeps its scanner position in a process-wide static (glibc), so
+  // concurrent callers corrupt each other's state. Keep it on our stack instead.
+  char* saveptr = NULL;
+  char* token = strtok_r(normalized, JSRT_CLI_PATH_SEPARATOR_STR, &saveptr);
   while (token && segment_count < JSRT_CLI_MAX_PATH_SEGMENTS) {
     if (strcmp(token, ".") == 0) {
-      token = strtok(NULL, JSRT_CLI_PATH_SEPARATOR_STR);
+      token = strtok_r(NULL, JSRT_CLI_PATH_SEPARATOR_STR, &saveptr);
       continue;
     }
 
@@ -816,7 +819,7 @@ static char* jsrt_cli_normalize_path(const char* path) {
     /* strtok splits "Z:\foo" into "Z:" and "foo"; the drive prefix is already
      * emitted separately below, so skip the duplicate "Z:" segment. */
     if (is_drive_path && strcmp(token, drive_prefix) == 0) {
-      token = strtok(NULL, JSRT_CLI_PATH_SEPARATOR_STR);
+      token = strtok_r(NULL, JSRT_CLI_PATH_SEPARATOR_STR, &saveptr);
       continue;
     }
 #endif
@@ -831,7 +834,7 @@ static char* jsrt_cli_normalize_path(const char* path) {
       segments[segment_count++] = token;
     }
 
-    token = strtok(NULL, JSRT_CLI_PATH_SEPARATOR_STR);
+    token = strtok_r(NULL, JSRT_CLI_PATH_SEPARATOR_STR, &saveptr);
   }
 
   result[0] = '\0';

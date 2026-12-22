@@ -120,7 +120,8 @@ int validate_hostname_characters_with_scheme_and_port(const char* hostname, cons
 
       if (should_treat_as_ipv4) {
         // Split into parts and validate as IPv4
-        char* token = strtok(hostname_copy, ".");
+        char* saveptr = NULL;
+        char* token = strtok_r(hostname_copy, ".", &saveptr);
         int part_count = 0;
         int all_parts_valid_ipv4 = 1;
 
@@ -160,7 +161,7 @@ int validate_hostname_characters_with_scheme_and_port(const char* hostname, cons
             break;
           }
 
-          token = strtok(NULL, ".");
+          token = strtok_r(NULL, ".", &saveptr);
         }
 
         // If treated as IPv4 but invalid, reject the entire hostname
@@ -415,7 +416,8 @@ int validate_hostname_characters_with_scheme_and_port(const char* hostname, cons
   if (!hostname_copy)
     return 0;
 
-  char* token = strtok(hostname_copy, ".");
+  char* saveptr = NULL;
+  char* token = strtok_r(hostname_copy, ".", &saveptr);
   while (token != NULL) {
     if (strlen(token) >= 4 && strncmp(token, "xn--", 4) == 0) {
       const char* punycode_part = token + 4;
@@ -439,7 +441,7 @@ int validate_hostname_characters_with_scheme_and_port(const char* hostname, cons
         }
       }
     }
-    token = strtok(NULL, ".");
+    token = strtok_r(NULL, ".", &saveptr);
   }
 
   free(hostname_copy);
@@ -592,7 +594,8 @@ int validate_hostname_characters_allow_at(const char* hostname, int allow_at) {
   if (!hostname_copy)
     return 0;
 
-  char* token = strtok(hostname_copy, ".");
+  char* saveptr = NULL;
+  char* token = strtok_r(hostname_copy, ".", &saveptr);
   while (token != NULL) {
     // Check if this component starts with "xn--" (punycode)
     if (strlen(token) >= 4 && strncmp(token, "xn--", 4) == 0) {
@@ -629,7 +632,7 @@ int validate_hostname_characters_allow_at(const char* hostname, int allow_at) {
         }
       }
     }
-    token = strtok(NULL, ".");
+    token = strtok_r(NULL, ".", &saveptr);
   }
 
   free(hostname_copy);
