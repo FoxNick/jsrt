@@ -111,16 +111,20 @@ static JSValue js_node_sign_sign(JSContext* ctx, JSValueConst this_val, int argc
   size_t key_data_len;
   uint8_t* key_data = JS_GetArrayBuffer(ctx, &key_data_len, key_data_val);
   if (!key_data) {
+    JS_FreeValue(ctx, crypto_key);
     JS_FreeValue(ctx, key_data_val);
     return JS_ThrowTypeError(ctx, "Invalid private key data");
   }
 
-  // Get algorithm from key
+  // Get algorithm from key (before releasing the CryptoKey reference)
   JSValue alg_obj = JS_GetPropertyStr(ctx, crypto_key, "algorithm");
   JSValue alg_name = JS_GetPropertyStr(ctx, alg_obj, "name");
   const char* algorithm_name = JS_ToCString(ctx, alg_name);
   JS_FreeValue(ctx, alg_name);
   JS_FreeValue(ctx, alg_obj);
+  // key_data_val holds its own ref to the __keyData ArrayBuffer; CryptoKey no
+  // longer needed. Releasing here keeps every exit path refcount-balanced.
+  JS_FreeValue(ctx, crypto_key);
 
   uint8_t* signature = NULL;
   size_t signature_len = 0;
@@ -413,6 +417,7 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
   size_t key_data_len;
   uint8_t* key_data = JS_GetArrayBuffer(ctx, &key_data_len, key_data_val);
   if (!key_data) {
+    JS_FreeValue(ctx, crypto_key);
     JS_FreeValue(ctx, key_data_val);
     return JS_ThrowTypeError(ctx, "Invalid public key data");
   }
@@ -426,6 +431,7 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
   if (JS_IsString(argv[1])) {
     const char* sig_str = JS_ToCString(ctx, argv[1]);
     if (!sig_str) {
+      JS_FreeValue(ctx, crypto_key);
       JS_FreeValue(ctx, key_data_val);
       return JS_EXCEPTION;
     }
@@ -438,11 +444,13 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
       JS_FreeCString(ctx, enc);
     JS_FreeCString(ctx, sig_str);
     if (!sig_decoded) {
+      JS_FreeValue(ctx, crypto_key);
       JS_FreeValue(ctx, key_data_val);
       return JS_ThrowTypeError(ctx, "invalid signature encoding");
     }
     sig_data = sig_decoded;
   } else if (JS_IsException(jsrt_typed_array_data(ctx, argv[1], &sig_view))) {
+    JS_FreeValue(ctx, crypto_key);
     JS_FreeValue(ctx, key_data_val);
     return JS_ThrowTypeError(ctx, "signature must be a Buffer, TypedArray, or string");
   } else {
@@ -450,12 +458,14 @@ static JSValue js_node_verify_verify(JSContext* ctx, JSValueConst this_val, int 
     sig_data = sig_view.start;
   }
 
-  // Get algorithm from key
+  // Get algorithm from key (before releasing the CryptoKey reference)
   JSValue alg_obj = JS_GetPropertyStr(ctx, crypto_key, "algorithm");
   JSValue alg_name = JS_GetPropertyStr(ctx, alg_obj, "name");
   const char* algorithm_name = JS_ToCString(ctx, alg_name);
   JS_FreeValue(ctx, alg_name);
   JS_FreeValue(ctx, alg_obj);
+  // key_data_val holds its own ref to __keyData; CryptoKey no longer needed.
+  JS_FreeValue(ctx, crypto_key);
 
   bool verification_result = false;
 

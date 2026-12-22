@@ -624,8 +624,15 @@ static no_inline QJS_HYBRID_HOT uint32_t js_hybrid_free_unlinked_loop(JSRuntime 
 static no_inline QJS_HYBRID_HOT void js_hybrid_free_object_root(JSRuntime *rt,
                                                                 JSGCObjectHeader *root)
 {
-    list_del(&root->link);
+    /* A root can reach here already unlinked when a fast-RC release races with
+     * GC finalization: list_del() writes through prev/next and crashes when
+     * they were cleared by an earlier list_del (fail-safe sets both to NULL).
+     * Skip the unlink in that case; the object is no longer on gc_obj_list. */
+    if (root->link.next != NULL && root->link.prev != NULL) {
+        list_del(&root->link);
+    }
     root->link.next = NULL;
+    root->link.prev = NULL;
     (void)js_hybrid_free_unlinked_loop(rt, root, rt->hybrid_sync_free_budget,
                                        rt->hybrid_max_deferred_objs);
 }
