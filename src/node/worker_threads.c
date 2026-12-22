@@ -593,9 +593,14 @@ static void worker_thread_entry(void* arg) {
   // Run the worker runtime loop until it goes idle or terminate() is requested.
   // A script with pending timers/network keeps the loop alive; a pure-compute
   // script drains immediately. The interrupt handler aborts busy JS loops.
+  // Microtasks (nextTick + Promise jobs) are drained before every uv_run and
+  // after every I/O batch, mirroring JSRT_RuntimeRun: in Node a nextTick queued
+  // by the script runs before any timer/immediate callback.
   int guard = 0;
   while (!atomic_load(&ws->terminating) && guard++ < 100000) {
+    if (!JSRT_RuntimeRunTicket(wrt)) break;
     if (uv_run(loop, UV_RUN_NOWAIT) == 0) {
+      if (!JSRT_RuntimeRunTicket(wrt)) break;
       // No active handles; check once more then stop.
       if (uv_run(loop, UV_RUN_NOWAIT) == 0) break;
     }

@@ -60,6 +60,13 @@ typedef struct {
   // NodeModuleCache array; one slot per builtin module. Cross-runtime sharing of
   // cached JSValue module objects is invalid (objects belong to their runtime).
   void* node_module_cache;
+
+  // Per-runtime node:process state (was process-global statics in
+  // src/node/process/*.c). Opaque pointer to a JSRTProcessState. The process
+  // module object, its event listeners, nextTick queue, signal handlers and IPC
+  // state all hold JSValues belonging to ONE runtime: sharing them across
+  // runtimes (worker_threads creates a runtime per thread) corrupts memory.
+  void* process_state;
 } JSRT_Runtime;
 
 JSRT_Runtime* JSRT_RuntimeNew();

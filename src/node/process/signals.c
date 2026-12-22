@@ -6,6 +6,7 @@
 #include <uv.h>
 #include "../../util/debug.h"
 #include "process.h"
+#include "process_state.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,20 +32,6 @@ static const SignalMapping signal_map[] = {
     {"SIGCHLD", SIGCHLD}, {"SIGCONT", SIGCONT},   {"SIGSTOP", SIGSTOP}, {"SIGTSTP", SIGTSTP}, {"SIGTTIN", SIGTTIN},
     {"SIGTTOU", SIGTTOU}, {"SIGURG", SIGURG},     {"SIGXCPU", SIGXCPU}, {"SIGXFSZ", SIGXFSZ}, {"SIGVTALRM", SIGVTALRM},
     {"SIGPROF", SIGPROF}, {"SIGWINCH", SIGWINCH}, {"SIGIO", SIGIO},     {"SIGSYS", SIGSYS},   {NULL, 0}};
-
-// Global signal handler state
-typedef struct SignalHandler {
-  int signum;
-  uv_signal_t* uv_signal;
-  JSValue callback;  // JS callback function
-  JSContext* ctx;
-  struct SignalHandler* next;
-} SignalHandler;
-
-static SignalHandler* g_signal_handlers = NULL;
-static JSValue g_process_obj = JS_NULL_STATIC;     // Reference to process object for emitting events
-static uv_loop_t* g_signal_loop = NULL;    // Event loop used for signal handlers
-static size_t g_signal_handler_count = 0;  // Number of active native signal handlers
 
 // The current libuv integration becomes unstable when too many native signal
 // watchers are created simultaneously. To preserve stability we cap the number
@@ -99,18 +86,23 @@ static const char* signal_num_to_name(int signum) {
 
 // libuv signal callback
 static void on_signal_received(uv_signal_t* handle, int signum) {
-  SignalHandler* handler = (SignalHandler*)handle->data;
+  JSRTProcessSignal* handler = (JSRTProcessSignal*)handle->data;
   if (!handler || !handler->ctx) {
     return;
   }
 
   JSRT_Debug("Received signal %d (%s)", signum, signal_num_to_name(signum));
 
-  // Call all registered callbacks for this signal
-  SignalHandler* h = g_signal_handlers;
+  JSRTProcessState* st = jsrt_process_state_get(handler->ctx);
+  if (!st) {
+    return;
+  }
+
+  // Call all registered callbacks of THIS runtime for this signal
+  JSRTProcessSignal* h = st->signals;
   while (h) {
     if (h->signum == signum && JS_IsFunction(handler->ctx, h->callback)) {
-      JSValue result = JS_Call(handler->ctx, h->callback, g_process_obj, 0, NULL);
+      JSValue result = JS_Call(handler->ctx, h->callback, st->module_obj, 0, NULL);
       if (JS_IsException(result)) {
         js_std_dump_error(handler->ctx);
       }
@@ -187,19 +179,21 @@ JSValue js_process_kill(JSContext* ctx, JSValueConst this_val, int argc, JSValue
   return JS_TRUE;
 }
 
-// Register a signal handler
-static SignalHandler* register_signal_handler(JSContext* ctx, int signum, JSValue callback, uv_loop_t* loop) {
-  uv_loop_t* target_loop = loop ? loop : g_signal_loop;
+// Register a native signal handler on this runtime's loop.
+static JSRTProcessSignal* register_signal_handler(JSContext* ctx, int signum, JSValue callback, uv_loop_t* loop) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return NULL;
+  }
+  uv_loop_t* target_loop = loop ? loop : st->signal_loop;
   if (!target_loop) {
     JSRT_Debug("register_signal_handler: no UV loop available for signal %d", signum);
     return NULL;
   }
 
-  JSRT_Debug("register_signal_handler start: signum=%d current_native=%zu", signum, g_signal_handler_count);
-
-  JSRT_Debug("register_signal_handler start: signum=%d current_native=%zu", signum, g_signal_handler_count);
+  JSRT_Debug("register_signal_handler start: signum=%d current_native=%zu", signum, st->signal_count);
   // Check if handler already exists for this signal
-  SignalHandler* existing = g_signal_handlers;
+  JSRTProcessSignal* existing = st->signals;
   while (existing) {
     if (existing->signum == signum && existing->ctx == ctx) {
       // Update callback
@@ -213,14 +207,14 @@ static SignalHandler* register_signal_handler(JSContext* ctx, int signum, JSValu
   // Enforce native handler limit to avoid libuv instability when too many
   // signal watchers are active at once. Additional listeners will still be
   // registered through the regular event system so user code continues to work.
-  if (g_signal_handler_count >= JSRT_MAX_NATIVE_SIGNALS) {
+  if (st->signal_count >= JSRT_MAX_NATIVE_SIGNALS) {
     JSRT_Debug("Reached native signal handler limit (%d), using event fallback for signal %d", JSRT_MAX_NATIVE_SIGNALS,
                signum);
     return NULL;
   }
 
   // Create new handler
-  SignalHandler* handler = malloc(sizeof(SignalHandler));
+  JSRTProcessSignal* handler = malloc(sizeof(JSRTProcessSignal));
   if (!handler) {
     return NULL;
   }
@@ -263,21 +257,26 @@ static SignalHandler* register_signal_handler(JSContext* ctx, int signum, JSValu
   // is pending on the loop.
   uv_unref((uv_handle_t*)handler->uv_signal);
 
-  // Add to list
-  handler->next = g_signal_handlers;
-  g_signal_handlers = handler;
-  g_signal_handler_count++;
+  // Add to this runtime's list
+  handler->next = st->signals;
+  st->signals = handler;
+  st->signal_count++;
 
   JSRT_Debug("Registered handler for signal %d (%s) [native handlers=%zu]", signum, signal_num_to_name(signum),
-             g_signal_handler_count);
+             st->signal_count);
 
   return handler;
 }
 
 // Setup signal handling for process object
 void jsrt_process_setup_signals(JSContext* ctx, JSValue process_obj, uv_loop_t* loop) {
-  g_process_obj = JS_DupValue(ctx, process_obj);
-  g_signal_loop = loop;
+  /* The process object is owned by st->module_obj; only this runtime's loop is
+   * recorded here so signal watchers land on the right event loop. */
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return;
+  }
+  st->signal_loop = loop;
 
   // Common signals are registered on-demand via process.on()
   JSRT_Debug("Signal handling system initialized");
@@ -321,9 +320,14 @@ JSValue js_process_on_with_signals(JSContext* ctx, JSValueConst this_val, int ar
 
 // Cleanup function
 void jsrt_process_cleanup_signals(JSContext* ctx) {
-  SignalHandler* handler = g_signal_handlers;
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return;
+  }
+
+  JSRTProcessSignal* handler = st->signals;
   while (handler) {
-    SignalHandler* next = handler->next;
+    JSRTProcessSignal* next = handler->next;
 
     // Stop and close libuv signal
     if (handler->uv_signal) {
@@ -340,15 +344,9 @@ void jsrt_process_cleanup_signals(JSContext* ctx) {
     free(handler);
     handler = next;
   }
-  g_signal_handlers = NULL;
-  g_signal_handler_count = 0;
-
-  if (!JS_IsUndefined(g_process_obj)) {
-    JS_FreeValue(ctx, g_process_obj);
-    g_process_obj = JS_NULL;
-  }
-
-  g_signal_loop = NULL;
+  st->signals = NULL;
+  st->signal_count = 0;
+  st->signal_loop = NULL;
 
   JSRT_Debug("Signal handling system cleaned up");
 }

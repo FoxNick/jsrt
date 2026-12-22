@@ -1,5 +1,6 @@
 #include "process_node.h"
 #include "process.h"
+#include "process_state.h"
 #include <quickjs.h>
 #include <stdlib.h>
 
@@ -15,50 +16,42 @@
 #include <unistd.h>
 #endif
 
-// Global array to store nextTick callbacks and their arguments
-typedef struct {
-  JSValue callback;
-  JSValue* args;
-  int argc;
-} NextTickEntry;
-
-static NextTickEntry* next_tick_entries = NULL;
-static size_t next_tick_head = 0;       // 队头索引：出队 O(1)，避免 memmove 的 O(n^2)
-static size_t next_tick_count = 0;      // 队尾（已用槽位数），有效区间为 [head, count)
-static size_t next_tick_capacity = 0;
-
 // Process nextTick function - non-static so nodejs.c can delegate to it
 JSValue js_process_next_tick(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
     return JS_ThrowTypeError(ctx, "nextTick requires a function argument");
   }
 
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return JS_ThrowInternalError(ctx, "process state unavailable");
+  }
+
   // Expand callback array if needed. Before reallocating, compact any consumed
   // prefix (head > 0) to the front so the backing array can be reused without
   // growing unbounded across drain cycles.
-  if (next_tick_count >= next_tick_capacity) {
-    if (next_tick_head > 0) {
-      size_t live = next_tick_count - next_tick_head;
+  if (st->next_tick_count >= st->next_tick_capacity) {
+    if (st->next_tick_head > 0) {
+      size_t live = st->next_tick_count - st->next_tick_head;
       if (live > 0) {
-        memmove(next_tick_entries, next_tick_entries + next_tick_head,
-                live * sizeof(NextTickEntry));
+        memmove(st->next_ticks, st->next_ticks + st->next_tick_head, live * sizeof(JSRTProcessNextTick));
       }
-      next_tick_head = 0;
-      next_tick_count = live;
+      st->next_tick_head = 0;
+      st->next_tick_count = live;
     }
-    if (next_tick_count >= next_tick_capacity) {
-      size_t new_capacity = next_tick_capacity == 0 ? 8 : next_tick_capacity * 2;
-      NextTickEntry* new_entries = realloc(next_tick_entries, new_capacity * sizeof(NextTickEntry));
+    if (st->next_tick_count >= st->next_tick_capacity) {
+      size_t new_capacity = st->next_tick_capacity == 0 ? 8 : st->next_tick_capacity * 2;
+      JSRTProcessNextTick* new_entries = realloc(st->next_ticks, new_capacity * sizeof(JSRTProcessNextTick));
       if (!new_entries) {
         return JS_ThrowOutOfMemory(ctx);
       }
-      next_tick_entries = new_entries;
-      next_tick_capacity = new_capacity;
+      st->next_ticks = new_entries;
+      st->next_tick_capacity = new_capacity;
     }
   }
 
   // Store the callback and extra arguments
-  NextTickEntry* entry = &next_tick_entries[next_tick_count];
+  JSRTProcessNextTick* entry = &st->next_ticks[st->next_tick_count];
   entry->callback = JS_DupValue(ctx, argv[0]);
   entry->argc = argc - 1;
   if (entry->argc > 0) {
@@ -69,14 +62,15 @@ JSValue js_process_next_tick(JSContext* ctx, JSValueConst this_val, int argc, JS
   } else {
     entry->args = NULL;
   }
-  next_tick_count++;
+  st->next_tick_count++;
 
   return JS_UNDEFINED;
 }
 
 // Check if there are pending nextTick callbacks
-bool jsrt_process_has_next_tick(void) {
-  return next_tick_count > next_tick_head;
+bool jsrt_process_has_next_tick(JSContext* ctx) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  return st && st->next_tick_count > st->next_tick_head;
 }
 
 // Execute exactly ONE nextTick callback per call.
@@ -84,22 +78,23 @@ bool jsrt_process_has_next_tick(void) {
 // driven by JSRT_RuntimeRunTicket (do not batch here: a callback may enqueue
 // more nextTicks or free objects referenced by later entries).
 void jsrt_process_execute_next_tick(JSContext* ctx) {
-  if (next_tick_head >= next_tick_count) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st || st->next_tick_head >= st->next_tick_count) {
     return;
   }
 
   // Take the head entry in O(1); no memmove of the remaining entries.
-  NextTickEntry entry = next_tick_entries[next_tick_head];
+  JSRTProcessNextTick entry = st->next_ticks[st->next_tick_head];
   // Clear the consumed slot so no stale JSValue refs remain in the array.
-  next_tick_entries[next_tick_head].callback = JS_UNDEFINED;
-  next_tick_entries[next_tick_head].args = NULL;
-  next_tick_entries[next_tick_head].argc = 0;
-  next_tick_head++;
+  st->next_ticks[st->next_tick_head].callback = JS_UNDEFINED;
+  st->next_ticks[st->next_tick_head].args = NULL;
+  st->next_ticks[st->next_tick_head].argc = 0;
+  st->next_tick_head++;
 
   // Both pointers exhausted: reset to 0 so the backing array is reused.
-  if (next_tick_head == next_tick_count) {
-    next_tick_head = 0;
-    next_tick_count = 0;
+  if (st->next_tick_head == st->next_tick_count) {
+    st->next_tick_head = 0;
+    st->next_tick_count = 0;
   }
 
   // Execute the callback
@@ -195,24 +190,28 @@ void jsrt_process_node_init(JSContext* ctx, JSValue process_obj) {
 // Cleanup function for nextTick callbacks.
 // Uses JS_FreeValueRT(rt, ...) instead of JS_FreeValue(NULL, ...) because the
 // stored JSValues must be released against a valid JSRuntime*. The nextTick
-// entries are global (not tied to a specific JSContext), so the runtime-level
-// free function is the correct choice here.
+// queue belongs to the runtime owning `rt`, so only that runtime's entries are
+// released here (the state itself is freed by jsrt_process_state_free).
 void jsrt_process_node_cleanup(JSRuntime* rt) {
-  if (next_tick_entries) {
-    // Only the live interval [head, count) may still hold JSValue refs.
-    for (size_t i = next_tick_head; i < next_tick_count; i++) {
-      JS_FreeValueRT(rt, next_tick_entries[i].callback);
-      if (next_tick_entries[i].args) {
-        for (int j = 0; j < next_tick_entries[i].argc; j++) {
-          JS_FreeValueRT(rt, next_tick_entries[i].args[j]);
-        }
-        free(next_tick_entries[i].args);
-      }
-    }
-    free(next_tick_entries);
-    next_tick_entries = NULL;
-    next_tick_head = 0;
-    next_tick_count = 0;
-    next_tick_capacity = 0;
+  JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(rt);
+  JSRTProcessState* st = jsrt_rt ? (JSRTProcessState*)jsrt_rt->process_state : NULL;
+  if (!st || !st->next_ticks) {
+    return;
   }
+
+  // Only the live interval [head, count) may still hold JSValue refs.
+  for (size_t i = st->next_tick_head; i < st->next_tick_count; i++) {
+    JS_FreeValueRT(rt, st->next_ticks[i].callback);
+    if (st->next_ticks[i].args) {
+      for (int j = 0; j < st->next_ticks[i].argc; j++) {
+        JS_FreeValueRT(rt, st->next_ticks[i].args[j]);
+      }
+      free(st->next_ticks[i].args);
+    }
+  }
+  free(st->next_ticks);
+  st->next_ticks = NULL;
+  st->next_tick_head = 0;
+  st->next_tick_count = 0;
+  st->next_tick_capacity = 0;
 }

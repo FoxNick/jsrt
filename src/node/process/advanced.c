@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../../util/debug.h"
 #include "process.h"
+#include "process_state.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -13,8 +14,7 @@
 #include <unistd.h>
 #endif
 
-// Global state for advanced features
-static bool g_source_maps_enabled = false;
+// process.sourceMapsEnabled lives in the per-runtime process state.
 // process.ref() keep-alive handle moved to JSRT_Runtime (per-runtime, uv_async_t).
 
 // ============================================================================
@@ -291,12 +291,14 @@ JSValue js_process_set_source_maps_enabled(JSContext* ctx, JSValueConst this_val
     return JS_EXCEPTION;
   }
 
-  g_source_maps_enabled = val ? true : false;
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (st) st->source_maps_enabled = val ? true : false;
   return JS_UNDEFINED;
 }
 
 JSValue js_process_get_source_maps_enabled(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  return JS_NewBool(ctx, g_source_maps_enabled);
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  return JS_NewBool(ctx, st && st->source_maps_enabled);
 }
 
 // ============================================================================
@@ -355,7 +357,6 @@ JSValue js_process_unref(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 // ============================================================================
 
 void jsrt_process_init_advanced(void) {
-  g_source_maps_enabled = false;
   // process_ref_handle is per-runtime and zero-initialized in JSRT_RuntimeNew().
 
   JSRT_Debug("Process advanced features module initialized");

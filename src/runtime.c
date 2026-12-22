@@ -27,7 +27,7 @@
 #include "node/node_modules.h"
 #include "node/process/process.h"
 #include "node/process/process_node.h"
-#include "node/process/process.h"
+#include "node/process/process_state.h"
 #include "node/worker_threads.h"
 #include "runtime/node_compat_js.h"
 
@@ -375,6 +375,7 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // nextTick entries hold JSValue refs in a global C array; QuickJS GC cannot
   // see them, so release any leftovers explicitly while the runtime is alive.
   jsrt_process_node_cleanup(rt->rt);
+  jsrt_process_state_free(rt->ctx);
   // Release this runtime's cached builtin module objects while ctx is valid.
   jsrt_node_modules_cache_cleanup(rt->ctx);
   // Join and release all live worker threads before GC: their WorkerState holds
@@ -827,7 +828,7 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
     // This must happen before uv_run to maintain correct event loop semantics.
     // Following txiki.js tjs__execute_jobs pattern: drain ALL pending jobs
     // in a tight loop until none remain.
-    while (jsrt_process_has_next_tick() || JS_IsJobPending(rt->rt)) {
+    while (jsrt_process_has_next_tick(rt->ctx) || JS_IsJobPending(rt->rt)) {
       if (!JSRT_RuntimeRunTicket(rt)) {
         return false;
       }
@@ -852,7 +853,7 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
     }
 
     // Check if we still have work to do
-    if (JS_IsJobPending(rt->rt) || jsrt_process_has_next_tick()) {
+    if (JS_IsJobPending(rt->rt) || jsrt_process_has_next_tick(rt->ctx)) {
       continue;
     }
 
@@ -875,7 +876,7 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
    *   2) drain the whole Promise/microtask job queue as a single batch.
    * nextTicks enqueued from within a job are handled by the next checkpoint,
    * matching Node (a Promise reaction doesn't preempt the current job batch). */
-  while (jsrt_process_has_next_tick()) {
+  while (jsrt_process_has_next_tick(rt->ctx)) {
     jsrt_process_execute_next_tick(rt->ctx);
   }
 

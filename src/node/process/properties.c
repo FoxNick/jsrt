@@ -15,7 +15,6 @@
 
 // Global variables for process properties
 static char* g_exec_path = NULL;
-static JSValue g_exec_argv = JS_NULL_STATIC;  // Will be initialized to array
 static int g_exit_code_set = 0;
 static int g_exit_code = 0;
 static char* g_process_title = NULL;
@@ -219,5 +218,4 @@ void jsrt_process_cleanup_properties(void) {
     g_process_title = NULL;
   }
 
-  // Note: g_exec_argv is managed by QuickJS, freed by context cleanup
 }

@@ -10,11 +10,11 @@ JSValue js_process_next_tick(JSContext* ctx, JSValueConst this_val, int argc, JS
 // Initialize Node.js specific process functions on the process object
 void jsrt_process_node_init(JSContext* ctx, JSValue process_obj);
 
-// Execute all queued nextTick callbacks
+// Execute exactly one queued nextTick callback
 void jsrt_process_execute_next_tick(JSContext* ctx);
 
-// Check if there are pending nextTick callbacks
-bool jsrt_process_has_next_tick(void);
+// Check if the runtime owning `ctx` has pending nextTick callbacks
+bool jsrt_process_has_next_tick(JSContext* ctx);
 
 // Cleanup function for nextTick callbacks.
 // `rt` is required because the stored JSValues must be released with

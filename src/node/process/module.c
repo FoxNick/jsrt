@@ -1,6 +1,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include "process.h"
+#include "process_state.h"
 
 // JS_NULL_STATIC is defined in process.h
 
@@ -10,13 +11,13 @@ int jsrt_argc = 0;
 char* jsrt_argv0 = NULL;
 struct timeval jsrt_start_time = {0, 0};
 
-// Global process module object - must be initialized to JS_NULL.
-// Using {0} is WRONG: it creates integer 0 (JS_TAG_INT=0) instead of null (JS_TAG_NULL=2),
-// causing globalThis.process === 0 (a number) instead of the process object.
-static JSValue g_process_module = JS_NULL_STATIC;
-
 // Initialize the unified process module
 JSValue jsrt_init_unified_process_module(JSContext* ctx) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return JS_ThrowInternalError(ctx, "process state unavailable");
+  }
+
   // Create the main process object
   JSValue process = JS_NewObject(ctx);
   if (JS_IsException(process)) {
@@ -198,19 +199,23 @@ JSValue jsrt_init_unified_process_module(JSContext* ctx) {
     JS_FreeValue(ctx, global);
   }
 
-  // Store the module globally for reuse
-  g_process_module = JS_DupValue(ctx, process);
+  // Store the module in THIS runtime's state for reuse
+  st->module_obj = JS_DupValue(ctx, process);
 
   return process;
 }
 
 // Get the unified process module (for jsrt:process)
 JSValue jsrt_get_process_module(JSContext* ctx) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return JS_ThrowInternalError(ctx, "process state unavailable");
+  }
   // Check if module is uninitialized (JS_NULL or JS_UNDEFINED)
-  if (JS_IsNull(g_process_module) || JS_IsUndefined(g_process_module)) {
+  if (JS_IsNull(st->module_obj) || JS_IsUndefined(st->module_obj)) {
     return jsrt_init_unified_process_module(ctx);
   }
-  return JS_DupValue(ctx, g_process_module);
+  return JS_DupValue(ctx, st->module_obj);
 }
 
 // Get the unified process module (for node:process)
@@ -231,14 +236,19 @@ JSValue node_init_module_process(JSContext* ctx) {
 
 // Cleanup function
 void jsrt_process_cleanup(JSContext* ctx) {
-  if (!JS_IsNull(g_process_module) && !JS_IsUndefined(g_process_module)) {
-    JS_FreeValue(ctx, g_process_module);
-    g_process_module = JS_NULL;
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (st && !JS_IsNull(st->module_obj) && !JS_IsUndefined(st->module_obj)) {
+    JS_FreeValue(ctx, st->module_obj);
+    st->module_obj = JS_NULL;
   }
   jsrt_process_cleanup_properties();
+  jsrt_process_cleanup_ipc(ctx);
   jsrt_process_cleanup_signals(ctx);
   jsrt_process_cleanup_events(ctx);
   jsrt_process_cleanup_advanced(ctx);
+  /* The state itself is released by JSRT_RuntimeFree after the nextTick queue
+   * (jsrt_process_node_cleanup) has been drained against the still-alive
+   * runtime. */
 }
 
 // Legacy compatibility functions for existing code

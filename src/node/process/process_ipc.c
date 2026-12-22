@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "../../util/debug.h"
 #include "process.h"
+#include "process_state.h"
 
 // Simple event listener storage for process object
 typedef struct EventListener {
@@ -15,7 +16,7 @@ typedef struct EventListener {
 } EventListener;
 
 // IPC state for the current process (when forked)
-typedef struct {
+struct JSRTProcessIPC {
   uv_pipe_t* pipe;
   JSContext* ctx;
   JSValue process_obj;
@@ -31,9 +32,8 @@ typedef struct {
   size_t read_buffer_capacity;
   uint32_t expected_length;
   bool reading_header;
-} ProcessIPCState;
+};
 
-static ProcessIPCState* g_ipc_state = NULL;
 
 // Forward declarations
 static void on_ipc_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf);
@@ -78,7 +78,7 @@ static void alloc_buffer(uv_handle_t* handle, size_t suggested_size, uv_buf_t* b
 }
 
 // Process received IPC message
-static void process_ipc_message(ProcessIPCState* state, const char* data, size_t length) {
+static void process_ipc_message(JSRTProcessIPC* state, const char* data, size_t length) {
   JSContext* ctx = state->ctx;
 
   // Parse JSON message
@@ -114,7 +114,7 @@ static void process_ipc_message(ProcessIPCState* state, const char* data, size_t
 
 // IPC read callback
 static void on_ipc_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
-  ProcessIPCState* state = (ProcessIPCState*)stream->data;
+  JSRTProcessIPC* state = (JSRTProcessIPC*)stream->data;
   if (!state) {
     if (buf->base)
       free(buf->base);
@@ -225,7 +225,9 @@ static void on_ipc_write(uv_write_t* req, int status) {
 
 // process.send(message[, sendHandle][, options][, callback])
 static JSValue js_process_send(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!g_ipc_state || !g_ipc_state->connected) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  JSRTProcessIPC* ipc = st ? st->ipc : NULL;
+  if (!ipc || !ipc->connected) {
     return JS_ThrowInternalError(ctx, "Channel closed");
   }
 
@@ -268,7 +270,7 @@ static JSValue js_process_send(JSContext* ctx, JSValueConst this_val, int argc, 
   buf->base = full_message;
   buf->len = total_length;
 
-  int result = uv_write(req, (uv_stream_t*)g_ipc_state->pipe, buf, 1, on_ipc_write);
+  int result = uv_write(req, (uv_stream_t*)ipc->pipe, buf, 1, on_ipc_write);
   if (result < 0) {
     free(full_message);
     free(req);
@@ -280,7 +282,9 @@ static JSValue js_process_send(JSContext* ctx, JSValueConst this_val, int argc, 
 
 // Simple process.on() implementation for IPC events
 static JSValue js_process_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!g_ipc_state || argc < 2) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  JSRTProcessIPC* ipc = st ? st->ipc : NULL;
+  if (!ipc || argc < 2) {
     return JS_UNDEFINED;
   }
 
@@ -299,8 +303,8 @@ static JSValue js_process_on(JSContext* ctx, JSValueConst this_val, int argc, JS
   EventListener* listener = malloc(sizeof(EventListener));
   listener->event_name = strdup(event_name);
   listener->callback = JS_DupValue(ctx, callback);
-  listener->next = g_ipc_state->listeners;
-  g_ipc_state->listeners = listener;
+  listener->next = ipc->listeners;
+  ipc->listeners = listener;
 
   JS_FreeCString(ctx, event_name);
   return JS_DupValue(ctx, this_val);  // Return process for chaining
@@ -308,7 +312,9 @@ static JSValue js_process_on(JSContext* ctx, JSValueConst this_val, int argc, JS
 
 // Simple process.emit() implementation for IPC events
 static JSValue js_process_emit(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!g_ipc_state || argc < 1) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  JSRTProcessIPC* ipc = st ? st->ipc : NULL;
+  if (!ipc || argc < 1) {
     return JS_FALSE;
   }
 
@@ -318,7 +324,7 @@ static JSValue js_process_emit(JSContext* ctx, JSValueConst this_val, int argc, 
   }
 
   // Find and call listeners for this event
-  EventListener* listener = g_ipc_state->listeners;
+  EventListener* listener = ipc->listeners;
   bool emitted = false;
   while (listener) {
     if (strcmp(listener->event_name, event_name) == 0) {
@@ -336,26 +342,28 @@ static JSValue js_process_emit(JSContext* ctx, JSValueConst this_val, int argc, 
 
 // process.disconnect()
 static JSValue js_process_disconnect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!g_ipc_state || !g_ipc_state->connected) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  JSRTProcessIPC* ipc = st ? st->ipc : NULL;
+  if (!ipc || !ipc->connected) {
     return JS_UNDEFINED;
   }
 
-  g_ipc_state->connected = false;
+  ipc->connected = false;
 
   // Stop reading
-  if (g_ipc_state->reading) {
-    uv_read_stop((uv_stream_t*)g_ipc_state->pipe);
-    g_ipc_state->reading = false;
+  if (ipc->reading) {
+    uv_read_stop((uv_stream_t*)ipc->pipe);
+    ipc->reading = false;
   }
 
   // Close pipe
-  uv_close((uv_handle_t*)g_ipc_state->pipe, NULL);
+  uv_close((uv_handle_t*)ipc->pipe, NULL);
 
   // Emit disconnect event using our simple emitter
-  EventListener* listener = g_ipc_state->listeners;
+  EventListener* listener = ipc->listeners;
   while (listener) {
     if (strcmp(listener->event_name, "disconnect") == 0) {
-      JSValue result = JS_Call(ctx, listener->callback, g_ipc_state->process_obj, 0, NULL);
+      JSValue result = JS_Call(ctx, listener->callback, ipc->process_obj, 0, NULL);
       JS_FreeValue(ctx, result);
     }
     listener = listener->next;
@@ -366,10 +374,9 @@ static JSValue js_process_disconnect(JSContext* ctx, JSValueConst this_val, int 
 
 // Get process.connected property
 static JSValue js_process_get_connected(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!g_ipc_state) {
-    return JS_FALSE;
-  }
-  return JS_NewBool(ctx, g_ipc_state->connected);
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  JSRTProcessIPC* ipc = st ? st->ipc : NULL;
+  return JS_NewBool(ctx, ipc && ipc->connected);
 }
 
 // Setup IPC for forked child process
@@ -380,41 +387,47 @@ void jsrt_process_setup_ipc(JSContext* ctx, JSValue process_obj, JSRT_Runtime* r
     return;
   }
 
-  JSRT_Debug("Child process: IPC channel detected on fd 3");
-
-  // Allocate IPC state
-  g_ipc_state = malloc(sizeof(ProcessIPCState));
-  if (!g_ipc_state) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
     return;
   }
 
-  memset(g_ipc_state, 0, sizeof(ProcessIPCState));
-  g_ipc_state->ctx = ctx;
-  g_ipc_state->process_obj = JS_DupValue(ctx, process_obj);
-  g_ipc_state->connected = true;
-  g_ipc_state->reading_header = true;
-  g_ipc_state->read_buffer_capacity = 8192;
-  g_ipc_state->read_buffer = malloc(g_ipc_state->read_buffer_capacity);
+  JSRT_Debug("Child process: IPC channel detected on fd 3");
+
+  // Allocate IPC state
+  JSRTProcessIPC* ipc = malloc(sizeof(JSRTProcessIPC));
+  if (!ipc) {
+    return;
+  }
+
+  memset(ipc, 0, sizeof(JSRTProcessIPC));
+  ipc->ctx = ctx;
+  ipc->process_obj = JS_DupValue(ctx, process_obj);
+  ipc->connected = true;
+  ipc->reading_header = true;
+  ipc->read_buffer_capacity = 8192;
+  ipc->read_buffer = malloc(ipc->read_buffer_capacity);
+  st->ipc = ipc;
 
   // Initialize pipe from existing fd 3
   // Note: fd 3 is already managed by libuv when spawned with IPC, so we just wrap it
-  g_ipc_state->pipe = malloc(sizeof(uv_pipe_t));
-  if (!g_ipc_state->pipe) {
-    free(g_ipc_state->read_buffer);
-    free(g_ipc_state);
-    g_ipc_state = NULL;
+  ipc->pipe = malloc(sizeof(uv_pipe_t));
+  if (!ipc->pipe) {
+    free(ipc->read_buffer);
+    free(ipc);
+    st->ipc = NULL;
     return;
   }
 
   // Initialize a new pipe in IPC mode
   // The '1' flag enables IPC mode for passing handles (not just data)
-  int result = uv_pipe_init(rt->uv_loop, g_ipc_state->pipe, 1);
+  int result = uv_pipe_init(rt->uv_loop, ipc->pipe, 1);
   if (result < 0) {
     JSRT_Debug("Failed to init IPC pipe: %s", uv_strerror(result));
-    free(g_ipc_state->pipe);
-    free(g_ipc_state->read_buffer);
-    free(g_ipc_state);
-    g_ipc_state = NULL;
+    free(ipc->pipe);
+    free(ipc->read_buffer);
+    free(ipc);
+    st->ipc = NULL;
     return;
   }
 
@@ -422,28 +435,28 @@ void jsrt_process_setup_ipc(JSContext* ctx, JSValue process_obj, JSRT_Runtime* r
   int ipc_fd = find_ipc_fd();
   if (ipc_fd < 0) {
     JSRT_Debug("Cannot find IPC socket fd");
-    uv_close((uv_handle_t*)g_ipc_state->pipe, NULL);
-    free(g_ipc_state->read_buffer);
-    free(g_ipc_state);
-    g_ipc_state = NULL;
+    uv_close((uv_handle_t*)ipc->pipe, NULL);
+    free(ipc->read_buffer);
+    free(ipc);
+    st->ipc = NULL;
     return;
   }
 
   JSRT_Debug("Opening IPC socket fd %d as pipe...", ipc_fd);
 
   // Open the IPC socket fd as a pipe
-  result = uv_pipe_open(g_ipc_state->pipe, ipc_fd);
+  result = uv_pipe_open(ipc->pipe, ipc_fd);
   JSRT_Debug("uv_pipe_open result: %d (%s)", result, result < 0 ? uv_strerror(result) : "success");
   if (result < 0) {
     JSRT_Debug("Failed to open IPC pipe on fd 3: %s", uv_strerror(result));
-    uv_close((uv_handle_t*)g_ipc_state->pipe, NULL);
-    free(g_ipc_state->read_buffer);
-    free(g_ipc_state);
-    g_ipc_state = NULL;
+    uv_close((uv_handle_t*)ipc->pipe, NULL);
+    free(ipc->read_buffer);
+    free(ipc);
+    st->ipc = NULL;
     return;
   }
 
-  g_ipc_state->pipe->data = g_ipc_state;
+  ipc->pipe->data = ipc;
 
   // Add IPC methods to process object
   JS_SetPropertyStr(ctx, process_obj, "send", JS_NewCFunction(ctx, js_process_send, "send", 2));
@@ -462,10 +475,10 @@ void jsrt_process_setup_ipc(JSContext* ctx, JSValue process_obj, JSRT_Runtime* r
 
   // Start reading from IPC channel
   JSRT_Debug("About to call uv_read_start on pipe...");
-  result = uv_read_start((uv_stream_t*)g_ipc_state->pipe, alloc_buffer, on_ipc_read);
+  result = uv_read_start((uv_stream_t*)ipc->pipe, alloc_buffer, on_ipc_read);
   JSRT_Debug("uv_read_start returned: %d", result);
   if (result == 0) {
-    g_ipc_state->reading = true;
+    ipc->reading = true;
     JSRT_Debug("Child process: IPC channel started successfully");
   } else {
     JSRT_Debug("Failed to start IPC reading: %s", uv_strerror(result));
@@ -475,29 +488,33 @@ void jsrt_process_setup_ipc(JSContext* ctx, JSValue process_obj, JSRT_Runtime* r
 
 // Cleanup IPC state
 void jsrt_process_cleanup_ipc(JSContext* ctx) {
-  if (g_ipc_state) {
-    if (g_ipc_state->read_buffer) {
-      free(g_ipc_state->read_buffer);
-    }
-    if (g_ipc_state->pipe) {
-      if (g_ipc_state->reading) {
-        uv_read_stop((uv_stream_t*)g_ipc_state->pipe);
-      }
-      uv_close((uv_handle_t*)g_ipc_state->pipe, NULL);
-      free(g_ipc_state->pipe);
-    }
-    // Free event listeners
-    EventListener* listener = g_ipc_state->listeners;
-    while (listener) {
-      EventListener* next = listener->next;
-      free(listener->event_name);
-      JS_FreeValue(ctx, listener->callback);
-      free(listener);
-      listener = next;
-    }
-
-    JS_FreeValue(ctx, g_ipc_state->process_obj);
-    free(g_ipc_state);
-    g_ipc_state = NULL;
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  JSRTProcessIPC* ipc = st ? st->ipc : NULL;
+  if (!ipc) {
+    return;
   }
+  st->ipc = NULL;
+
+  if (ipc->read_buffer) {
+    free(ipc->read_buffer);
+  }
+  if (ipc->pipe) {
+    if (ipc->reading) {
+      uv_read_stop((uv_stream_t*)ipc->pipe);
+    }
+    uv_close((uv_handle_t*)ipc->pipe, NULL);
+    free(ipc->pipe);
+  }
+  // Free event listeners
+  EventListener* listener = ipc->listeners;
+  while (listener) {
+    EventListener* next = listener->next;
+    free(listener->event_name);
+    JS_FreeValue(ctx, listener->callback);
+    free(listener);
+    listener = next;
+  }
+
+  JS_FreeValue(ctx, ipc->process_obj);
+  free(ipc);
 }
