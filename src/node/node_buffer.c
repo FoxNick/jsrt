@@ -973,9 +973,17 @@ static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int a
 
   // Parse byteOffset. indexOf defaults to 0, lastIndexOf defaults to buf_size
   // and searches backwards from there.
+  //
+  // Node's signature is (value[, byteOffset][, encoding]), so an explicit
+  // `undefined` byteOffset must still let the encoding be read from argv[2]:
+  // buf.lastIndexOf('é', undefined, 'latin1') has to honour 'latin1'. Without
+  // the placeholder branch the encoding argument was looked up one slot early
+  // and the search silently fell back to UTF-8 (returning -1).
   size_t byte_offset = reverse ? buf_size : 0;
   int arg_idx = 1;
-  if (argc > 1 && JS_IsNumber(argv[1])) {
+  if (argc > 1 && JS_IsUndefined(argv[1])) {
+    arg_idx = 2;  // byteOffset explicitly omitted; encoding may follow
+  } else if (argc > 1 && JS_IsNumber(argv[1])) {
     int32_t off;
     JS_ToInt32(ctx, &off, argv[1]);
     if (off < 0) off += buf_size;
@@ -1009,42 +1017,98 @@ static JSValue buffer_index_of_impl(JSContext* ctx, JSValueConst this_val, int a
   bool needle_allocated = false;
 
   if (JS_IsString(argv[0])) {
-    // Determine encoding (default utf8)
-    const char* encoding = "utf8";
-    if (argc > arg_idx && JS_IsString(argv[arg_idx])) {
-      encoding = JS_ToCString(ctx, argv[arg_idx]);
+    /* Encode the needle with the SAME rules Buffer.from(str, encoding) uses:
+     * Node compares raw bytes, so 'latin1' must become one byte per code
+     * point (<=0xFF), 'ascii' must mask to 0x7F, 'hex'/'base64'/'base64url'/
+     * 'utf16le' must be decoded. Treating every encoding as UTF-8 made
+     * indexOf('\u00e9', 0, 'latin1') miss a 0xE9 byte. */
+    buffer_encoding_t enc = BUFFER_ENC_UTF8;
+    bool enc_from_arg = false;
+    if (argc > arg_idx && !JS_IsUndefined(argv[arg_idx]) && !JS_IsNull(argv[arg_idx])) {
+      if (!JS_IsString(argv[arg_idx])) {
+        return JS_ThrowTypeError(ctx, "The \"encoding\" argument must be of type string");
+      }
+      const char* enc_str = JS_ToCString(ctx, argv[arg_idx]);
+      if (!enc_str) return JS_EXCEPTION;
+      enc = buffer_normalize_encoding(enc_str);
+      if (enc == BUFFER_ENC_UNKNOWN) {
+        JS_ThrowTypeError(ctx, "Unknown encoding: %s", enc_str);
+        JS_FreeCString(ctx, enc_str);
+        return JS_EXCEPTION;
+      }
+      JS_FreeCString(ctx, enc_str);
+      enc_from_arg = true;
     }
+    (void)enc_from_arg;
+
     const char* str = JS_ToCString(ctx, argv[0]);
     if (!str) return JS_EXCEPTION;
     size_t str_len = strlen(str);
 
-    if (strcmp(encoding, "utf8") == 0 || strcmp(encoding, "utf-8") == 0) {
-      needle_data = (uint8_t*)str;
-      needle_len = str_len;
-      // Don't free str, we use it directly
-    } else if (strcmp(encoding, "ascii") == 0 || strcmp(encoding, "latin1") == 0 || strcmp(encoding, "binary") == 0) {
-      needle_data = (uint8_t*)str;
-      needle_len = str_len;
-    } else if (strcmp(encoding, "hex") == 0) {
-      needle_len = str_len / 2;
-      needle_data = malloc(needle_len + 1);
-      if (needle_data) {
-        for (size_t i = 0; i < needle_len; i++) {
-          int hi, lo;
-          hi = (str[i*2] >= 'a') ? (str[i*2] - 'a' + 10) : (str[i*2] >= 'A') ? (str[i*2] - 'A' + 10) : (str[i*2] - '0');
-          lo = (str[i*2+1] >= 'a') ? (str[i*2+1] - 'a' + 10) : (str[i*2+1] >= 'A') ? (str[i*2+1] - 'A' + 10) : (str[i*2+1] - '0');
-          needle_data[i] = (hi << 4) | lo;
+    switch (enc) {
+      case BUFFER_ENC_UTF8:
+        needle_data = (uint8_t*)str;  // aliased; freed via JS_FreeCString below
+        needle_len = str_len;
+        break;
+      case BUFFER_ENC_ASCII:
+      case BUFFER_ENC_LATIN1: {
+        needle_data = (uint8_t*)malloc(str_len + 1);
+        if (!needle_data) {
+          JS_FreeCString(ctx, str);
+          return JS_ThrowOutOfMemory(ctx);
         }
+        needle_len = buffer_utf8_to_single_byte(needle_data, str, str_len,
+                                                enc == BUFFER_ENC_ASCII ? 0x7F : 0xFF);
         needle_allocated = true;
+        JS_FreeCString(ctx, str);
+        break;
       }
-      JS_FreeCString(ctx, str);
-    } else {
-      // Default: use UTF-8
-      needle_data = (uint8_t*)str;
-      needle_len = str_len;
-    }
-    if (argc > arg_idx && JS_IsString(argv[arg_idx])) {
-      JS_FreeCString(ctx, encoding);
+      case BUFFER_ENC_HEX: {
+        needle_data = (uint8_t*)malloc(str_len / 2 + 1);
+        if (!needle_data) {
+          JS_FreeCString(ctx, str);
+          return JS_ThrowOutOfMemory(ctx);
+        }
+        size_t n = buffer_hex_decode(needle_data, str, str_len);
+        if (n == (size_t)-1) {
+          free(needle_data);
+          JS_FreeCString(ctx, str);
+          return JS_ThrowTypeError(ctx, "Invalid hex string");
+        }
+        needle_len = n;
+        needle_allocated = true;
+        JS_FreeCString(ctx, str);
+        break;
+      }
+      case BUFFER_ENC_BASE64:
+      case BUFFER_ENC_BASE64URL: {
+        size_t out_len = 0;
+        needle_data = enc == BUFFER_ENC_BASE64 ? buffer_base64_decode(str, &out_len)
+                                               : buffer_base64url_decode(str, &out_len);
+        if (!needle_data) {
+          JS_FreeCString(ctx, str);
+          return JS_ThrowTypeError(ctx, "Invalid base64 string");
+        }
+        needle_len = out_len;
+        needle_allocated = true;
+        JS_FreeCString(ctx, str);
+        break;
+      }
+      case BUFFER_ENC_UTF16LE: {
+        size_t out_len = 0;
+        needle_data = buffer_utf16le_encode(ctx, argv[0], &out_len);
+        if (!needle_data) {
+          JS_FreeCString(ctx, str);
+          return JS_EXCEPTION;
+        }
+        needle_len = out_len;
+        needle_allocated = true;
+        JS_FreeCString(ctx, str);
+        break;
+      }
+      default:
+        JS_FreeCString(ctx, str);
+        return JS_ThrowTypeError(ctx, "Unknown encoding");
     }
   } else {
     // Try as Buffer/Uint8Array

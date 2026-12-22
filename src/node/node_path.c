@@ -96,12 +96,16 @@ static char* normalize_path(const char* path) {
   }
 #endif
 
-  // Split path into segments
-  char* token = strtok(normalized, PATH_SEPARATOR_STR);
+  // Split path into segments. strtok_r keeps the scanner state on our stack:
+  // strtok() is NOT thread-safe (glibc keeps a process-wide static pointer),
+  // and concurrent path.resolve()/normalize() from worker threads corrupted
+  // that state, aborting with "*** buffer overflow detected ***".
+  char* saveptr = NULL;
+  char* token = strtok_r(normalized, PATH_SEPARATOR_STR, &saveptr);
   while (token && segment_count < 256) {
     if (strcmp(token, ".") == 0) {
       // Skip . segments
-      token = strtok(NULL, PATH_SEPARATOR_STR);
+      token = strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
       continue;
     }
 
@@ -109,7 +113,7 @@ static char* normalize_path(const char* path) {
     /* strtok splits "Z:\foo" into "Z:" and "foo"; drive prefix is emitted
      * separately below, so skip the duplicate drive token here. */
     if (is_drive_path && strcmp(token, drive_prefix) == 0) {
-      token = strtok(NULL, PATH_SEPARATOR_STR);
+      token = strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
       continue;
     }
 #endif
@@ -129,7 +133,7 @@ static char* normalize_path(const char* path) {
       segments[segment_count++] = token;
     }
 
-    token = strtok(NULL, PATH_SEPARATOR_STR);
+    token = strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
   }
 
   // Rebuild path
@@ -644,14 +648,14 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
     }
   }
 
-  // Capture the full length now: strtok below will insert NULs at separators,
+  // Capture the full length now: strtok_r below will insert NULs at separators,
   // so strlen() after splitting no longer reflects the whole buffer.
   size_t to_abs_len = strlen(to_abs);
 
   free(from_normalized);
   free(to_normalized);
 
-  // Split paths into segments (strtok modifies its input, so use the heap copies).
+  // Split paths into segments (strtok_r modifies its input, so use the heap copies).
   // Pointers reference into the heap copies -- no per-segment allocation needed.
   // Cap segments at 256 as before, but never overflow the destination buffers.
   char* from_segments[256];
@@ -661,23 +665,25 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
   // Split from path; a bare "." IS the implicit baseline itself (Node:
   // resolve("") == resolve(".") == cwd), so it contributes zero segments.
   if (strcmp(from_abs, ".") != 0) {
-    char* token = strtok(from_abs, sep);
+    char* from_save = NULL;  // strtok_r: strtok() is not thread-safe
+    char* token = strtok_r(from_abs, sep, &from_save);
     while (token && from_count < 256) {
       if (*token) {  // Skip empty segments
         from_segments[from_count++] = token;
       }
-      token = strtok(NULL, sep);
+      token = strtok_r(NULL, sep, &from_save);
     }
   }
 
   // Split to path
   if (strcmp(to_abs, ".") != 0) {
-    char* token = strtok(to_abs, sep);
+    char* to_save = NULL;  // separate state: the two loops interleave by design
+    char* token = strtok_r(to_abs, sep, &to_save);
     while (token && to_count < 256) {
       if (*token) {  // Skip empty segments
         to_segments[to_count++] = token;
       }
-      token = strtok(NULL, sep);
+      token = strtok_r(NULL, sep, &to_save);
     }
   }
 

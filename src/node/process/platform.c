@@ -1,5 +1,7 @@
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <uv.h>
 #include "process.h"
 
 #ifdef _WIN32
@@ -109,37 +111,78 @@ int jsrt_process_gettimeofday(struct timeval* tv, void* tz) {
 
 // Cached cwd: getcwd() is a syscall whose cost is platform-dependent (on
 // proot/Android it can be ~270us). Node.js caches cwd in-process and refreshes
-// it only on chdir(); mirror that. Thread-local keeps worker threads isolated.
+// it only on chdir(); mirror that.
+//
+// The cache is PROCESS-wide, not thread-local: chdir() is a process-scope
+// syscall, so every thread observes the new directory. A per-thread cache
+// returned a stale cwd to any thread that had not called chdir() itself
+// (reproduced: a worker chdir'd to /tmp/b while the main thread kept reporting
+// /tmp/a). Concurrency: a mutex guards the cache, and a generation counter lets
+// a reader detect that a concurrent chdir invalidated its copy.
 // Empty string means "not cached" (a valid cwd is never empty).
 #define JSRT_CWD_CACHE_SIZE 4096
-static __thread char s_cwd_cache[JSRT_CWD_CACHE_SIZE] = "";
+static char s_cwd_cache[JSRT_CWD_CACHE_SIZE] = "";
+static uv_mutex_t s_cwd_mutex;
+static uv_once_t s_cwd_mutex_once = UV_ONCE_INIT;
+static uint64_t s_cwd_generation = 0; /* bumped by invalidate under the mutex */
+
+static void cwd_mutex_init(void) {
+  uv_mutex_init(&s_cwd_mutex);
+}
+
+static void cwd_lock(void) {
+  uv_once(&s_cwd_mutex_once, cwd_mutex_init);
+  uv_mutex_lock(&s_cwd_mutex);
+}
+
+static void cwd_unlock(void) {
+  uv_mutex_unlock(&s_cwd_mutex);
+}
 
 void jsrt_process_invalidate_cwd_cache(void) {
+  cwd_lock();
   s_cwd_cache[0] = '\0';
+  s_cwd_generation++;
+  cwd_unlock();
+}
+
+// Copy the cached cwd into `buf` when valid. Returns 1 on a cache hit.
+static int cwd_cache_read(char* buf, size_t size, uint64_t* generation_out) {
+  int hit = 0;
+  cwd_lock();
+  if (s_cwd_cache[0] != '\0') {
+    size_t len = strlen(s_cwd_cache);
+    if (len + 1 <= size) {
+      memcpy(buf, s_cwd_cache, len + 1);
+      hit = 1;
+    }
+  }
+  if (generation_out) *generation_out = s_cwd_generation;
+  cwd_unlock();
+  return hit;
+}
+
+// Store `result` in the cache unless a concurrent chdir invalidated it while
+// getcwd() was running.
+static void cwd_cache_write(const char* result, uint64_t generation) {
+  if (!result || result[0] == '\0') return;
+  size_t len = strlen(result);
+  if (len >= sizeof(s_cwd_cache)) return;
+  cwd_lock();
+  if (s_cwd_generation == generation) {
+    memcpy(s_cwd_cache, result, len + 1);
+  }
+  cwd_unlock();
 }
 
 char* jsrt_process_getcwd(char* buf, size_t size) {
+  uint64_t generation = 0;
+  if (cwd_cache_read(buf, size, &generation)) {
+    return buf;
+  }
 #ifdef _WIN32
-  if (s_cwd_cache[0] != '\0') {
-    if (strlen(s_cwd_cache) + 1 > size) {
-      return jsrt_getcwd_win32(buf, (int)size);
-    }
-    memcpy(buf, s_cwd_cache, strlen(s_cwd_cache) + 1);
-    return buf;
-  }
   char* result = jsrt_getcwd_win32(buf, (int)size);
-  if (result && result[0] != '\0' && strlen(result) < sizeof(s_cwd_cache)) {
-    memcpy(s_cwd_cache, result, strlen(result) + 1);
-  }
-  return result;
 #else
-  if (s_cwd_cache[0] != '\0') {
-    size_t len = strlen(s_cwd_cache);
-    if (len + 1 > size)
-      return NULL;
-    memcpy(buf, s_cwd_cache, len + 1);
-    return buf;
-  }
   char* result = getcwd(buf, size);
   if (result == NULL) {
     // Android sandbox: getcwd() may fail with ENOENT when the current
@@ -155,11 +198,9 @@ char* jsrt_process_getcwd(char* buf, size_t size) {
       return buf;
     }
   }
-  if (result && result[0] != '\0' && strlen(result) < sizeof(s_cwd_cache)) {
-    memcpy(s_cwd_cache, result, strlen(result) + 1);
-  }
-  return result;
 #endif
+  cwd_cache_write(result, generation);
+  return result;
 }
 
 int jsrt_process_chdir(const char* path) {
