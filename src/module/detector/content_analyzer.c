@@ -230,11 +230,19 @@ static JSRT_ModuleFormat analyze_content_range(const char* content, size_t start
       continue;
     }
 
-    // Check for ESM keywords: import, export
+    // Check for ESM keywords: import, export.
+    // `import(` is a dynamic-import expression valid in BOTH CommonJS and
+    // ESM (Babel uses it for lazy chunks in CJS output). It must NOT be
+    // treated as a static ESM marker, else CJS with import() is misloaded
+    // as ESM and fails with "exports is not defined".
     if (match_keyword(&state, "import")) {
       skip_whitespace_and_comments(&state);
       char next = peek(&state);
-      if (next == '(' || next == '.' || next == '"' || next == '\'' ||
+      if (next == '(') {
+        state.pos--;  // leave '(' for next iteration; not an ESM marker
+        continue;
+      }
+      if (next == '.' || next == '"' || next == '\'' ||
           next == '{' || next == '*' || is_identifier_start(next)) {
         MODULE_DEBUG_DETECTOR("Found 'import' keyword (ESM)");
         return JSRT_MODULE_FORMAT_ESM;

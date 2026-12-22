@@ -444,7 +444,14 @@ JSValue jsrt_module_createRequire(JSContext* ctx, JSValueConst this_val, int arg
   // require.resolve - use Module._resolveFilename
   JSValue global = JS_GetGlobalObject(ctx);
   JSValue module_ns = JS_GetPropertyStr(ctx, global, "module");
-  JSValue module_ctor = JS_GetPropertyStr(ctx, module_ns, "Module");
+  // In ESM context there is no global `module` object; calling
+  // JS_GetPropertyStr on undefined throws "cannot read property 'Module'".
+  // The require function is already valid; only the optional resolve/cache
+  // helpers are skipped when the global Module constructor is unavailable.
+  JSValue module_ctor = JS_UNDEFINED;
+  if (!JS_IsUndefined(module_ns) && !JS_IsNull(module_ns)) {
+    module_ctor = JS_GetPropertyStr(ctx, module_ns, "Module");
+  }
 
   if (!JS_IsUndefined(module_ctor)) {
     JSValue resolve_fn = JS_GetPropertyStr(ctx, module_ctor, "_resolveFilename");
