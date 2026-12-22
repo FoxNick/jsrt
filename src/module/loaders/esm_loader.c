@@ -731,7 +731,7 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
       free(module_dir);
 
       // Generate wrapper with default export and optional named exports
-      size_t wrapper_size = 512 + strlen(escaped_path) * 2;
+      size_t wrapper_size = 768 + strlen(escaped_path) * 2;
       if (named_exports) {
         wrapper_size += strlen(named_exports) + 64;
       }
@@ -749,14 +749,18 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
         snprintf(wrapper_code, wrapper_size,
           "// Auto-generated ESM wrapper for CommonJS module: %s\n"
           "const __cjs = require(\"%s\");\n"
-          "export default __cjs;\n"
+          "// Node interop: babel/ts CJS sets __esModule and puts the real\n"
+          "// default in exports.default; plain CJS default is the whole exports.\n"
+          "export default (__cjs && __cjs.__esModule && Object.prototype.hasOwnProperty.call(__cjs, 'default')) ? __cjs.default : __cjs;\n"
           "export const { %s } = __cjs;\n",
           normalized_path, escaped_path, named_exports);
       } else {
         snprintf(wrapper_code, wrapper_size,
           "// Auto-generated ESM wrapper for CommonJS module: %s\n"
           "const __cjs = require(\"%s\");\n"
-          "export default __cjs;\n",
+          "// Node interop: babel/ts CJS sets __esModule and puts the real\n"
+          "// default in exports.default; plain CJS default is the whole exports.\n"
+          "export default (__cjs && __cjs.__esModule && Object.prototype.hasOwnProperty.call(__cjs, 'default')) ? __cjs.default : __cjs;\n",
           normalized_path, escaped_path);
       }
 
