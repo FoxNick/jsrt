@@ -45,12 +45,14 @@
 
 ## 逐模块审计进度
 
-**Round 19 已完成**：测量方法论修正（hrtime）、6 个伪热点排除、TextDecoder ASCII 快路径（7× 实测收益，双环境部署）。详见 `ENGINE-MODULE-OPTIMIZATION-ROUND19.md`。
+**Round 20 已完成**：cwd 缓存（平台最优方案，process.cwd ~388×、path.resolve 相对路径 ~90-470×，双环境+Nodecat 端到端验证）。详见 `ENGINE-MODULE-OPTIMIZATION-ROUND20.md`。
 
 待深入（按热点+频率排序）：
-- [ ] URL 模块（10.8k 行）— ParseURL 路径、编码、主机名校验（URL.ctor 4µs / reparse 5.8µs）
-- [ ] util（node_util.c）— inspect 嵌入式 JS（10µs，已排除正则/缓存微优化）
-- [ ] Buffer（node_buffer.c 2.1k）— concat/from（已排除 ascii 快路径，负收益）
+- [ ] URL 模块（10.8k 行）— ParseURL 路径、编码、主机名校验（URL.ctor 4µs / reparse 5.8µs；strdup 空串占 7%，风险高暂缓）
+- [ ] util（node_util.c）— inspect 嵌入式 JS（10µs；正则/缓存/闭包外提均已 A/B 排除）
+- [ ] Buffer（node_buffer.c 2.1k）— concat/from（ascii 快路径已排除，负收益）
+- [x] path 模块 — cwd  syscall 已缓存（Round 20）
+- [x] TextDecoder — ASCII 批量解码 7×（Round 19）
 - [ ] fs（fs_promises.c 3.6k / fs_async_core.c 2.75k）
 - [ ] crypto（crypto_subtle.c 3.4k + 各子模块）
 - [ ] http/fetch（fetch.c 3k + parser.c 1.2k）

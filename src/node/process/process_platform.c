@@ -53,7 +53,9 @@ char* jsrt_getcwd(char* buf, size_t size) {
 }
 
 int jsrt_chdir(const char* path) {
-  return _chdir(path);
+  int result = _chdir(path);
+  if (result == 0) jsrt_process_invalidate_cwd_cache();
+  return result;
 }
 
 #else
@@ -86,7 +88,9 @@ char* jsrt_getcwd(char* buf, size_t size) {
 }
 
 int jsrt_chdir(const char* path) {
-  return chdir(path);
+  int result = chdir(path);
+  if (result == 0) jsrt_process_invalidate_cwd_cache();
+  return result;
 }
 
 #endif

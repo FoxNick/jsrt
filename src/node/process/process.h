@@ -40,6 +40,7 @@ int jsrt_process_getppid(void);
 int jsrt_process_gettimeofday(struct timeval* tv, void* tz);
 char* jsrt_process_getcwd(char* buf, size_t size);
 int jsrt_process_chdir(const char* path);
+void jsrt_process_invalidate_cwd_cache(void);
 const char* jsrt_process_platform(void);
 const char* jsrt_process_arch(void);
 

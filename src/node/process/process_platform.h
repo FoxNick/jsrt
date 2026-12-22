@@ -16,6 +16,9 @@ int jsrt_getppid(void);
 int jsrt_gettimeofday(struct timeval* tv, void* tz);
 char* jsrt_getcwd(char* buf, size_t size);
 int jsrt_chdir(const char* path);
+// Invalidate the cached cwd maintained by jsrt_process_getcwd(). Call this
+// from any chdir path so process.cwd()/path.resolve() never return a stale cwd.
+void jsrt_process_invalidate_cwd_cache(void);
 
 // Platform information functions
 const char* jsrt_get_platform(void);

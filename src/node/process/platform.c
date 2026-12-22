@@ -107,10 +107,39 @@ int jsrt_process_gettimeofday(struct timeval* tv, void* tz) {
 #endif
 }
 
+// Cached cwd: getcwd() is a syscall whose cost is platform-dependent (on
+// proot/Android it can be ~270us). Node.js caches cwd in-process and refreshes
+// it only on chdir(); mirror that. Thread-local keeps worker threads isolated.
+// Empty string means "not cached" (a valid cwd is never empty).
+#define JSRT_CWD_CACHE_SIZE 4096
+static __thread char s_cwd_cache[JSRT_CWD_CACHE_SIZE] = "";
+
+void jsrt_process_invalidate_cwd_cache(void) {
+  s_cwd_cache[0] = '\0';
+}
+
 char* jsrt_process_getcwd(char* buf, size_t size) {
 #ifdef _WIN32
-  return jsrt_getcwd_win32(buf, size);
+  if (s_cwd_cache[0] != '\0') {
+    if (strlen(s_cwd_cache) + 1 > size) {
+      return jsrt_getcwd_win32(buf, (int)size);
+    }
+    memcpy(buf, s_cwd_cache, strlen(s_cwd_cache) + 1);
+    return buf;
+  }
+  char* result = jsrt_getcwd_win32(buf, (int)size);
+  if (result && result[0] != '\0' && strlen(result) < sizeof(s_cwd_cache)) {
+    memcpy(s_cwd_cache, result, strlen(result) + 1);
+  }
+  return result;
 #else
+  if (s_cwd_cache[0] != '\0') {
+    size_t len = strlen(s_cwd_cache);
+    if (len + 1 > size)
+      return NULL;
+    memcpy(buf, s_cwd_cache, len + 1);
+    return buf;
+  }
   char* result = getcwd(buf, size);
   if (result == NULL) {
     // Android sandbox: getcwd() may fail with ENOENT when the current
@@ -118,13 +147,16 @@ char* jsrt_process_getcwd(char* buf, size_t size) {
     ssize_t len = readlink("/proc/self/cwd", buf, size - 1);
     if (len > 0) {
       buf[len] = '\0';
-      return buf;
+      result = buf;
     }
     // Final fallback: return empty string instead of NULL to avoid crashes
-    if (size > 0) {
+    else if (size > 0) {
       buf[0] = '\0';
       return buf;
     }
+  }
+  if (result && result[0] != '\0' && strlen(result) < sizeof(s_cwd_cache)) {
+    memcpy(s_cwd_cache, result, strlen(result) + 1);
   }
   return result;
 #endif
@@ -132,10 +164,14 @@ char* jsrt_process_getcwd(char* buf, size_t size) {
 
 int jsrt_process_chdir(const char* path) {
 #ifdef _WIN32
-  return jsrt_chdir_win32(path);
+  int result = jsrt_chdir_win32(path);
 #else
-  return chdir(path);
+  int result = chdir(path);
 #endif
+  if (result == 0) {
+    jsrt_process_invalidate_cwd_cache();  // invalidate cached cwd on chdir
+  }
+  return result;
 }
 
 const char* jsrt_process_platform(void) {

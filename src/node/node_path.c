@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "node_modules.h"
+#include "process/process.h"
 
 #ifdef _WIN32
 #define PATH_SEPARATOR '\\'
@@ -301,7 +302,7 @@ static JSValue js_path_resolve(JSContext* ctx, JSValueConst this_val, int argc, 
   // If still not absolute, prepend current working directory
   if (!absolute) {
     char cwd[4096];
-    if (getcwd(cwd, sizeof(cwd))) {
+    if (jsrt_process_getcwd(cwd, sizeof(cwd))) {
       size_t cwd_len = strlen(cwd);
       size_t need = cwd_len + sep_len + resolved_len + 1;
       if (need > resolved_cap) {
@@ -577,7 +578,7 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
   char* cwd_ptr = NULL;
   size_t cwd_len = 0;
   if (need_cwd) {
-    cwd_ptr = getcwd(cwd, sizeof(cwd));
+    cwd_ptr = jsrt_process_getcwd(cwd, sizeof(cwd));
     cwd_len = cwd_ptr ? strlen(cwd_ptr) : 0;
   }
 
