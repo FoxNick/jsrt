@@ -366,7 +366,7 @@ int JSRT_CmdRunREPL(int argc, char** argv) {
       accumulated_input = malloc(accumulated_size);
       if (!accumulated_input) {
         free(input_line);
-        return NULL;
+        return 0;
       }
       strcpy(accumulated_input, input_line);
     } else {
@@ -377,7 +377,7 @@ int JSRT_CmdRunREPL(int argc, char** argv) {
       if (!grown) {
         free(accumulated_input);
         free(input_line);
-        return NULL;
+        return 0;
       }
       accumulated_input = grown;
       accumulated_input[accumulated_size - 1] = '\n';  // Replace null terminator with newline

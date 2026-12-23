@@ -66,6 +66,15 @@ if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release")
     # addresses and making Android crashes impossible to diagnose.
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=lld -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384")
     set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=lld -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384")
+    # Force dynamic Bionic libc even if the caller passes -static via
+    # CMAKE_EXE_LINKER_FLAGS: static libc breaks getaddrinfo/DNS on Android.
+    # Also drop -libstdc++ injected by NDK r30 toolchain: libc++ is linked
+    # statically below (libc++_static.a) and Android has no libstdc++.so.
+    string(REPLACE "-static" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+    string(REPLACE "-static" "" CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
+    string(REPLACE "-libstdc++" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+    string(REPLACE "-libstdc++" "" CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
+    set(CMAKE_CXX_IMPLICIT_LINK_LIBRARIES "")
     message(STATUS "Android Release build (optimized): -O2 + inlining -fsigned-char + size opt + crash backtrace symbols (NDK r26, API 24+)")
     message(STATUS "  CFLAGS: ${CMAKE_C_FLAGS}")
     message(STATUS "  EXE LDFLAGS: ${CMAKE_EXE_LINKER_FLAGS}")
@@ -817,15 +826,11 @@ elseif(APPLE)
     # libuv already handles pthread linking on Unix systems
     set(JSRT_PLATFORM_LIBS "")
 elseif(ANDROID)
-    # Android needs log library for logging; dl and m for dynamic linking and math
-    # Note: android-posix-semaphore is not a real NDK library; POSIX semaphores
-    # are provided by Bionic libc. libandroid is for JNI/Activity, not needed for standalone.
-    # 静态链接时 NDK 无 liblog.a，__android_log_* 由 libc.a 的 weak stub 提供，去掉 log
-    if(CMAKE_EXE_LINKER_FLAGS MATCHES "-static")
-        set(JSRT_PLATFORM_LIBS dl m)
-    else()
-        set(JSRT_PLATFORM_LIBS dl m log)
-    endif()
+    # Android must link libc/libm/libdl/liblog dynamically: static Bionic libc
+    # has no netd client and never reads /etc/resolv.conf, so getaddrinfo/DNS
+    # fails with EAI_NONAME. libc++ remains static (libc++_static.a +
+    # libc++abi.a below) so no libc++_shared.so is needed on device.
+    set(JSRT_PLATFORM_LIBS dl m log)
 else()
     # Linux and other Unix systems may need explicit dl and m linking
     # Note: libuv already links pthread on Unix systems, so we only add dl and m to avoid duplicates
