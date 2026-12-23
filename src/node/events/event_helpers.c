@@ -69,8 +69,9 @@ JSValue get_or_create_max_listeners(JSContext* ctx, JSValueConst this_val) {
   return max_listeners;
 }
 
-// Global variable to store the current wrapper function being called
-JSValue current_once_wrapper = JS_NULL_STATIC;
+// Per-thread: holds the active once() wrapper JSValue during emit; sharing
+// across worker runtimes would call JS_GetPropertyStr on a foreign JSValue.
+__thread JSValue current_once_wrapper = JS_NULL_STATIC;
 
 // Native secure wrapper for once() functionality
 JSValue once_wrapper_function(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {

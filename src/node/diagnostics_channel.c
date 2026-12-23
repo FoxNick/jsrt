@@ -29,7 +29,10 @@ typedef struct {
   size_t size;
 } ChannelMap;
 
-static ChannelMap* global_channel_map = NULL;
+// Per-thread / per-runtime: DiagnosticChannel holds JSValue subscribers from
+// one JSRuntime. A process-wide map would hand another worker's runtime a
+// foreign JSValue and free ch->name via the wrong runtime's allocator.
+static __thread ChannelMap* global_channel_map = NULL;
 
 // Initialize global channel map
 static ChannelMap* get_channel_map(JSContext* ctx) {

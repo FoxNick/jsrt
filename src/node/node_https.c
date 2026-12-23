@@ -208,8 +208,10 @@ typedef struct https_connection {
   struct https_connection* next;
 } https_connection_t;
 
-static https_connection_t* connection_pool = NULL;
-static int max_pool_size = 5;  // Default max connections per host
+// Connection pool for HTTPS requests with keep-alive support.
+// Per-thread: sockets/ssl state must not be shared across worker runtimes.
+static __thread https_connection_t* connection_pool = NULL;
+static __thread int max_pool_size = 5;  // Default max connections per host
 
 // Find or create connection from pool
 static https_connection_t* get_pooled_connection(const char* hostname, int port, bool keep_alive) {

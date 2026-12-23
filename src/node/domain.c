@@ -26,8 +26,9 @@ typedef struct {
   bool disposed;
 } JSDomain;
 
-// Global domain context
-static JSDomain* current_domain = NULL;
+// Global domain context (per-thread: Node domains are per-isolate; JSDomain
+// holds JSValue members/error_handler belonging to one JSRuntime).
+static __thread JSDomain* current_domain = NULL;
 
 // ============================================================================
 // Domain Constructor and Factory Functions

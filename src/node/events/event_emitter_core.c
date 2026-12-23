@@ -152,7 +152,7 @@ JSValue js_event_emitter_emit(JSContext* ctx, JSValueConst this_val, int argc, J
 
           if (is_once_wrapper) {
             // Set the current wrapper for the once function
-            extern JSValue current_once_wrapper;
+            extern __thread JSValue current_once_wrapper;
             current_once_wrapper = listener;
           }
 
@@ -161,7 +161,7 @@ JSValue js_event_emitter_emit(JSContext* ctx, JSValueConst this_val, int argc, J
 
           if (is_once_wrapper) {
             // Clear the current wrapper
-            extern JSValue current_once_wrapper;
+            extern __thread JSValue current_once_wrapper;
             current_once_wrapper = JS_UNDEFINED;
           }
 

@@ -1107,14 +1107,17 @@ typedef struct {
   JSValue exports;
 } RequireModuleCache;
 
-static RequireModuleCache* module_cache = NULL;
-static size_t module_cache_size = 0;
-static size_t module_cache_capacity = 0;
+// Per-thread runtime-local module state: module_cache holds JSValue exports
+// from one JSRuntime and global_runtime points at that runtime. Sharing these
+// across worker runtimes causes cross-runtime JSValue frees and realloc races.
+static __thread RequireModuleCache* module_cache = NULL;
+static __thread size_t module_cache_size = 0;
+static __thread size_t module_cache_capacity = 0;
 
 // Current module path context for relative require resolution
-static char* current_module_path = NULL;
-static char* entry_module_path = NULL;
-static JSRT_Runtime* global_runtime = NULL;  // Store runtime for updating global require()
+static __thread char* current_module_path = NULL;
+static __thread char* entry_module_path = NULL;
+static __thread JSRT_Runtime* global_runtime = NULL;  // Store runtime for updating global require()
 
 static int get_not_found_strings(const char* module_display, const char* require_display, bool include_require_section,
                                  char** message_out, char** stack_out) {
@@ -1287,11 +1290,20 @@ static JSValue get_cached_module(JSContext* ctx, const char* name) {
 
 static void cache_module(JSContext* ctx, const char* name, JSValue exports) {
   if (module_cache_size >= module_cache_capacity) {
-    module_cache_capacity = module_cache_capacity == 0 ? 16 : module_cache_capacity * 2;
-    module_cache = realloc(module_cache, module_cache_capacity * sizeof(RequireModuleCache));
+    size_t new_capacity = module_cache_capacity == 0 ? 16 : module_cache_capacity * 2;
+    if (new_capacity <= module_cache_capacity)
+      return;
+    RequireModuleCache* grown = realloc(module_cache, new_capacity * sizeof(RequireModuleCache));
+    if (!grown)
+      return;
+    module_cache = grown;
+    module_cache_capacity = new_capacity;
   }
 
-  module_cache[module_cache_size].name = strdup(name);
+  char* name_copy = strdup(name);
+  if (!name_copy)
+    return;
+  module_cache[module_cache_size].name = name_copy;
   module_cache[module_cache_size].exports = JS_DupValue(ctx, exports);
   module_cache_size++;
 }

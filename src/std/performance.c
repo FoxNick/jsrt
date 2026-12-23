@@ -20,11 +20,12 @@
 
 // Monotonic time origin (nanoseconds) captured when the runtime started.
 // Used by performance.now() to compute elapsed time since the time origin.
-static uint64_t performance_time_origin = 0;
+// Per-thread: each worker JSRuntime has its own time origin and timeline.
+static __thread uint64_t performance_time_origin = 0;
 
 // Unix epoch milliseconds captured when the runtime started.
 // Exposed as performance.timeOrigin per the High Resolution Time standard.
-static uint64_t performance_time_origin_unix_ms = 0;
+static __thread uint64_t performance_time_origin_unix_ms = 0;
 
 // Capture the current wall-clock time as Unix epoch milliseconds using
 // clock_gettime(CLOCK_REALTIME). Returns 0 if the clock is unavailable.
@@ -65,11 +66,9 @@ static JSValue JSRT_PerformanceTimeOrigin(JSContext* ctx, JSValueConst this_val,
 // ---------------------------------------------------------------------------
 // Performance Timeline API (mark / measure / getEntries / clear* / toJSON)
 //
-// Entries are stored in a fixed-capacity ring. The runtime assumes a single
-// JSContext (the same assumption made by the static time-origin variables
-// above), so a process-wide static buffer is sufficient. When the buffer is
-// full the oldest entry is evicted, mirroring the spec's behaviour of keeping
-// only the most recent entries.
+// Entries are stored in a thread-local fixed-capacity ring: each worker has its
+// own JSRuntime/performance timeline, so a process-wide buffer races on
+// memmove/strdup and leaks entries across isolated runtimes.
 // ---------------------------------------------------------------------------
 
 #define JSRT_PERF_MAX_ENTRIES 1024
@@ -81,8 +80,8 @@ typedef struct {
   double duration;    // ms (0 for marks)
 } JSRT_PerformanceEntry;
 
-static JSRT_PerformanceEntry perf_entries[JSRT_PERF_MAX_ENTRIES];
-static size_t perf_entry_count = 0;
+static __thread JSRT_PerformanceEntry perf_entries[JSRT_PERF_MAX_ENTRIES];
+static __thread size_t perf_entry_count = 0;
 
 static void JSRT_PerformanceEntryFree(JSRT_PerformanceEntry* e) {
   free(e->name);

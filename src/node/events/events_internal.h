@@ -56,7 +56,7 @@ uint32_t get_array_length(JSContext* ctx, JSValueConst array);
 JSValue get_or_create_max_listeners(JSContext* ctx, JSValueConst this_val);
 
 // Global variable for once wrapper communication
-extern JSValue current_once_wrapper;
+extern __thread JSValue current_once_wrapper;
 
 // Native wrapper functions for security
 JSValue create_once_wrapper(JSContext* ctx, JSValueConst emitter, JSValueConst event_name, JSValueConst listener);
