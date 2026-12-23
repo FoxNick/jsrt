@@ -62,63 +62,49 @@ int validate_hostname_characters_with_scheme_and_port(const char* hostname, cons
   // Check for invalid IPv4-like patterns
   // Per WHATWG URL spec, hostnames that look like IPv4 but are invalid should be rejected
   if (strchr(hostname, '.') != NULL) {
-    // This looks like it might be IPv4 - check if it's valid
-    // According to WHATWG spec, if the last part looks numeric, treat as IPv4
-    char* hostname_copy = strdup(hostname);
-    if (hostname_copy) {
+    // Fast path: only hostnames whose last (possibly trailing-dot-stripped) label
+    // is numeric can be IPv4 attempts. Check on the original buffer first to avoid
+    // strdup'ing every ordinary dotted domain (e.g. a.b.example.com).
+    const char* last_dot = strrchr(hostname, '.');
+    int should_treat_as_ipv4 = 0;
+    const char* inspect_end = hostname + len;
+
+    if (len > 0 && hostname[len - 1] == '.') {
       // Handle trailing dot case (like "1.2.3.4.5.")
-      size_t hostname_len = strlen(hostname_copy);
-      int has_trailing_dot = 0;
+      inspect_end = hostname + len - 1;
+    }
 
-      if (hostname_len > 0 && hostname_copy[hostname_len - 1] == '.') {
-        has_trailing_dot = 1;
-        hostname_copy[hostname_len - 1] = '\0';  // Remove trailing dot for processing
-      }
-
-      char* last_dot = strrchr(hostname_copy, '.');
-      int should_treat_as_ipv4 = 0;
-
-      if (last_dot && last_dot[1] != '\0') {
-        // Check if the last part is numeric
-        char* last_part = last_dot + 1;
-        int last_part_numeric = 1;
-
-        for (size_t i = 0; i < strlen(last_part); i++) {
-          if (last_part[i] < '0' || last_part[i] > '9') {
-            last_part_numeric = 0;
-            break;
-          }
-        }
-
-        // If last part is numeric, treat entire hostname as IPv4 attempt
-        if (last_part_numeric && strlen(last_part) > 0) {
-          should_treat_as_ipv4 = 1;
-        }
-      } else if (has_trailing_dot && hostname_len > 1) {
-        // Special case: if we removed a trailing dot and the remaining has dots,
-        // it might still be an IPv4 attempt (like "1.2.3.4.")
-        if (strchr(hostname_copy, '.') != NULL) {
-          // Find the last segment before the removed dot
-          char* last_dot_after_removal = strrchr(hostname_copy, '.');
-          if (last_dot_after_removal) {
-            char* last_part = last_dot_after_removal + 1;
-            int last_part_numeric = 1;
-
-            for (size_t i = 0; i < strlen(last_part); i++) {
-              if (last_part[i] < '0' || last_part[i] > '9') {
-                last_part_numeric = 0;
-                break;
-              }
-            }
-
-            if (last_part_numeric && strlen(last_part) > 0) {
-              should_treat_as_ipv4 = 1;
-            }
-          }
+    // Find the last dot within [hostname, inspect_end).
+    const char* numeric_dot = NULL;
+    if (last_dot && last_dot < inspect_end) {
+      numeric_dot = last_dot;
+    } else {
+      for (const char* q = inspect_end - 1; q >= hostname; q--) {
+        if (*q == '.') {
+          numeric_dot = q;
+          break;
         }
       }
+    }
+    if (numeric_dot && numeric_dot + 1 < inspect_end && memchr(numeric_dot + 1, '.', (size_t)(inspect_end - numeric_dot - 1)) == NULL) {
+      const char* last_part = numeric_dot + 1;
+      int last_part_numeric = 1;
+      for (const char* q = last_part; q < inspect_end; q++) {
+        if (*q < '0' || *q > '9') {
+          last_part_numeric = 0;
+          break;
+        }
+      }
+      should_treat_as_ipv4 = last_part_numeric;
+    }
 
-      if (should_treat_as_ipv4) {
+    if (should_treat_as_ipv4) {
+      char* hostname_copy = malloc((size_t)(inspect_end - hostname) + 1);
+      if (hostname_copy) {
+        size_t copy_len = (size_t)(inspect_end - hostname);
+        memcpy(hostname_copy, hostname, copy_len);
+        hostname_copy[copy_len] = '\0';
+
         // Split into parts and validate as IPv4
         char* saveptr = NULL;
         char* token = strtok_r(hostname_copy, ".", &saveptr);
@@ -169,9 +155,8 @@ int validate_hostname_characters_with_scheme_and_port(const char* hostname, cons
           free(hostname_copy);
           return 0;  // Invalid IPv4-like hostname
         }
+        free(hostname_copy);
       }
-
-      free(hostname_copy);
     }
   }
 

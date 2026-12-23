@@ -3,17 +3,19 @@
 
 // Simple URL scheme validation
 int is_valid_scheme(const char* scheme) {
-  if (!scheme || strlen(scheme) == 0)
+  if (!scheme || *scheme == '\0')
     return 0;
 
   // First character must be a letter
-  if (!((scheme[0] >= 'a' && scheme[0] <= 'z') || (scheme[0] >= 'A' && scheme[0] <= 'Z'))) {
+  unsigned char c0 = (unsigned char)scheme[0];
+  if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))) {
     return 0;
   }
 
   // Rest can be letters, digits, +, -, .
-  for (size_t i = 1; i < strlen(scheme); i++) {
-    char c = scheme[i];
+  // Single pass: the previous loop called strlen() on every iteration (O(n^2)).
+  for (const char* p = scheme + 1; *p; p++) {
+    char c = *p;
     if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' ||
           c == '.')) {
       return 0;
@@ -22,37 +24,43 @@ int is_valid_scheme(const char* scheme) {
   return 1;
 }
 
-// Check if a protocol is a special scheme per WHATWG URL spec
+// Check if a protocol is a special scheme per WHATWG URL spec.
+// Called ~18 times per new URL(), so it must not allocate: the previous
+// strdup()+lowercase+strcmp loop cost ~64ns/call, i.e. ~1.1us per URL.
+// Comparison is done in place, case-insensitively, with no heap traffic.
 int is_special_scheme(const char* protocol) {
-  if (!protocol || strlen(protocol) == 0)
+  if (!protocol || *protocol == '\0')
     return 0;
 
-  // Remove colon if present and convert to lowercase for comparison
-  char* scheme = strdup(protocol);
-  size_t scheme_len = strlen(scheme);  // Cache length to avoid repeated calls
-  if (scheme_len > 0 && scheme[scheme_len - 1] == ':') {
-    scheme[scheme_len - 1] = '\0';
-    scheme_len--;  // Update cached length
+  // Only one trailing colon is stripped, matching the previous implementation.
+  const char* end = protocol + strlen(protocol);
+  if (end > protocol && end[-1] == ':') {
+    end--;
   }
+  size_t len = (size_t)(end - protocol);
 
-  // Convert scheme to lowercase for case-insensitive comparison
-  for (size_t i = 0; i < scheme_len; i++) {
-    if (scheme[i] >= 'A' && scheme[i] <= 'Z') {
-      scheme[i] = scheme[i] + ('a' - 'A');
-    }
+  // Length first: cheap and rejects most non-special schemes immediately.
+  switch (len) {
+    case 2:  // ws
+      return (protocol[0] | 0x20) == 'w' && (protocol[1] | 0x20) == 's';
+    case 3:  // wss, ftp
+      if ((protocol[0] | 0x20) == 'w')
+        return (protocol[1] | 0x20) == 's' && (protocol[2] | 0x20) == 's';
+      if ((protocol[0] | 0x20) == 'f')
+        return (protocol[1] | 0x20) == 't' && (protocol[2] | 0x20) == 'p';
+      return 0;
+    case 4:  // http, file
+      if ((protocol[0] | 0x20) == 'h')
+        return (protocol[1] | 0x20) == 't' && (protocol[2] | 0x20) == 't' && (protocol[3] | 0x20) == 'p';
+      if ((protocol[0] | 0x20) == 'f')
+        return (protocol[1] | 0x20) == 'i' && (protocol[2] | 0x20) == 'l' && (protocol[3] | 0x20) == 'e';
+      return 0;
+    case 5:  // https
+      return (protocol[0] | 0x20) == 'h' && (protocol[1] | 0x20) == 't' && (protocol[2] | 0x20) == 't' &&
+             (protocol[3] | 0x20) == 'p' && (protocol[4] | 0x20) == 's';
+    default:
+      return 0;
   }
-
-  const char* special_schemes[] = {"http", "https", "ws", "wss", "file", "ftp", NULL};
-  int is_special = 0;
-  for (int i = 0; special_schemes[i]; i++) {
-    if (strcmp(scheme, special_schemes[i]) == 0) {
-      is_special = 1;
-      break;
-    }
-  }
-
-  free(scheme);
-  return is_special;
 }
 
 // Validate credentials according to WHATWG URL specification
@@ -127,6 +135,7 @@ int validate_url_characters(const char* url) {
     return 0;
 
   size_t url_len = strlen(url);  // Compute once for efficiency
+  const char* url_end = url + url_len;
 
   // Reject URLs starting with invalid characters
   // Per WHATWG URL spec and WPT tests, URLs starting with '<' should be rejected
@@ -157,12 +166,21 @@ int validate_url_characters(const char* url) {
     }
   }
 
+  // Hoist authority bounds and fragment position: the original code recomputed
+  // strstr("://")/strpbrk/strlen and strchr(url, '#') per backslash (O(n^2)).
+  const char* authority_start = authority_pattern ? authority_pattern + 3 : NULL;
+  const char* authority_end = NULL;
+  if (authority_start) {
+    authority_end = strpbrk(authority_start, "/?#");
+    if (!authority_end)
+      authority_end = url_end;
+  }
+  const char* fragment_pos = strchr(url, '#');
+
   // If this looks like an absolute URL with authority, validate hostname characters strictly
   if (has_valid_scheme && authority_pattern) {
-    const char* hostname_start = authority_pattern + 3;  // Skip past ://
-    const char* hostname_end = strpbrk(hostname_start, "/?#");
-    if (!hostname_end)
-      hostname_end = url + strlen(url);
+    const char* hostname_start = authority_start;
+    const char* hostname_end = authority_end;
 
     // Check for userinfo (ends at @)
     const char* at_symbol = strchr(hostname_start, '@');
@@ -185,13 +203,7 @@ int validate_url_characters(const char* url) {
 
   // Check for problematic special character patterns in userinfo sections
   // Per WPT tests, certain combinations of special characters should cause URL parsing to fail
-  const char* authority_start = strstr(url, "://");
   if (authority_start) {
-    authority_start += 3;  // Skip past ://
-    const char* authority_end = strpbrk(authority_start, "/?#");
-    if (!authority_end)
-      authority_end = url + strlen(url);
-
     // Check if there's an @ symbol indicating userinfo
     // Note: Must find the RIGHTMOST @ symbol, as @ can appear in userinfo
     const char* at_symbol = NULL;
@@ -228,6 +240,30 @@ int validate_url_characters(const char* url) {
     }
   }
 
+  // Hoist hostname bounds for C0 control checks and backslash scheme detection.
+  const char* c0_hostname_start = NULL;
+  const char* c0_hostname_end = NULL;
+  if (has_valid_scheme && authority_pattern) {
+    c0_hostname_start = authority_start;
+    c0_hostname_end = authority_end;
+    const char* at_symbol = strchr(c0_hostname_start, '@');
+    if (at_symbol && at_symbol < c0_hostname_end)
+      c0_hostname_start = at_symbol + 1;
+  }
+  int backslash_is_special = 0;
+  if (authority_pattern || strchr(url, ':')) {
+    const char* colon_pos = strchr(url, ':');
+    if (colon_pos && colon_pos > url) {
+      size_t colon_scheme_len = (size_t)(colon_pos - url);
+      char scheme_buf[8];
+      if (colon_scheme_len < sizeof(scheme_buf)) {
+        memcpy(scheme_buf, url, colon_scheme_len);
+        scheme_buf[colon_scheme_len] = '\0';
+        backslash_is_special = is_valid_scheme(scheme_buf) && is_special_scheme(scheme_buf);
+      }
+    }
+  }
+
   for (const char* p = url; *p; p++) {
     unsigned char c = (unsigned char)*p;
 
@@ -244,27 +280,13 @@ int validate_url_characters(const char* url) {
 
     // Check for backslashes - allow them in special schemes for normalization
     if (c == '\\') {
-      // Check if this backslash is in a fragment (after #)
-      char* fragment_pos = strchr(url, '#');
-      if (fragment_pos && p >= fragment_pos) {
-        // Backslashes in fragments are always allowed per WHATWG URL spec
+      // Backslashes in fragments are always allowed per WHATWG URL spec
+      if (fragment_pos && p >= fragment_pos)
         continue;
-      }
 
       // Determine if this URL uses a special scheme that allows backslash normalization
-      char* colon_pos = strchr(url, ':');
-      int is_special = 0;
-
-      if (colon_pos && colon_pos > url) {
-        size_t scheme_len = colon_pos - url;
-        char* scheme = malloc(scheme_len + 1);
-        strncpy(scheme, url, scheme_len);
-        scheme[scheme_len] = '\0';
-        is_special = is_valid_scheme(scheme) && is_special_scheme(scheme);
-        free(scheme);
-      }
-
-      if (is_special) {
+      // (hoisted out of the loop; the previous code did strchr + malloc + scheme checks per backslash)
+      if (backslash_is_special) {
         // Special schemes: allow backslashes (they will be normalized later)
         continue;
       } else if (strncmp(url, "file:", 5) == 0) {
@@ -288,23 +310,8 @@ int validate_url_characters(const char* url) {
 
       // Check if we're in a hostname section of a special scheme
       // In hostname context, C0 controls (including null bytes) must be rejected
-      const char* hostname_start = strstr(url, "://");
-      if (hostname_start && has_valid_scheme) {
-        hostname_start += 3;  // Skip past ://
-        const char* hostname_end = strpbrk(hostname_start, "/?#");
-        if (!hostname_end)
-          hostname_end = url + strlen(url);
-
-        // Skip userinfo if present (everything before @)
-        const char* at_symbol = strchr(hostname_start, '@');
-        if (at_symbol && at_symbol < hostname_end) {
-          hostname_start = at_symbol + 1;
-        }
-
-        // If we're in hostname, reject all C0 controls
-        if (p >= hostname_start && p < hostname_end) {
-          return 0;  // C0 controls not allowed in hostnames of special schemes
-        }
+      if (c0_hostname_start && p >= c0_hostname_start && p < c0_hostname_end) {
+        return 0;  // C0 controls not allowed in hostnames of special schemes
       }
 
       // For non-hostname contexts (paths/query/fragment), C0 controls are allowed
@@ -366,9 +373,38 @@ int validate_percent_encoded_characters(const char* url) {
   if (!url)
     return 1;
 
-  size_t url_len = strlen(url);
-  const char* p = url;
+  // Fast path: no percent sign means nothing to validate.
+  if (!strchr(url, '%'))
+    return 1;
 
+  size_t url_len = strlen(url);
+
+  // Hoist the per-sequence invariants out of the scan loop. The previous code
+  // recomputed strstr("://"), strpbrk, strlen and a malloc+strncpy scheme copy
+  // for every %XX sequence (O(n*m) scans plus heap traffic per sequence).
+  const char* authority_start = strstr(url, "://");
+  const char* authority_end = NULL;
+  int is_special = 0;
+  if (authority_start) {
+    authority_start += 3;  // Skip past ://
+    authority_end = strpbrk(authority_start, "/?#");
+    if (!authority_end)
+      authority_end = url + url_len;
+
+    const char* scheme_end = strstr(url, ":");
+    if (scheme_end) {
+      size_t scheme_len = (size_t)(scheme_end - url);
+      // All special schemes are <= 5 chars; longer schemes cannot be special.
+      char scheme_buf[8];
+      if (scheme_len < sizeof(scheme_buf)) {
+        memcpy(scheme_buf, url, scheme_len);
+        scheme_buf[scheme_len] = '\0';
+        is_special = is_special_scheme(scheme_buf);
+      }
+    }
+  }
+
+  const char* p = url;
   while (*p) {
     if (*p == '%') {
       // Check if we have enough characters for a valid percent-encoded sequence
@@ -388,53 +424,18 @@ int validate_percent_encoded_characters(const char* url) {
         // Per WHATWG URL spec, be more permissive with percent-encoded UTF-8 sequences
         // Only reject truly problematic characters that would break URL parsing structure
 
-        // Check if we're in a hostname section
-        const char* authority_start = strstr(url, "://");
-        int in_hostname = 0;
-        if (authority_start) {
-          authority_start += 3;  // Skip past ://
-          const char* authority_end = strpbrk(authority_start, "/?#");
-          if (!authority_end)
-            authority_end = url + strlen(url);
-          in_hostname = (p >= authority_start && p < authority_end);
-        }
-
-        // Per WHATWG URL spec and WPT tests, percent-encoded sequences are valid
-        // even if they represent control characters like null bytes (%00)
-        // The key difference is that %00 in URL text is just a text sequence,
-        // not an actual null byte that would break C string processing
-        // So we allow all percent-encoded sequences to pass validation
-
-        // For hostname contexts in special schemes, be more restrictive
-        if (in_hostname) {
+        if (authority_start && p >= authority_start && p < authority_end) {
           // Per WHATWG URL spec, only null bytes (%00) cause failure in hostnames
           // Other C0 controls (%01-%1F) and DEL (%7F) are allowed (already percent-encoded)
           if (decoded_value == 0x00) {
             return 0;  // Null bytes not allowed in hostnames (all schemes)
           }
 
-          // Additional checks for special schemes
-          // Determine if this is a special scheme
-          int is_special = 0;
-          char* scheme_end = strstr(url, ":");
-          if (scheme_end) {
-            size_t scheme_len = scheme_end - url;
-            char* scheme = malloc(scheme_len + 1);
-            if (scheme) {
-              strncpy(scheme, url, scheme_len);
-              scheme[scheme_len] = '\0';
-              is_special = is_special_scheme(scheme);
-              free(scheme);
-            }
-          }
-
-          if (is_special) {
-            // Reject 0x80 and 0xA0 specifically for special schemes as per WPT tests
-            if (decoded_value == 0x80 || decoded_value == 0xA0) {
-              return 0;  // These bytes cause URL parsing to fail in special schemes
-            }
-            // Allow valid UTF-8 continuation bytes (0x81-0x9F, 0xA1-0xBF)
-            // and other high bytes that may be part of valid UTF-8 sequences
+          // Reject 0x80 and 0xA0 specifically for special schemes as per WPT tests
+          // Allow valid UTF-8 continuation bytes (0x81-0x9F, 0xA1-0xBF)
+          // and other high bytes that may be part of valid UTF-8 sequences
+          if (is_special && (decoded_value == 0x80 || decoded_value == 0xA0)) {
+            return 0;  // These bytes cause URL parsing to fail in special schemes
           }
         }
 
