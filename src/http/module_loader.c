@@ -214,10 +214,13 @@ JSModuleDef* jsrt_load_http_module(JSContext* ctx, const char* url) {
   jsrt_http_module_init();
 
   // Check cache first
-  JSRT_HttpCacheEntry* cached = jsrt_http_cache_get(g_http_cache, url);
-  if (cached && !jsrt_http_cache_is_expired(cached)) {
+  size_t cached_size = 0;
+  char* cached = jsrt_http_cache_get(g_http_cache, url, &cached_size);
+  if (cached) {
     JSRT_Debug("jsrt_load_http_module: loading from cache for '%s'", url);
-    return compile_module_from_string(ctx, url, cached->data, cached->size);
+    JSModuleDef* module = compile_module_from_string(ctx, url, cached, cached_size);
+    free(cached);
+    return module;
   }
 
   // Download module
@@ -293,8 +296,9 @@ JSValue jsrt_require_http_module(JSContext* ctx, const char* url) {
   jsrt_http_module_init();
 
   // Check cache first
-  JSRT_HttpCacheEntry* cached = jsrt_http_cache_get(g_http_cache, url);
-  if (cached && !jsrt_http_cache_is_expired(cached)) {
+  size_t cached_size = 0;
+  char* cached = jsrt_http_cache_get(g_http_cache, url, &cached_size);
+  if (cached) {
     JSRT_Debug("jsrt_require_http_module: loading from cache for '%s'", url);
 
     // For CommonJS, execute the cached code directly and return module.exports
@@ -309,7 +313,8 @@ JSValue jsrt_require_http_module(JSContext* ctx, const char* url) {
 
     // Clean and execute the cached CommonJS code
     size_t cleaned_len;
-    char* cleaned_source = clean_js_content(cached->data, cached->size, &cleaned_len);
+    char* cleaned_source = clean_js_content(cached, cached_size, &cleaned_len);
+    free(cached);
 
     if (!cleaned_source) {
       JSRT_Debug("jsrt_require_http_module: failed to clean cached source from '%s'", url);

@@ -39,7 +39,6 @@ static void init_ssl() {
     ssl_initialized = 1;
   }
 }
-
 // Parse URL into components
 typedef struct {
   char* scheme;
@@ -142,9 +141,16 @@ JSRT_HttpResponse JSRT_HttpGetWithOptions(const char* url, const char* user_agen
     return response;
   }
 
-  // Resolve hostname
-  struct hostent* server = gethostbyname(parsed.host);
-  if (!server) {
+  // Resolve hostname. gethostbyname() returns a process-wide static buffer,
+  // so concurrent module loads from worker threads read each other's results
+  // (same class of bug as strtok). getaddrinfo() is the thread-safe form.
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%d", parsed.port);
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* res = NULL;
+  if (getaddrinfo(parsed.host, port_str, &hints, &res) != 0 || !res) {
     close(sockfd);
     response.error = JSRT_HTTP_ERROR_NETWORK;
     response.status_text = strdup("Failed to resolve hostname");
@@ -153,12 +159,9 @@ JSRT_HttpResponse JSRT_HttpGetWithOptions(const char* url, const char* user_agen
   }
 
   // Connect to server
-  struct sockaddr_in serv_addr = {0};
-  serv_addr.sin_family = AF_INET;
-  serv_addr.sin_port = htons(parsed.port);
-  memcpy(&serv_addr.sin_addr.s_addr, server->h_addr, server->h_length);
-
-  if (connect(sockfd, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+  int connected = connect(sockfd, res->ai_addr, res->ai_addrlen);
+  freeaddrinfo(res);
+  if (connected < 0) {
     close(sockfd);
     response.error = JSRT_HTTP_ERROR_NETWORK;
     response.status_text = strdup("Failed to connect");

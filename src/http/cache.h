@@ -22,8 +22,11 @@ typedef struct JSRT_HttpCache JSRT_HttpCache;
 // Create a new HTTP cache with maximum number of entries
 JSRT_HttpCache* jsrt_http_cache_create(size_t max_entries);
 
-// Get a cached entry (returns NULL if not found or expired)
-JSRT_HttpCacheEntry* jsrt_http_cache_get(JSRT_HttpCache* cache, const char* url);
+// Get a cached body (returns NULL if not found or expired).
+// The returned buffer is a copy owned by the caller; free() it when done.
+// `*out_size` receives the body length. Expired entries are dropped here, so
+// a non-NULL result is always safe to use.
+char* jsrt_http_cache_get(JSRT_HttpCache* cache, const char* url, size_t* out_size);
 
 // Put an entry in the cache
 void jsrt_http_cache_put(JSRT_HttpCache* cache, const char* url, const char* data, size_t size, const char* etag,

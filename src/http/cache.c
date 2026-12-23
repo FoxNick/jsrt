@@ -5,8 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <uv.h>
 
-// HTTP cache implementation using a simple hash table with LRU eviction
+// HTTP cache: hash table + LRU eviction.
+//
+// Every public operation takes cache->mutex. Concurrent module loads from
+// worker threads raced on the hash buckets and the LRU doubly-linked list
+// (SIGSEGV and "malloc(): unaligned tcache chunk detected", reproduced with 8
+// workers importing http:// modules). Internal helpers below are *_locked and
+// require the mutex to be held by the caller.
 typedef struct CacheNode {
   JSRT_HttpCacheEntry entry;
   struct CacheNode* next;
@@ -28,6 +35,8 @@ struct JSRT_HttpCache {
   CacheNode* lru_tail;
 
   time_t default_ttl;  // Default time to live in seconds
+
+  uv_mutex_t mutex;
 };
 
 // Simple hash function for URLs
@@ -114,166 +123,9 @@ static void evict_lru(JSRT_HttpCache* cache) {
   free(lru_node);
 }
 
-JSRT_HttpCache* jsrt_http_cache_create(size_t max_entries) {
-  if (max_entries == 0) {
-    max_entries = 100;  // Default size
-  }
-
-  JSRT_HttpCache* cache = malloc(sizeof(JSRT_HttpCache));
-  if (!cache) {
-    return NULL;
-  }
-
-  // Use a bucket count that's a prime number roughly equal to max_entries
-  cache->bucket_count = max_entries > 100 ? 101 : 53;
-  cache->buckets = calloc(cache->bucket_count, sizeof(CacheNode*));
-  if (!cache->buckets) {
-    free(cache);
-    return NULL;
-  }
-
-  cache->max_entries = max_entries;
-  cache->current_entries = 0;
-  cache->total_size_bytes = 0;
-  cache->hits = 0;
-  cache->misses = 0;
-  cache->lru_head = NULL;
-  cache->lru_tail = NULL;
-
-  // Get default TTL from config
-  JSRT_HttpConfig* config = jsrt_http_config_init();
-  cache->default_ttl = config ? 3600 : 3600;  // 1 hour default
-
-  const char* ttl_env = getenv("JSRT_HTTP_MODULES_CACHE_TTL");
-  if (ttl_env) {
-    cache->default_ttl = (time_t)atol(ttl_env);
-  }
-
-  return cache;
-}
-
-JSRT_HttpCacheEntry* jsrt_http_cache_get(JSRT_HttpCache* cache, const char* url) {
-  if (!cache || !url) {
-    return NULL;
-  }
-
-  size_t bucket = hash_url(url, cache->bucket_count);
-  CacheNode* current = cache->buckets[bucket];
-
-  while (current) {
-    if (strcmp(current->entry.url, url) == 0) {
-      // Check if expired
-      if (jsrt_http_cache_is_expired(&current->entry)) {
-        jsrt_http_cache_remove(cache, url);
-        cache->misses++;
-        return NULL;
-      }
-
-      // Move to front of LRU list
-      move_to_front(cache, current);
-      cache->hits++;
-      return &current->entry;
-    }
-    current = current->next;
-  }
-
-  cache->misses++;
-  return NULL;
-}
-
-void jsrt_http_cache_put(JSRT_HttpCache* cache, const char* url, const char* data, size_t size, const char* etag,
-                         const char* last_modified) {
-  if (!cache || !url || !data) {
-    return;
-  }
-
-  // Check if entry already exists
-  JSRT_HttpCacheEntry* existing = jsrt_http_cache_get(cache, url);
-  if (existing) {
-    // Update existing entry
-    free(existing->data);
-    free(existing->etag);
-    free(existing->last_modified);
-
-    existing->data = malloc(size + 1);
-    if (existing->data) {
-      memcpy(existing->data, data, size);
-      existing->data[size] = '\0';
-      existing->size = size;
-    }
-
-    existing->etag = etag ? strdup(etag) : NULL;
-    existing->last_modified = last_modified ? strdup(last_modified) : NULL;
-    existing->cached_at = time(NULL);
-    existing->expires_at = existing->cached_at + cache->default_ttl;
-
-    return;
-  }
-
-  // Evict entries if we're at capacity
-  while (cache->current_entries >= cache->max_entries) {
-    evict_lru(cache);
-  }
-
-  // Create new node
-  CacheNode* node = malloc(sizeof(CacheNode));
-  if (!node) {
-    return;
-  }
-
-  // Initialize entry
-  node->entry.url = strdup(url);
-  node->entry.data = malloc(size + 1);
-  if (!node->entry.data) {
-    free(node->entry.url);
-    free(node);
-    return;
-  }
-
-  memcpy(node->entry.data, data, size);
-  node->entry.data[size] = '\0';
-  node->entry.size = size;
-  node->entry.etag = etag ? strdup(etag) : NULL;
-  node->entry.last_modified = last_modified ? strdup(last_modified) : NULL;
-  node->entry.cached_at = time(NULL);
-  node->entry.expires_at = node->entry.cached_at + cache->default_ttl;
-
-  node->last_accessed = node->entry.cached_at;
-
-  // Insert into hash table
-  size_t bucket = hash_url(url, cache->bucket_count);
-  node->next = cache->buckets[bucket];
-  cache->buckets[bucket] = node;
-
-  // Insert at front of LRU list
-  node->prev = NULL;
-  if (cache->lru_head) {
-    cache->lru_head->prev = node;
-    node->next = cache->lru_head;
-  } else {
-    cache->lru_tail = node;
-    node->next = NULL;
-  }
-  cache->lru_head = node;
-
-  cache->current_entries++;
-  cache->total_size_bytes += size;
-}
-
-bool jsrt_http_cache_is_expired(JSRT_HttpCacheEntry* entry) {
-  if (!entry) {
-    return true;
-  }
-
-  time_t now = time(NULL);
-  return now > entry->expires_at;
-}
-
-void jsrt_http_cache_remove(JSRT_HttpCache* cache, const char* url) {
-  if (!cache || !url) {
-    return;
-  }
-
+// Remove the node for `url`; returns the freed node's next pointer, or NULL
+// when the URL was not cached.
+static void remove_node(JSRT_HttpCache* cache, const char* url) {
   size_t bucket = hash_url(url, cache->bucket_count);
   CacheNode** current = &cache->buckets[bucket];
 
@@ -306,11 +158,202 @@ void jsrt_http_cache_remove(JSRT_HttpCache* cache, const char* url) {
       free(to_remove->entry.etag);
       free(to_remove->entry.last_modified);
       free(to_remove);
-
       return;
     }
     current = &(*current)->next;
   }
+}
+
+// Look up a live (non-expired) node, refreshing its LRU position.
+static CacheNode* lookup_locked(JSRT_HttpCache* cache, const char* url) {
+  size_t bucket = hash_url(url, cache->bucket_count);
+  CacheNode* current = cache->buckets[bucket];
+
+  while (current) {
+    if (strcmp(current->entry.url, url) == 0) {
+      if (jsrt_http_cache_is_expired(&current->entry)) {
+        remove_node(cache, url);
+        return NULL;
+      }
+      move_to_front(cache, current);
+      return current;
+    }
+    current = current->next;
+  }
+  return NULL;
+}
+
+JSRT_HttpCache* jsrt_http_cache_create(size_t max_entries) {
+  if (max_entries == 0) {
+    max_entries = 100;  // Default size
+  }
+
+  JSRT_HttpCache* cache = malloc(sizeof(JSRT_HttpCache));
+  if (!cache) {
+    return NULL;
+  }
+
+  // Use a bucket count that's a prime number roughly equal to max_entries
+  cache->bucket_count = max_entries > 100 ? 101 : 53;
+  cache->buckets = calloc(cache->bucket_count, sizeof(CacheNode*));
+  if (!cache->buckets) {
+    free(cache);
+    return NULL;
+  }
+
+  cache->max_entries = max_entries;
+  cache->current_entries = 0;
+  cache->total_size_bytes = 0;
+  cache->hits = 0;
+  cache->misses = 0;
+  cache->lru_head = NULL;
+  cache->lru_tail = NULL;
+  uv_mutex_init(&cache->mutex);
+
+  // Get default TTL from config
+  JSRT_HttpConfig* config = jsrt_http_config_init();
+  cache->default_ttl = config ? 3600 : 3600;  // 1 hour default
+
+  const char* ttl_env = getenv("JSRT_HTTP_MODULES_CACHE_TTL");
+  if (ttl_env) {
+    cache->default_ttl = (time_t)atol(ttl_env);
+  }
+
+  return cache;
+}
+
+// Returns a COPY of the cached body. The previous API handed out a pointer
+// into the cache, which another thread could evict and free before the caller
+// finished reading it. `*out_size` receives the body length.
+char* jsrt_http_cache_get(JSRT_HttpCache* cache, const char* url, size_t* out_size) {
+  if (out_size) *out_size = 0;
+  if (!cache || !url) {
+    return NULL;
+  }
+
+  uv_mutex_lock(&cache->mutex);
+  CacheNode* node = lookup_locked(cache, url);
+  char* copy = NULL;
+  if (node) {
+    cache->hits++;
+    copy = malloc(node->entry.size + 1);
+    if (copy) {
+      memcpy(copy, node->entry.data, node->entry.size);
+      copy[node->entry.size] = '\0';
+      if (out_size) *out_size = node->entry.size;
+    }
+  } else {
+    cache->misses++;
+  }
+  uv_mutex_unlock(&cache->mutex);
+
+  return copy;
+}
+
+void jsrt_http_cache_put(JSRT_HttpCache* cache, const char* url, const char* data, size_t size, const char* etag,
+                         const char* last_modified) {
+  if (!cache || !url || !data) {
+    return;
+  }
+
+  uv_mutex_lock(&cache->mutex);
+
+  // Update the existing entry in place, or insert a new one.
+  CacheNode* existing = lookup_locked(cache, url);
+  if (existing) {
+    free(existing->entry.data);
+    free(existing->entry.etag);
+    free(existing->entry.last_modified);
+
+    existing->entry.data = malloc(size + 1);
+    if (existing->entry.data) {
+      memcpy(existing->entry.data, data, size);
+      existing->entry.data[size] = '\0';
+      existing->entry.size = size;
+    } else {
+      existing->entry.size = 0;
+    }
+
+    existing->entry.etag = etag ? strdup(etag) : NULL;
+    existing->entry.last_modified = last_modified ? strdup(last_modified) : NULL;
+    existing->entry.cached_at = time(NULL);
+    existing->entry.expires_at = existing->entry.cached_at + cache->default_ttl;
+
+    uv_mutex_unlock(&cache->mutex);
+    return;
+  }
+
+  // Evict entries if we're at capacity
+  while (cache->current_entries >= cache->max_entries) {
+    evict_lru(cache);
+  }
+
+  // Create new node
+  CacheNode* node = malloc(sizeof(CacheNode));
+  if (!node) {
+    uv_mutex_unlock(&cache->mutex);
+    return;
+  }
+
+  // Initialize entry
+  node->entry.url = strdup(url);
+  node->entry.data = malloc(size + 1);
+  if (!node->entry.data) {
+    free(node->entry.url);
+    free(node);
+    uv_mutex_unlock(&cache->mutex);
+    return;
+  }
+
+  memcpy(node->entry.data, data, size);
+  node->entry.data[size] = '\0';
+  node->entry.size = size;
+  node->entry.etag = etag ? strdup(etag) : NULL;
+  node->entry.last_modified = last_modified ? strdup(last_modified) : NULL;
+  node->entry.cached_at = time(NULL);
+  node->entry.expires_at = node->entry.cached_at + cache->default_ttl;
+
+  node->last_accessed = node->entry.cached_at;
+
+  // Insert into hash table
+  size_t bucket = hash_url(url, cache->bucket_count);
+  node->next = cache->buckets[bucket];
+  cache->buckets[bucket] = node;
+
+  // Insert at front of LRU list
+  node->prev = NULL;
+  if (cache->lru_head) {
+    cache->lru_head->prev = node;
+    node->next = cache->lru_head;
+  } else {
+    cache->lru_tail = node;
+    node->next = NULL;
+  }
+  cache->lru_head = node;
+
+  cache->current_entries++;
+  cache->total_size_bytes += size;
+
+  uv_mutex_unlock(&cache->mutex);
+}
+
+bool jsrt_http_cache_is_expired(JSRT_HttpCacheEntry* entry) {
+  if (!entry) {
+    return true;
+  }
+
+  time_t now = time(NULL);
+  return now > entry->expires_at;
+}
+
+void jsrt_http_cache_remove(JSRT_HttpCache* cache, const char* url) {
+  if (!cache || !url) {
+    return;
+  }
+
+  uv_mutex_lock(&cache->mutex);
+  remove_node(cache, url);
+  uv_mutex_unlock(&cache->mutex);
 }
 
 void jsrt_http_cache_clear(JSRT_HttpCache* cache) {
@@ -318,6 +361,7 @@ void jsrt_http_cache_clear(JSRT_HttpCache* cache) {
     return;
   }
 
+  uv_mutex_lock(&cache->mutex);
   for (size_t i = 0; i < cache->bucket_count; i++) {
     CacheNode* current = cache->buckets[i];
     while (current) {
@@ -338,6 +382,7 @@ void jsrt_http_cache_clear(JSRT_HttpCache* cache) {
   cache->total_size_bytes = 0;
   cache->lru_head = NULL;
   cache->lru_tail = NULL;
+  uv_mutex_unlock(&cache->mutex);
 }
 
 void jsrt_http_cache_free(JSRT_HttpCache* cache) {
@@ -346,6 +391,7 @@ void jsrt_http_cache_free(JSRT_HttpCache* cache) {
   }
 
   jsrt_http_cache_clear(cache);
+  uv_mutex_destroy(&cache->mutex);
   free(cache->buckets);
   free(cache);
 }
@@ -354,11 +400,13 @@ JSRT_HttpCacheStats jsrt_http_cache_get_stats(JSRT_HttpCache* cache) {
   JSRT_HttpCacheStats stats = {0};
 
   if (cache) {
+    uv_mutex_lock(&cache->mutex);
     stats.total_entries = cache->current_entries;
     stats.max_entries = cache->max_entries;
     stats.total_size_bytes = cache->total_size_bytes;
     stats.hits = cache->hits;
     stats.misses = cache->misses;
+    uv_mutex_unlock(&cache->mutex);
   }
 
   return stats;

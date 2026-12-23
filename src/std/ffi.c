@@ -73,10 +73,37 @@ typedef struct {
 #endif
 } jsrt_ffi_function_t;
 
-// Global storage for FFI function metadata
-static JSValue ffi_functions_map;
-static int next_function_id = 1;
-static bool ffi_initialized = false;
+// Global storage for FFI function metadata.
+//
+// This used to be a single process-wide JSValue object. JSValues belong to the
+// runtime that created them, so a second runtime (worker_threads) writing into
+// the first runtime's object corrupted the heap - SIGSEGV 4/4 with one worker.
+// Only scalars were ever stored here, so plain C entries with a mutex remove
+// the cross-runtime hazard entirely.
+typedef struct {
+  jsrt_ffi_type_t return_type;
+  int arg_count;
+  void* func_ptr;
+} ffi_function_entry_t;
+
+static ffi_function_entry_t* ffi_functions = NULL;
+static int ffi_functions_count = 0;
+static int ffi_functions_capacity = 0;
+static uv_mutex_t ffi_functions_mutex;
+static uv_once_t ffi_functions_mutex_once = UV_ONCE_INIT;
+
+static void ffi_functions_mutex_init(void) {
+  uv_mutex_init(&ffi_functions_mutex);
+}
+
+static void ffi_functions_lock(void) {
+  uv_once(&ffi_functions_mutex_once, ffi_functions_mutex_init);
+  uv_mutex_lock(&ffi_functions_mutex);
+}
+
+static void ffi_functions_unlock(void) {
+  uv_mutex_unlock(&ffi_functions_mutex);
+}
 
 // Function wrapper data structure
 typedef struct {
@@ -146,62 +173,49 @@ struct ffi_struct_def {
 
 // Store function metadata for lookup during calls
 static int store_function_metadata(JSContext* ctx, jsrt_ffi_function_t* func) {
-  if (!ffi_initialized) {
-    ffi_functions_map = JS_NewObject(ctx);
-    ffi_initialized = true;
+  (void)ctx;
+
+  ffi_functions_lock();
+  if (ffi_functions_count >= ffi_functions_capacity) {
+    int new_capacity = ffi_functions_capacity == 0 ? 16 : ffi_functions_capacity * 2;
+    ffi_function_entry_t* grown = realloc(ffi_functions, (size_t)new_capacity * sizeof(ffi_function_entry_t));
+    if (!grown) {
+      ffi_functions_unlock();
+      return -1;
+    }
+    ffi_functions = grown;
+    ffi_functions_capacity = new_capacity;
   }
 
-  int function_id = next_function_id++;
-  char id_str[32];
-  snprintf(id_str, sizeof(id_str), "%d", function_id);
+  int function_id = ffi_functions_count;
+  ffi_functions[function_id].return_type = func->return_type;
+  ffi_functions[function_id].arg_count = func->arg_count;
+  ffi_functions[function_id].func_ptr = func->func_ptr;
+  ffi_functions_count++;
+  ffi_functions_unlock();
 
-  // Create metadata object
-  JSValue metadata = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, metadata, "return_type", JS_NewInt32(ctx, func->return_type));
-  JS_SetPropertyStr(ctx, metadata, "arg_count", JS_NewInt32(ctx, func->arg_count));
-  JS_SetPropertyStr(ctx, metadata, "func_ptr", JS_NewInt64(ctx, (intptr_t)func->func_ptr));
-
-  JS_SetPropertyStr(ctx, ffi_functions_map, id_str, metadata);
   return function_id;
 }
 
 // Retrieve function metadata during calls
 static bool get_function_metadata_by_id(JSContext* ctx, int function_id, jsrt_ffi_function_t* func) {
-  if (!ffi_initialized) {
+  (void)ctx;
+
+  ffi_functions_lock();
+  if (function_id < 0 || function_id >= ffi_functions_count) {
+    ffi_functions_unlock();
     return false;
   }
 
-  char id_str[32];
-  snprintf(id_str, sizeof(id_str), "%d", function_id);
+  ffi_function_entry_t entry = ffi_functions[function_id];
+  ffi_functions_unlock();
 
-  JSValue metadata = JS_GetPropertyStr(ctx, ffi_functions_map, id_str);
-  if (JS_IsUndefined(metadata)) {
-    return false;
-  }
+  func->return_type = entry.return_type;
+  func->arg_count = entry.arg_count;
+  func->arg_types = NULL;
+  func->func_ptr = entry.func_ptr;
 
-  JSValue return_type_val = JS_GetPropertyStr(ctx, metadata, "return_type");
-  JSValue arg_count_val = JS_GetPropertyStr(ctx, metadata, "arg_count");
-  JSValue func_ptr_val = JS_GetPropertyStr(ctx, metadata, "func_ptr");
-
-  int32_t return_type, arg_count;
-  int64_t stored_ptr;
-
-  bool success = (JS_ToInt32(ctx, &return_type, return_type_val) == 0) &&
-                 (JS_ToInt32(ctx, &arg_count, arg_count_val) == 0) && (JS_ToInt64(ctx, &stored_ptr, func_ptr_val) == 0);
-
-  if (success) {
-    func->return_type = (jsrt_ffi_type_t)return_type;
-    func->arg_count = arg_count;
-    func->arg_types = NULL;
-    func->func_ptr = (void*)(intptr_t)stored_ptr;
-  }
-
-  JS_FreeValue(ctx, return_type_val);
-  JS_FreeValue(ctx, arg_count_val);
-  JS_FreeValue(ctx, func_ptr_val);
-  JS_FreeValue(ctx, metadata);
-
-  return success;
+  return entry.func_ptr != NULL;
 }
 
 // Convert string to FFI type
@@ -1684,25 +1698,33 @@ static JSValue ffi_array_length(JSContext* ctx, JSValueConst this_val, int argc,
   return length_val;
 }
 
-// Global callback registry to track active callbacks
+// Global callback registry to track active callbacks.
+// Locked: register_callback() reallocs this array, and concurrent ffi.Callback()
+// calls from worker threads corrupted the heap ("double free or corruption (!prev)",
+// "realloc(): invalid old size", SIGABRT 2/2).
 static ffi_callback_t** g_callback_registry = NULL;
 static int g_callback_count = 0;
 static int g_callback_capacity = 0;
 
 // Register a callback in the global registry
 static int register_callback(ffi_callback_t* callback) {
+  ffi_functions_lock();
   if (g_callback_count >= g_callback_capacity) {
     int new_capacity = g_callback_capacity == 0 ? 16 : g_callback_capacity * 2;
     ffi_callback_t** new_registry = realloc(g_callback_registry, new_capacity * sizeof(ffi_callback_t*));
     if (!new_registry) {
+      ffi_functions_unlock();
       return -1;
     }
     g_callback_registry = new_registry;
     g_callback_capacity = new_capacity;
   }
 
-  g_callback_registry[g_callback_count] = callback;
-  return g_callback_count++;
+  int callback_id = g_callback_count;
+  g_callback_registry[callback_id] = callback;
+  g_callback_count++;
+  ffi_functions_unlock();
+  return callback_id;
 }
 
 // Forward declarations for callback trampolines
@@ -1714,14 +1736,15 @@ static uintptr_t callback_trampoline_4(uintptr_t arg1, uintptr_t arg2, uintptr_t
 
 // Generic callback handler that calls JavaScript from C
 static uintptr_t handle_callback(int callback_id, int argc, uintptr_t* args) {
-  if (callback_id < 0 || callback_id >= g_callback_count) {
-    JSRT_Debug("FFI: Invalid callback ID: %d", callback_id);
-    return 0;
+  ffi_functions_lock();
+  ffi_callback_t* callback = NULL;
+  if (callback_id >= 0 && callback_id < g_callback_count) {
+    callback = g_callback_registry[callback_id];
   }
+  ffi_functions_unlock();
 
-  ffi_callback_t* callback = g_callback_registry[callback_id];
   if (!callback || !callback->ctx) {
-    JSRT_Debug("FFI: Invalid callback or context");
+    JSRT_Debug("FFI: Invalid callback ID or context");
     return 0;
   }
 
@@ -2345,25 +2368,32 @@ static JSValue ffi_call_async(JSContext* ctx, JSValueConst this_val, int argc, J
   return promise;
 }
 
-// Global struct registry
+// Global struct registry.
+// Locked for the same reason as the callback registry: register_struct()
+// reallocs this array while another thread may be reading it in find_struct().
 static ffi_struct_def_t** g_struct_registry = NULL;
 static int g_struct_count = 0;
 static int g_struct_capacity = 0;
 
 // Register a struct definition
 static int register_struct(ffi_struct_def_t* struct_def) {
+  ffi_functions_lock();
   if (g_struct_count >= g_struct_capacity) {
     int new_capacity = g_struct_capacity == 0 ? 16 : g_struct_capacity * 2;
     ffi_struct_def_t** new_registry = realloc(g_struct_registry, new_capacity * sizeof(ffi_struct_def_t*));
     if (!new_registry) {
+      ffi_functions_unlock();
       return -1;
     }
     g_struct_registry = new_registry;
     g_struct_capacity = new_capacity;
   }
 
-  g_struct_registry[g_struct_count] = struct_def;
-  return g_struct_count++;
+  int struct_id = g_struct_count;
+  g_struct_registry[struct_id] = struct_def;
+  g_struct_count++;
+  ffi_functions_unlock();
+  return struct_id;
 }
 
 // Forward declarations
@@ -2487,12 +2517,16 @@ static size_t calculate_complex_field_size(const jsrt_field_descriptor_t* field)
 
 // Find struct definition by name
 static ffi_struct_def_t* find_struct(const char* name) {
+  ffi_struct_def_t* found = NULL;
+  ffi_functions_lock();
   for (int i = 0; i < g_struct_count; i++) {
     if (g_struct_registry[i] && g_struct_registry[i]->name && strcmp(g_struct_registry[i]->name, name) == 0) {
-      return g_struct_registry[i];
+      found = g_struct_registry[i];
+      break;
     }
   }
-  return NULL;
+  ffi_functions_unlock();
+  return found;
 }
 
 // Calculate size and alignment for basic types
@@ -2742,16 +2776,11 @@ JSValue JSRT_CreateFFIModule(JSContext* ctx) {
 
 // Cleanup FFI module
 void JSRT_RuntimeCleanupStdFFI(JSContext* ctx) {
-  // Clean up global ffi_functions_map if it was initialized
-  if (ffi_initialized) {
-    JSRT_Debug("FFI: Cleaning up global ffi_functions_map");
-    JS_FreeValue(ctx, ffi_functions_map);
-    ffi_initialized = false;
-  }
-
-  // Reset function ID counter
-  next_function_id = 1;
-
+  (void)ctx;
+  // The function-metadata table is process-wide and holds no JSValues, so it
+  // is NOT released here: every runtime teardown (each worker included) calls
+  // this, and other runtimes may still hold FFI function wrappers pointing at
+  // these entries. Entries stay valid until process exit.
   JSRT_Debug("FFI: FFI module cleanup completed");
 }
 
