@@ -364,12 +364,22 @@ int JSRT_CmdRunREPL(int argc, char** argv) {
       // First line
       accumulated_size = strlen(input_line) + 1;
       accumulated_input = malloc(accumulated_size);
+      if (!accumulated_input) {
+        free(input_line);
+        return NULL;
+      }
       strcpy(accumulated_input, input_line);
     } else {
       // Continuation line - append with newline
       size_t line_len = strlen(input_line);
       size_t new_size = accumulated_size + line_len + 1;  // +1 for newline (null terminator reused)
-      accumulated_input = realloc(accumulated_input, new_size);
+      char* grown = realloc(accumulated_input, new_size);
+      if (!grown) {
+        free(accumulated_input);
+        free(input_line);
+        return NULL;
+      }
+      accumulated_input = grown;
       accumulated_input[accumulated_size - 1] = '\n';  // Replace null terminator with newline
       strcpy(accumulated_input + accumulated_size, input_line);
       accumulated_size = new_size;

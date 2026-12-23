@@ -301,7 +301,16 @@ static JSValue js_process_on(JSContext* ctx, JSValueConst this_val, int argc, JS
 
   // Add listener to list
   EventListener* listener = malloc(sizeof(EventListener));
+  if (!listener) {
+    JS_FreeCString(ctx, event_name);
+    return JS_ThrowOutOfMemory(ctx);
+  }
   listener->event_name = strdup(event_name);
+  if (!listener->event_name) {
+    free(listener);
+    JS_FreeCString(ctx, event_name);
+    return JS_ThrowOutOfMemory(ctx);
+  }
   listener->callback = JS_DupValue(ctx, callback);
   listener->next = ipc->listeners;
   ipc->listeners = listener;

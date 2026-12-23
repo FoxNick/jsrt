@@ -145,7 +145,12 @@ void stream_emit(JSContext* ctx, JSValueConst stream_obj, const char* event_name
   }
 
   // Build arguments array: [event_name, ...argv]
-  JSValue* args = malloc(sizeof(JSValue) * (argc + 1));
+  JSValue* args = malloc(sizeof(JSValue) * (size_t)(argc + 1));
+  if (!args) {
+    JS_FreeValue(ctx, emit_method);
+    JS_FreeValue(ctx, event_emitter);
+    return;
+  }
   args[0] = JS_NewString(ctx, event_name);
   for (int i = 0; i < argc; i++) {
     args[i + 1] = JS_DupValue(ctx, argv[i]);
