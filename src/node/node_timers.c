@@ -18,18 +18,29 @@ typedef struct {
   bool is_cleared;
 } NodeImmediate;
 
-static uint64_t next_immediate_id = 1;
-static NodeImmediate** immediates = NULL;
-static size_t immediate_count = 0;
-static size_t immediate_capacity = 0;
+// Per-thread state: each worker has its own JSRuntime/uv_loop on its own OS
+// thread (uv_thread_create). A process-wide static array caused concurrent
+// realloc/free and cross-runtime JSValue/JSContext misuse (reproduced as
+// "[uninitialized]" uncaught exceptions under concurrent setImmediate).
+static __thread uint64_t next_immediate_id = 1;
+static __thread NodeImmediate** immediates = NULL;
+static __thread size_t immediate_count = 0;
+static __thread size_t immediate_capacity = 0;
 
-// Add immediate to tracking array
-static void add_immediate(NodeImmediate* immediate) {
+// Add immediate to tracking array. Returns 0 on success, -1 on OOM.
+static int add_immediate(NodeImmediate* immediate) {
   if (immediate_count >= immediate_capacity) {
-    immediate_capacity = immediate_capacity ? immediate_capacity * 2 : 8;
-    immediates = realloc(immediates, immediate_capacity * sizeof(NodeImmediate*));
+    size_t new_capacity = immediate_capacity ? immediate_capacity * 2 : 8;
+    if (new_capacity > SIZE_MAX / sizeof(NodeImmediate*))
+      return -1;
+    NodeImmediate** grown = realloc(immediates, new_capacity * sizeof(NodeImmediate*));
+    if (!grown)
+      return -1;
+    immediates = grown;
+    immediate_capacity = new_capacity;
   }
   immediates[immediate_count++] = immediate;
+  return 0;
 }
 
 // Remove immediate from tracking array in O(1) via swap-with-last.
@@ -110,7 +121,9 @@ static JSValue js_set_immediate(JSContext* ctx, JSValueConst this_val, int argc,
   }
 
   // Create immediate structure
-  NodeImmediate* immediate = malloc(sizeof(NodeImmediate));
+  NodeImmediate* immediate = calloc(1, sizeof(NodeImmediate));
+  if (!immediate)
+    return JS_ThrowOutOfMemory(ctx);
   immediate->ctx = ctx;
   immediate->callback = JS_DupValue(ctx, argv[0]);
   immediate->immediate_id = next_immediate_id++;
@@ -119,7 +132,11 @@ static JSValue js_set_immediate(JSContext* ctx, JSValueConst this_val, int argc,
   // Copy additional arguments
   immediate->argc = argc - 1;
   if (immediate->argc > 0) {
-    immediate->args = malloc(immediate->argc * sizeof(JSValue));
+    immediate->args = malloc((size_t)immediate->argc * sizeof(JSValue));
+    if (!immediate->args) {
+      immediate_release(immediate);
+      return JS_ThrowOutOfMemory(ctx);
+    }
     for (int i = 0; i < immediate->argc; i++) {
       immediate->args[i] = JS_DupValue(ctx, argv[i + 1]);
     }
@@ -136,11 +153,15 @@ static JSValue js_set_immediate(JSContext* ctx, JSValueConst this_val, int argc,
   uv_check_init(loop, &immediate->check_handle);
   immediate->check_handle.data = immediate;
 
+  // Track the immediate before starting the handle so the check callback
+  // always finds it (and can remove it) even on a synchronous loop turn.
+  if (add_immediate(immediate) < 0) {
+    uv_close((uv_handle_t*)&immediate->check_handle, immediate_close_callback);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+
   // Start the check - this will execute in the next loop iteration
   uv_check_start(&immediate->check_handle, immediate_check_callback);
-
-  // Track the immediate
-  add_immediate(immediate);
 
   // Return the immediate ID (as number for simplicity)
   return JS_NewInt64(ctx, immediate->immediate_id);

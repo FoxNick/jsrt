@@ -14,12 +14,13 @@ static JSValue js_http_response_headers_sent(JSContext* ctx, JSValueConst this_v
 // in the class Opaque slot; legacy-inheritance mock objects (ServerResponse.call(obj),
 // e.g. light-my-request) are plain JS objects of a different class_id, so the Opaque
 // lookup fails. For those we stash the pointer in a hidden numeric property instead.
-static JSAtom jsrt_res_ptr_atom = JS_ATOM_NULL;
 static JSHttpResponse* js_get_response(JSContext* ctx, JSValueConst this_val) {
   JSHttpResponse* res = JS_GetOpaque(this_val, js_http_response_class_id);
   if (res) return res;
-  if (jsrt_res_ptr_atom == JS_ATOM_NULL) jsrt_res_ptr_atom = JS_NewAtom(ctx, "__jsrtResPtr");
-  JSValue pv = JS_GetProperty(ctx, this_val, jsrt_res_ptr_atom);
+  JSAtom atom = JS_NewAtom(ctx, "__jsrtResPtr");
+  if (atom == JS_ATOM_NULL) return NULL;
+  JSValue pv = JS_GetProperty(ctx, this_val, atom);
+  JS_FreeAtom(ctx, atom);
   if (!JS_IsUndefined(pv) && !JS_IsNull(pv)) {
     int64_t ip = 0;
     if (JS_ToInt64Ext(ctx, &ip, pv) == 0 && ip) res = (JSHttpResponse*)(intptr_t)ip;
@@ -792,8 +793,11 @@ static JSValue js_http_response_init_on(JSContext* ctx, JSValueConst obj) {
   // Also stash the state pointer as a hidden property so legacy-inheritance mock
   // objects (plain JS objects with a different class_id) can retrieve it via
   // js_get_response(). Native ServerResponse objects still use the Opaque slot.
-  if (jsrt_res_ptr_atom == JS_ATOM_NULL) jsrt_res_ptr_atom = JS_NewAtom(ctx, "__jsrtResPtr");
-  JS_SetProperty(ctx, obj, jsrt_res_ptr_atom, jsrt_ptr_to_js(ctx, res));
+  JSAtom atom = JS_NewAtom(ctx, "__jsrtResPtr");
+  if (atom != JS_ATOM_NULL) {
+    JS_SetProperty(ctx, obj, atom, jsrt_ptr_to_js(ctx, res));
+    JS_FreeAtom(ctx, atom);
+  }
 
   // Add response methods
   JS_SetPropertyStr(ctx, obj, "writeHead", JS_NewCFunction(ctx, js_http_response_write_head, "writeHead", 3));

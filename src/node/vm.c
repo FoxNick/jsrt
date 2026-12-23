@@ -149,7 +149,9 @@ static __thread JSClassID js_vm_cross_fn_class_id;
 #define JSRT_VMCTX_HIDDEN_PROP "__jsrtVMContext"
 
 // Special symbol value for vm.constants.DONT_CONTEXTIFY
-static JSValue js_vm_dont_contextify_val;
+// Per-thread runtime-local symbol handle (sharing JSValue across worker
+// runtimes corrupts refcounts / dereferences another runtime's object).
+static __thread JSValue js_vm_dont_contextify_val = JS_UNDEFINED;
 
 // Forward declarations
 static JSValue js_vm_script_runInContext(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

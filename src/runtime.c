@@ -499,9 +499,8 @@ char* JSRT_RuntimeGetExceptionString(JSRT_Runtime* rt, JSValue e) {
   // Handle special case where exception is an uninitialized value
   // This can happen with ES module loading errors
   if (JS_IsUninitialized(e)) {
-    char str[2048];
-    snprintf(str, sizeof(str), "Uninitialized exception");
-    return strdup(str);
+    // Must be heap-allocated: every caller frees the returned string.
+    return strdup("Uninitialized exception");
   }
   // First try to get the 'message' property if it's an Error object
   else if (JS_IsObject(e)) {

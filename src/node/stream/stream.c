@@ -13,8 +13,6 @@ __thread JSClassID js_transform_class_id;
 __thread JSClassID js_passthrough_class_id;
 __thread JSClassID js_stream_class_id;
 
-static JSAtom stream_impl_atom = JS_ATOM_NULL;
-
 static JSStreamData* js_stream_try_get(JSValueConst obj, JSClassID class_id) {
   if (!JS_IsObject(obj))
     return NULL;
@@ -23,10 +21,14 @@ static JSStreamData* js_stream_try_get(JSValueConst obj, JSClassID class_id) {
 
 JSValue js_stream_get_impl_holder(JSContext* ctx, JSValueConst this_val, JSClassID class_id) {
   (void)class_id;
-  if (stream_impl_atom == JS_ATOM_NULL || !JS_IsObject(this_val))
+  if (!JS_IsObject(this_val))
     return JS_UNDEFINED;
 
-  JSValue holder = JS_GetProperty(ctx, this_val, stream_impl_atom);
+  JSAtom atom = JS_NewAtom(ctx, "__jsrt_stream_impl");
+  if (atom == JS_ATOM_NULL)
+    return JS_UNDEFINED;
+  JSValue holder = JS_GetProperty(ctx, this_val, atom);
+  JS_FreeAtom(ctx, atom);
   if (JS_IsException(holder))
     return holder;
 
@@ -62,11 +64,11 @@ JSStreamData* js_stream_get_data(JSContext* ctx, JSValueConst this_val, JSClassI
 }
 
 int js_stream_attach_impl(JSContext* ctx, JSValueConst public_obj, JSValue holder) {
-  if (stream_impl_atom == JS_ATOM_NULL) {
-    stream_impl_atom = JS_NewAtom(ctx, "__jsrt_stream_impl");
-  }
-
-  int ret = JS_DefinePropertyValue(ctx, public_obj, stream_impl_atom, holder, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+  JSAtom atom = JS_NewAtom(ctx, "__jsrt_stream_impl");
+  if (atom == JS_ATOM_NULL)
+    return -1;
+  int ret = JS_DefinePropertyValue(ctx, public_obj, atom, holder, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+  JS_FreeAtom(ctx, atom);
   return ret;
 }
 
@@ -508,10 +510,6 @@ void jsrt_stream_init_classes(JSContext* ctx) {
 // Module initialization
 JSValue JSRT_InitNodeStream(JSContext* ctx) {
   JSValue stream_module = JS_NewObject(ctx);
-
-  if (stream_impl_atom == JS_ATOM_NULL) {
-    stream_impl_atom = JS_NewAtom(ctx, "__jsrt_stream_impl");
-  }
 
   // Ensure EventEmitter is available globally (needed for stream event handling)
   JSValue global = JS_GetGlobalObject(ctx);

@@ -9,7 +9,9 @@ static JSValue js_buffer_to_string(JSContext* ctx, JSValueConst this_val, int ar
 
 // Saved native Uint8Array.prototype.fill, used by js_buffer_fill for non-string
 // values so number/other fills keep engine-standard semantics.
-static JSValue js_buffer_native_fill = JS_UNDEFINED;
+// Must be per-thread: JSValue is a runtime-local handle; sharing it across
+// worker runtimes causes cross-runtime frees / use-after-free.
+static __thread JSValue js_buffer_native_fill = JS_UNDEFINED;
 
 // Free callback for ArrayBuffers wrapping malloc'd Buffer data.
 static void js_buffer_data_free(JSRuntime* rt, void* opaque, void* ptr) {

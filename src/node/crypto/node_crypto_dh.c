@@ -779,9 +779,9 @@ JSValue js_crypto_create_diffie_hellman(JSContext* ctx, JSValueConst this_val, i
     DH_free(d);
     int g = 2;
     if (argc > 1 && JS_IsNumber(argv[1])) JS_ToInt32(ctx, &g, argv[1]);
-    generator = js_malloc(ctx, 8);
+    generator = js_malloc(ctx, 16);
     if (!generator) { js_free(ctx, prime); return JS_ThrowOutOfMemory(ctx); }
-    generator_len = (size_t)sprintf((char*)generator, "%d", g);
+    generator_len = (size_t)snprintf((char*)generator, 16, "%d", g);
   } else {
     // prime as buffer/string; optional encoding is last string arg
     if (argc >= 3 && JS_IsString(argv[2])) encoding = JS_ToCString(ctx, argv[2]);
@@ -795,9 +795,9 @@ JSValue js_crypto_create_diffie_hellman(JSContext* ctx, JSValueConst this_val, i
     } else {
       int g = 2;
       if (argc > 1) JS_ToInt32(ctx, &g, argv[1]);
-      generator = js_malloc(ctx, 8);
+      generator = js_malloc(ctx, 16);
       if (!generator) { js_free(ctx, prime); return JS_ThrowOutOfMemory(ctx); }
-      generator_len = (size_t)sprintf((char*)generator, "%d", g);
+      generator_len = (size_t)snprintf((char*)generator, 16, "%d", g);
     }
   }
 

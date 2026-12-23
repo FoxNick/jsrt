@@ -15,6 +15,7 @@
 #include <unistd.h>
 #endif
 
+#include <uv.h>
 #include "../util/colorize.h"
 #include "../util/dbuf.h"
 
@@ -87,6 +88,29 @@ static int counter_capacity = 0;
 
 static int group_level = 0;
 
+// Guards timers/counters/group_level across worker threads (each worker has its
+// own JSRuntime/uv_loop but shares console state). Initialized via uv_once to
+// avoid static C++-style constructor ordering issues.
+static uv_once_t g_console_mutex_once = UV_ONCE_INIT;
+static uv_mutex_t g_console_mutex;
+static void jsrt_console_mutex_init(void) {
+  uv_mutex_init(&g_console_mutex);
+}
+static void jsrt_console_lock(void) {
+  uv_once(&g_console_mutex_once, jsrt_console_mutex_init);
+  uv_mutex_lock(&g_console_mutex);
+}
+static void jsrt_console_unlock(void) {
+  uv_mutex_unlock(&g_console_mutex);
+}
+static int jsrt_console_group_level(void) {
+  int level;
+  jsrt_console_lock();
+  level = group_level;
+  jsrt_console_unlock();
+  return level;
+}
+
 void JSRT_RuntimeSetupStdConsole(JSRT_Runtime* rt) {
   // Create a clean prototype for the console namespace object
   // Per WPT requirements: console's [[Prototype]] must have no properties
@@ -152,7 +176,8 @@ static void jsrt_console_output(JSContext* ctx, int argc, JSValueConst* argv, FI
   JSRT_ValueColorMode effective_mode = supports_color ? value_color_mode : JSRT_VALUE_COLOR_NONE;
 
   // Add indentation for groups
-  for (int g = 0; g < group_level; g++) {
+  int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
     dbuf_putstr(&dbuf, "  ");
   }
 
@@ -218,7 +243,8 @@ static JSValue jsrt_console_trace(JSContext* ctx, JSValueConst this_val, int arg
                       "Trace:", JSRT_VALUE_COLOR_FULL);
 
   // Output a simple stack trace indication
-  for (int g = 0; g <= group_level; g++) {
+  int indent = jsrt_console_group_level();
+  for (int g = 0; g <= indent; g++) {
     fprintf(stderr, "  ");
   }
   fprintf(stderr, "%sat <anonymous>%s\n", isatty(STDERR_FILENO) ? JSRT_ColorizeFontBlack : "",
@@ -249,7 +275,7 @@ static JSValue jsrt_console_assert(JSContext* ctx, JSValueConst this_val, int ar
   return JS_UNDEFINED;
 }
 
-// Timer management functions
+// Timer management functions (called with g_console_mutex held)
 static int jsrt_find_timer(const char* label) {
   for (int i = 0; i < timer_count; i++) {
     if (timer_labels[i] && strcmp(timer_labels[i], label) == 0) {
@@ -261,13 +287,25 @@ static int jsrt_find_timer(const char* label) {
 
 static int jsrt_add_timer(const char* label, double start_time) {
   if (timer_count >= timer_capacity) {
-    timer_capacity = timer_capacity == 0 ? 4 : timer_capacity * 2;
-    timers = realloc(timers, timer_capacity * sizeof(ConsoleTimer));
-    timer_labels = realloc(timer_labels, timer_capacity * sizeof(char*));
+    int new_capacity = timer_capacity == 0 ? 4 : timer_capacity * 2;
+    if (new_capacity <= timer_capacity)
+      return -1;
+    ConsoleTimer* new_timers = realloc(timers, (size_t)new_capacity * sizeof(ConsoleTimer));
+    if (!new_timers)
+      return -1;
+    timers = new_timers;
+    char** new_labels = realloc(timer_labels, (size_t)new_capacity * sizeof(char*));
+    if (!new_labels)
+      return -1;
+    timer_labels = new_labels;
+    timer_capacity = new_capacity;
   }
 
+  char* label_copy = strdup(label);
+  if (!label_copy)
+    return -1;
   int index = timer_count++;
-  timer_labels[index] = strdup(label);
+  timer_labels[index] = label_copy;
   timers[index].start_time = start_time;
   return index;
 }
@@ -286,23 +324,30 @@ static void jsrt_remove_timer(int index) {
 
 static JSValue jsrt_console_time(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   const char* label = "default";
+  bool label_needs_free = false;
   if (argc > 0) {
     label = JS_ToCString(ctx, argv[0]);
-    if (!label)
+    if (label) {
+      label_needs_free = true;
+    } else {
       label = "default";
+    }
   }
 
-  // Check if timer already exists
+  // Check if timer already exists (under lock: shared timer table)
+  jsrt_console_lock();
   if (jsrt_find_timer(label) >= 0) {
+    jsrt_console_unlock();
     char message[256];
     snprintf(message, sizeof(message), "Timer '%s' already exists", label);
     jsrt_console_output(ctx, 0, NULL, stdout, JSRT_ColorizeFontYellow, JSRT_ColorizeClear, message,
                         JSRT_VALUE_COLOR_FULL);
   } else {
     jsrt_add_timer(label, jsrt_get_time_ms());
+    jsrt_console_unlock();
   }
 
-  if (argc > 0 && label != JS_ToCString(ctx, argv[0])) {
+  if (label_needs_free) {
     JS_FreeCString(ctx, label);
   }
   return JS_UNDEFINED;
@@ -310,31 +355,41 @@ static JSValue jsrt_console_time(JSContext* ctx, JSValueConst this_val, int argc
 
 static JSValue jsrt_console_timeEnd(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   const char* label = "default";
+  bool label_needs_free = false;
   if (argc > 0) {
     label = JS_ToCString(ctx, argv[0]);
-    if (!label)
+    if (label) {
+      label_needs_free = true;
+    } else {
       label = "default";
+    }
   }
 
+  jsrt_console_lock();
   int timer_index = jsrt_find_timer(label);
-  if (timer_index >= 0) {
-    double elapsed = jsrt_get_time_ms() - timers[timer_index].start_time;
+  double elapsed = 0;
+  bool timer_found = timer_index >= 0;
+  if (timer_found) {
+    elapsed = jsrt_get_time_ms() - timers[timer_index].start_time;
+    jsrt_remove_timer(timer_index);
+  }
+  jsrt_console_unlock();
 
+  if (timer_found) {
     // Format and output the timing result
     char message[256];
     snprintf(message, sizeof(message), "%s: %.3fms", label, elapsed);
 
     DynBuf dbuf;
     jsrt_init_dbuf(ctx, &dbuf);
-    for (int g = 0; g < group_level; g++) {
+    int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
       dbuf_putstr(&dbuf, "  ");
     }
     dbuf_putstr(&dbuf, message);
     fwrite(dbuf.buf, 1, dbuf.size, stdout);
     dbuf_free(&dbuf);
     putchar('\n');
-
-    jsrt_remove_timer(timer_index);
   } else {
     char message[256];
     snprintf(message, sizeof(message), "Timer '%s' does not exist", label);
@@ -342,7 +397,7 @@ static JSValue jsrt_console_timeEnd(JSContext* ctx, JSValueConst this_val, int a
                         JSRT_VALUE_COLOR_FULL);
   }
 
-  if (argc > 0 && label != JS_ToCString(ctx, argv[0])) {
+  if (label_needs_free) {
     JS_FreeCString(ctx, label);
   }
   return JS_UNDEFINED;
@@ -362,14 +417,21 @@ static JSValue jsrt_console_timeLog(JSContext* ctx, JSValueConst this_val, int a
     }
   }
 
+  jsrt_console_lock();
   int timer_index = jsrt_find_timer(label);
-  if (timer_index >= 0) {
-    double elapsed = jsrt_get_time_ms() - timers[timer_index].start_time;
+  double elapsed = 0;
+  bool timer_found = timer_index >= 0;
+  if (timer_found) {
+    elapsed = jsrt_get_time_ms() - timers[timer_index].start_time;
+  }
+  jsrt_console_unlock();
 
+  if (timer_found) {
     // Format and output the timing result.
     DynBuf dbuf;
     jsrt_init_dbuf(ctx, &dbuf);
-    for (int g = 0; g < group_level; g++) {
+    int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
       dbuf_putstr(&dbuf, "  ");
     }
     dbuf_printf(&dbuf, "%s: %.3fms", label, elapsed);
@@ -401,7 +463,7 @@ static JSValue jsrt_console_timeLog(JSContext* ctx, JSValueConst this_val, int a
   return JS_UNDEFINED;
 }
 
-// Counter management functions
+// Counter management functions (called with g_console_mutex held)
 static int jsrt_find_counter(const char* label) {
   for (int i = 0; i < counter_count; i++) {
     if (counter_labels[i] && strcmp(counter_labels[i], label) == 0) {
@@ -413,47 +475,71 @@ static int jsrt_find_counter(const char* label) {
 
 static int jsrt_add_counter(const char* label) {
   if (counter_count >= counter_capacity) {
-    counter_capacity = counter_capacity == 0 ? 4 : counter_capacity * 2;
-    counters = realloc(counters, counter_capacity * sizeof(ConsoleCounter));
-    counter_labels = realloc(counter_labels, counter_capacity * sizeof(char*));
+    int new_capacity = counter_capacity == 0 ? 4 : counter_capacity * 2;
+    if (new_capacity <= counter_capacity)
+      return -1;
+    ConsoleCounter* new_counters = realloc(counters, (size_t)new_capacity * sizeof(ConsoleCounter));
+    if (!new_counters)
+      return -1;
+    counters = new_counters;
+    char** new_labels = realloc(counter_labels, (size_t)new_capacity * sizeof(char*));
+    if (!new_labels)
+      return -1;
+    counter_labels = new_labels;
+    counter_capacity = new_capacity;
   }
 
+  char* label_copy = strdup(label);
+  if (!label_copy)
+    return -1;
   int index = counter_count++;
-  counter_labels[index] = strdup(label);
+  counter_labels[index] = label_copy;
   counters[index].count = 0;
   return index;
 }
 
 static JSValue jsrt_console_count(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   const char* label = "default";
+  bool label_needs_free = false;
   if (argc > 0) {
     label = JS_ToCString(ctx, argv[0]);
-    if (!label)
+    if (label) {
+      label_needs_free = true;
+    } else {
       label = "default";
+    }
   }
 
+  jsrt_console_lock();
   int counter_index = jsrt_find_counter(label);
   if (counter_index < 0) {
     counter_index = jsrt_add_counter(label);
   }
-
-  counters[counter_index].count++;
+  int count = 0;
+  bool counter_found = counter_index >= 0;
+  if (counter_found) {
+    count = ++counters[counter_index].count;
+  }
+  jsrt_console_unlock();
 
   // Format and output the count
-  char message[256];
-  snprintf(message, sizeof(message), "%s: %d", label, counters[counter_index].count);
+  if (counter_found) {
+    char message[256];
+    snprintf(message, sizeof(message), "%s: %d", label, count);
 
-  DynBuf dbuf;
-  jsrt_init_dbuf(ctx, &dbuf);
-  for (int g = 0; g < group_level; g++) {
-    dbuf_putstr(&dbuf, "  ");
+    DynBuf dbuf;
+    jsrt_init_dbuf(ctx, &dbuf);
+    int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
+      dbuf_putstr(&dbuf, "  ");
+    }
+    dbuf_putstr(&dbuf, message);
+    fwrite(dbuf.buf, 1, dbuf.size, stdout);
+    dbuf_free(&dbuf);
+    putchar('\n');
   }
-  dbuf_putstr(&dbuf, message);
-  fwrite(dbuf.buf, 1, dbuf.size, stdout);
-  dbuf_free(&dbuf);
-  putchar('\n');
 
-  if (argc > 0 && label != JS_ToCString(ctx, argv[0])) {
+  if (label_needs_free) {
     JS_FreeCString(ctx, label);
   }
   return JS_UNDEFINED;
@@ -461,23 +547,30 @@ static JSValue jsrt_console_count(JSContext* ctx, JSValueConst this_val, int arg
 
 static JSValue jsrt_console_countReset(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   const char* label = "default";
+  bool label_needs_free = false;
   if (argc > 0) {
     label = JS_ToCString(ctx, argv[0]);
-    if (!label)
+    if (label) {
+      label_needs_free = true;
+    } else {
       label = "default";
+    }
   }
 
+  jsrt_console_lock();
   int counter_index = jsrt_find_counter(label);
   if (counter_index >= 0) {
     counters[counter_index].count = 0;
-  } else {
+  }
+  jsrt_console_unlock();
+  if (counter_index < 0) {
     char message[256];
     snprintf(message, sizeof(message), "Count for '%s' does not exist", label);
     jsrt_console_output(ctx, 0, NULL, stdout, JSRT_ColorizeFontYellow, JSRT_ColorizeClear, message,
                         JSRT_VALUE_COLOR_FULL);
   }
 
-  if (argc > 0 && label != JS_ToCString(ctx, argv[0])) {
+  if (label_needs_free) {
     JS_FreeCString(ctx, label);
   }
   return JS_UNDEFINED;
@@ -485,14 +578,18 @@ static JSValue jsrt_console_countReset(JSContext* ctx, JSValueConst this_val, in
 
 static JSValue jsrt_console_group(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   jsrt_console_output(ctx, argc, argv, stdout, NULL, NULL, NULL, JSRT_VALUE_COLOR_NO_STRINGS);
+  jsrt_console_lock();
   group_level++;
+  jsrt_console_unlock();
   return JS_UNDEFINED;
 }
 
 static JSValue jsrt_console_groupEnd(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  jsrt_console_lock();
   if (group_level > 0) {
     group_level--;
   }
+  jsrt_console_unlock();
   return JS_UNDEFINED;
 }
 
@@ -532,17 +629,19 @@ static JSValue jsrt_console_table(JSContext* ctx, JSValueConst this_val, int arg
     jsrt_init_dbuf(ctx, &dbuf);
 
     // Add group indentation
-    for (int g = 0; g < group_level; g++) {
+    int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
       dbuf_putstr(&dbuf, "  ");
     }
 
     if (is_array) {
       dbuf_putstr(&dbuf, "┌─────────┬─────────┐\n");
-      for (int g = 0; g < group_level; g++) {
+      int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
         dbuf_putstr(&dbuf, "  ");
       }
       dbuf_putstr(&dbuf, "│ (index) │ Values  │\n");
-      for (int g = 0; g < group_level; g++) {
+    for (int g = 0; g < indent; g++) {
         dbuf_putstr(&dbuf, "  ");
       }
       dbuf_putstr(&dbuf, "├─────────┼─────────┤\n");
@@ -555,7 +654,8 @@ static JSValue jsrt_console_table(JSContext* ctx, JSValueConst this_val, int arg
           const char* key = JS_AtomToCString(ctx, tab[i].atom);
           JSValue value = JS_GetProperty(ctx, data, tab[i].atom);
 
-          for (int g = 0; g < group_level; g++) {
+          int indent = jsrt_console_group_level();
+    for (int g = 0; g < indent; g++) {
             dbuf_putstr(&dbuf, "  ");
           }
           dbuf_putstr(&dbuf, "│    ");
@@ -575,7 +675,7 @@ static JSValue jsrt_console_table(JSContext* ctx, JSValueConst this_val, int arg
         js_free(ctx, tab);
       }
 
-      for (int g = 0; g < group_level; g++) {
+    for (int g = 0; g < indent; g++) {
         dbuf_putstr(&dbuf, "  ");
       }
       dbuf_putstr(&dbuf, "└─────────┴─────────┘");

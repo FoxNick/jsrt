@@ -1,17 +1,11 @@
 #include "events_internal.h"
 
 // Define the error monitor symbol
-static JSAtom error_monitor_atom = JS_ATOM_NULL;
-static JSAtom capture_rejections_atom = JS_ATOM_NULL;
-static JSAtom nodejs_rejection_atom = JS_ATOM_NULL;
-
-// Initialize error handling symbols
+// NOTE: JSAtom values are runtime-local indices. Caching them in process-wide
+// statics corrupts property lookups across worker runtimes (and leaks atoms),
+// so symbol lookup uses the context's own atom table on demand.
 void init_error_handling_symbols(JSContext* ctx) {
-  if (error_monitor_atom == JS_ATOM_NULL) {
-    error_monitor_atom = JS_NewAtom(ctx, "nodejs.errorMonitor");
-    capture_rejections_atom = JS_NewAtom(ctx, "captureRejections");
-    nodejs_rejection_atom = JS_NewAtom(ctx, "nodejs.rejection");
-  }
+  (void)ctx;
 }
 
 // Get the errorMonitor symbol
@@ -168,7 +162,12 @@ JSValue handle_async_rejection(JSContext* ctx, JSValueConst this_val, int argc, 
       JSValue args[] = {key};
       JSValue rejection_symbol = JS_Call(ctx, symbol_for, symbol_ctor, 1, args);
 
-      JSValue custom_handler = JS_GetProperty(ctx, emitter, JS_ValueToAtom(ctx, rejection_symbol));
+      JSAtom rejection_atom = JS_ValueToAtom(ctx, rejection_symbol);
+      JSValue custom_handler = JS_UNDEFINED;
+      if (rejection_atom != JS_ATOM_NULL) {
+        custom_handler = JS_GetProperty(ctx, emitter, rejection_atom);
+        JS_FreeAtom(ctx, rejection_atom);
+      }
       if (JS_IsFunction(ctx, custom_handler)) {
         // Call custom rejection handler
         JSValue handler_args[] = {error};
