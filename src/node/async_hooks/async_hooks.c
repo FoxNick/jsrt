@@ -10,6 +10,7 @@
 #include <string.h>
 #include "../../runtime.h"
 #include "../../util/debug.h"
+#include "../../util/jsutils.h"
 
 // Global async ID counter
 static async_id_t next_async_id = 1;
@@ -148,6 +149,122 @@ static JSValue js_als_map_set(JSContext* ctx, JSValueConst snapshot, JSValueCons
   JS_FreeValue(ctx, ret);
 }
 
+// ALS call helper: runs `fn` under `snapshot` for the duration of the
+// call and restores the outer snapshot afterwards. Installed on the
+// global object under a hidden key; the JS closures produced by
+// AsyncLocalStorage.bind()/snapshot() close over their captured fn and
+// snapshot and invoke this helper (C functions cannot read their own
+// function object from `this` on a plain call in this QuickJS build).
+static JSValue js_als_call_under(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  JSValue fn = argv[0];
+  JSValue snap = JS_DupValue(ctx, argv[1]);
+  JSValue prev = JS_SwapAsyncLocalSnapshot(ctx, snap);
+  JSValue ret;
+  if (argc > 2 && JS_IsArray(ctx, argv[2])) {
+    int64_t len = 0;
+    if (JS_GetLength(ctx, argv[2], &len) == 0 && len > 0) {
+      size_t n = (size_t)len;
+      JSValue* args = malloc(n * sizeof(JSValue));
+      for (size_t i = 0; i < n; i++)
+        args[i] = JS_GetPropertyUint32(ctx, argv[2], (uint32_t)i);
+      ret = JS_Call(ctx, fn, JS_UNDEFINED, (int)n, args);
+      for (size_t i = 0; i < n; i++)
+        JS_FreeValue(ctx, args[i]);
+      free(args);
+    } else {
+      ret = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
+    }
+  } else {
+    ret = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
+  }
+  JSValue restored = JS_SwapAsyncLocalSnapshot(ctx, prev);
+  JS_FreeValue(ctx, restored);
+  return ret;
+}
+
+// ---- Node.js AsyncLocalStorage surface: enterWith / disable / bind /
+// snapshot, following the capsid observables.js reference implementation
+// (ALS-ISO-01). The engine snapshot is a Map keyed by the instance object.
+
+// enterWith(store): install this instance's store into the current snapshot
+// for the remaining async execution. Returns the AsyncLocalStorage (chainable).
+static JSValue js_async_local_storage_enter_with(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 1) {
+    return JS_ThrowTypeError(ctx, "AsyncLocalStorage.enterWith() requires at least 1 argument");
+  }
+  JSValue current = JS_GetAsyncLocalSnapshot(ctx);
+  JSValue next = js_als_clone_map(ctx, current);
+  JS_FreeValue(ctx, current);
+  js_als_map_set(ctx, next, this_val, argv[0]);
+  JSValue swap_ret = JS_SwapAsyncLocalSnapshot(ctx, next);
+  JS_FreeValue(ctx, swap_ret);
+  return JS_DupValue(ctx, this_val);
+}
+
+// disable(): remove this instance's store from the current snapshot so it
+// no longer applies to the remaining async execution.
+static JSValue js_async_local_storage_disable(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue current = JS_GetAsyncLocalSnapshot(ctx);
+  if (JS_IsObject(current)) {
+    JSValue del_fn = JS_GetPropertyStr(ctx, current, "delete");
+    if (JS_IsFunction(ctx, del_fn)) {
+      JSValueConst del_args[1] = {this_val};
+      JSValue ret = JS_Call(ctx, del_fn, current, 1, del_args);
+      JS_FreeValue(ctx, ret);
+    }
+    JS_FreeValue(ctx, del_fn);
+  }
+  JS_FreeValue(ctx, current);
+  return JS_DupValue(ctx, this_val);
+}
+
+// static bind(fn): returns a closure that runs `fn` under the snapshot
+// captured at bind() time. The closure holds the fn and snapshot, so both
+// stay alive exactly as long as the returned function (GC-safe, no C-side
+// reference tracking needed).
+static JSValue js_async_local_storage_bind(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  if (argc < 1) {
+    return JS_ThrowTypeError(ctx, "AsyncLocalStorage.bind() requires at least 1 argument");
+  }
+  if (!JS_IsFunction(ctx, argv[0])) {
+    return JS_ThrowTypeError(ctx, "The \"fn\" argument must be of type function");
+  }
+  static const char maker_src[] =
+      "(function alsBound(f, s, g) { return function (...a) { return g(f, s, a); }; })";
+  JSValue maker = jsrt_cached_fn(ctx, "als_bound_maker", maker_src, sizeof(maker_src) - 1, "<async_hooks>");
+  JSValue snap = JS_GetAsyncLocalSnapshot(ctx);
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue helper = JS_GetPropertyStr(ctx, global, "_alsCallUnder");
+  JSValue call_args[3] = {argv[0], snap, helper};
+  JSValue bound = JS_Call(ctx, maker, JS_UNDEFINED, 3, call_args);
+  JS_FreeValue(ctx, helper);
+  JS_FreeValue(ctx, global);
+  JS_FreeValue(ctx, snap);
+  JS_FreeValue(ctx, maker);
+  return bound;
+}
+
+// static snapshot(): returns a closure that runs `fn` under the snapshot
+// captured at snapshot() time.
+static JSValue js_async_local_storage_snapshot(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  static const char maker_src[] =
+      "(function alsSnap(s, g) { return function (f, ...a) { return g(f, s, a); }; })";
+  JSValue maker = jsrt_cached_fn(ctx, "als_snap_maker", maker_src, sizeof(maker_src) - 1, "<async_hooks>");
+  JSValue snap = JS_GetAsyncLocalSnapshot(ctx);
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue helper = JS_GetPropertyStr(ctx, global, "_alsCallUnder");
+  JSValue call_args[2] = {snap, helper};
+  JSValue bound = JS_Call(ctx, maker, JS_UNDEFINED, 2, call_args);
+  JS_FreeValue(ctx, helper);
+  JS_FreeValue(ctx, global);
+  JS_FreeValue(ctx, snap);
+  JS_FreeValue(ctx, maker);
+  return bound;
+}
+
 // Simple AsyncLocalStorage constructor function
 static JSValue js_async_local_storage_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   // Create a new object with methods attached. Per-instance state lives in
@@ -158,6 +275,8 @@ static JSValue js_async_local_storage_constructor(JSContext* ctx, JSValueConst t
   JS_SetPropertyStr(ctx, obj, "run", JS_NewCFunction(ctx, js_async_local_storage_run, "run", 3));
   JS_SetPropertyStr(ctx, obj, "getStore", JS_NewCFunction(ctx, js_async_local_storage_getStore, "getStore", 0));
   JS_SetPropertyStr(ctx, obj, "exit", JS_NewCFunction(ctx, js_async_local_storage_exit, "exit", 2));
+  JS_SetPropertyStr(ctx, obj, "enterWith", JS_NewCFunction(ctx, js_async_local_storage_enter_with, "enterWith", 1));
+  JS_SetPropertyStr(ctx, obj, "disable", JS_NewCFunction(ctx, js_async_local_storage_disable, "disable", 0));
 
   return obj;
 }
@@ -245,6 +364,15 @@ static JSValue js_async_local_storage_exit(JSContext* ctx, JSValueConst this_val
 static JSValue js_async_hooks_init_async_local_storage(JSContext* ctx) {
   JSValue async_local_storage =
       JS_NewCFunction2(ctx, js_async_local_storage_constructor, "AsyncLocalStorage", 1, JS_CFUNC_constructor, 0);
+  // Static methods ride on the constructor function object (Node.js shape).
+  JS_SetPropertyStr(ctx, async_local_storage, "bind", JS_NewCFunction(ctx, js_async_local_storage_bind, "bind", 1));
+  JS_SetPropertyStr(ctx, async_local_storage, "snapshot", JS_NewCFunction(ctx, js_async_local_storage_snapshot, "snapshot", 0));
+  // Hidden helper the bind/snapshot closures call through (module scope
+  // only; not part of the Node public surface).
+  JSValue global = JS_GetGlobalObject(ctx);
+  JS_SetPropertyStr(ctx, global, "_alsCallUnder",
+                    JS_NewCFunction(ctx, js_als_call_under, "_alsCallUnder", 3));
+  JS_FreeValue(ctx, global);
   return async_local_storage;
 }
 
