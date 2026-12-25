@@ -142,8 +142,10 @@ static JSValue js_async_local_storage_run(JSContext* ctx, JSValueConst this_val,
     return JS_ThrowTypeError(ctx, "Second argument must be a function");
   }
 
-  // Store the context value (simplified implementation)
-  JS_SetPropertyStr(ctx, storage, "_current_context", store);
+  // Store the context value. JS_SetPropertyStr consumes a reference, and
+  // `store` (argv[0]) is only borrowed by us — dup it or the object is freed
+  // while the caller still holds it (use-after-free / SIGSEGV in GC teardown).
+  JS_SetPropertyStr(ctx, storage, "_current_context", JS_DupValue(ctx, store));
 
   // Call the function with remaining arguments
   JSValue ret;
@@ -192,12 +194,12 @@ static JSValue js_async_local_storage_exit(JSContext* ctx, JSValueConst this_val
     ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
   }
 
-  // Restore the context
+  // Restore the context. JS_SetPropertyStr consumes the reference, so
+  // `current_store` must not be freed again here (it was moved into storage,
+  // not copied) — a second JS_FreeValue would double-free.
   JS_SetPropertyStr(ctx, storage, "_current_context", current_store);
 
   JS_FreeValue(ctx, storage);
-  JS_FreeValue(ctx, current_store);
-
   return ret;
 }
 
