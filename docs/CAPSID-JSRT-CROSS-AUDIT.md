@@ -61,11 +61,11 @@
 - **价值**：jsrt 的 worker 崩溃后没有 backoff/熔断，密集崩溃会形成重启风暴（DoS 放大）。
 - **落地**：在 worker_threads 增加 per-worker 崩溃计数 + 指数退避 + 熔断窗口。
 
-### 2.7 ★ Hash 表：开放寻址 + 位移删除
+### 2.7 ★ 模块加载路径缓存（实施时发现真实热点与初判不同）
 
 - **capsid 做法**：`src/common/flat_u64_map.h`，2 的幂容量、50% 负载、backward-shift 删除、零每请求节点分配（`mix_u64` 用 splitmix64 变体）。
-- **jsrt 现状**：`module_cache`/`compile_cache` 等用「数组 + 线性扫描」（`cache_module` 的查找是 O(n) 线性 strcmp）。
-- **落地**：把 `compile_cache` 的键查找从线性扫描换为开放寻址哈希表（键已是 u64 FNV-1a 哈希），模块数 >32 时收益显著。
+- **jsrt 现状（初判）**：`module_cache`/`compile_cache` 用「数组 + 线性扫描」（`cache_module` 的查找是 O(n) 线性 strcmp）。
+- **实测更正（R46）**：jsrt 的 `module_cache` 本身**已是哈希表**（`find_entry`），线性扫描占比 <0.5%（n=1 与 n=256 的 require 耗时几乎相同）；`compile_cache` 是**磁盘缓存**（key→文件路径），查找无内存哈希表。真实热点是 `jsrt_load_module` 在缓存检查**之前**执行 `jsrt_resolve_symlink()` → `realpath()`（实测 395 µs/call）。已按此实施 symlink 解析缓存（见 R46 报告），require 提速 6.4×。
 
 ### 2.8 ★ 引擎级补丁（高价值但成本高，需谨慎）
 

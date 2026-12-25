@@ -108,6 +108,25 @@ bool JSRT_RuntimeProcessUnhandledExceptionValues(JSRT_Runtime* rt);
 
 void JSRT_RuntimeSetCompactNodeMode(JSRT_Runtime* rt, bool enabled);
 void JSRT_RuntimeSetCompileCacheAllowed(JSRT_Runtime* rt, bool allowed);
+
+/**
+ * Set the JS heap limit for this runtime (bytes). 0 disables the limit
+ * (engine default). When the limit is reached the engine turns the
+ * allocation failure into a catchable JS OutOfMemory error instead of
+ * letting the process grow without bound.
+ * Note: the engine already enforces a 1 MiB stack limit by default and
+ * reports stack overflow as a catchable RangeError, so only the heap needs
+ * an explicit budget.
+ */
+void JSRT_RuntimeSetMemoryLimit(JSRT_Runtime* rt, size_t limit_bytes);
+
+/**
+ * Apply the memory limit configured through the environment:
+ *   JSRT_MAX_HEAP_MB - heap budget in MiB (0 or unset = unlimited)
+ * Returns the applied limit in bytes (0 = unlimited).
+ */
+size_t JSRT_RuntimeApplyMemoryLimitFromEnv(JSRT_Runtime* rt);
+
 void JSRT_RuntimeGetCompileCacheStats(JSRT_Runtime* rt, uint64_t* hits, uint64_t* misses, uint64_t* writes,
                                       uint64_t* errors, uint64_t* evictions, size_t* current_size, size_t* size_limit);
 void JSRT_RuntimeSetModuleHookTrace(JSRT_Runtime* rt, bool enabled);

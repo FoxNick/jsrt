@@ -406,7 +406,12 @@ static char* normalize_encoding_label(const char* label) {
   return normalized;
 }
 
-// Get canonical encoding name from label
+// Get canonical encoding name from label.
+// Returns NULL when the label is not a known encoding at all: per the WHATWG
+// Encoding Standard, `new TextDecoder('unknown-label')` must throw a RangeError
+// instead of silently decoding as UTF-8. Known labels that this runtime does
+// not decode yet (e.g. gbk) keep their canonical name and are decoded with
+// the UTF-8 replacement behaviour, as before.
 static const char* get_canonical_encoding(const char* label) {
   if (!label)
     return "utf-8";
@@ -424,9 +429,8 @@ static const char* get_canonical_encoding(const char* label) {
 
   free(normalized);
 
-  // For unknown encodings, we still return UTF-8 as the fallback
-  // This is appropriate for server runtimes that primarily handle UTF-8
-  return "utf-8";
+  // Unknown label: report it so the caller can throw a RangeError.
+  return NULL;
 }
 
 // UTF-8 validation function with overlong sequence detection
@@ -1007,8 +1011,20 @@ static JSValue JSRT_TextDecoderConstructor(JSContext* ctx, JSValueConst new_targ
     }
   }
 
-  // Get canonical encoding name
+  // Get canonical encoding name. An unknown label is a RangeError per the
+  // WHATWG Encoding Standard (it must not silently decode as UTF-8).
   const char* canonical = get_canonical_encoding(encoding_label);
+  if (!canonical) {
+    /* Build the message before releasing the CString: the label is still
+       owned here and must not be used after JS_FreeCString. */
+    JSValue err = JS_ThrowRangeError(ctx, "The encoding label provided ('%s') is invalid",
+                                      encoding_label ? encoding_label : "");
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
+      JS_FreeCString(ctx, encoding_label);
+    }
+    free(decoder);
+    return err;
+  }
   decoder->encoding = canonical;
   decoder->fatal = false;
   decoder->ignore_bom = false;

@@ -9,6 +9,7 @@
 #include "../util/module_errors.h"
 #include "module_cache.h"
 #include "../resolver/package_json.h"
+#include "../resolver/symlink_cache.h"
 
 /**
  * Create a new module loader instance
@@ -42,6 +43,11 @@ JSRT_ModuleLoader* jsrt_module_loader_create(JSContext* ctx) {
 
   // package.json type lookup cache (freed with the loader)
   loader->pkg_type_cache = jsrt_pkg_type_cache_create();
+
+  // Symlink resolution cache: realpath() is expensive (measured ~395us on the
+  // embedded filesystem) and the loader runs it for every require() even when
+  // the module itself is already cached.
+  loader->symlink_cache = jsrt_symlink_cache_create();
 
   // Initialize configuration with defaults
   loader->enable_cache = 1;
@@ -107,6 +113,12 @@ void jsrt_module_loader_free(JSRT_ModuleLoader* loader) {
   if (loader->pkg_type_cache) {
     jsrt_pkg_type_cache_free(loader->pkg_type_cache);
     loader->pkg_type_cache = NULL;
+  }
+
+  // Free symlink resolution cache
+  if (loader->symlink_cache) {
+    jsrt_symlink_cache_free(loader->symlink_cache);
+    loader->symlink_cache = NULL;
   }
 
   // Free the loader itself

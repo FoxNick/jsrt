@@ -42,6 +42,11 @@ typedef struct JSRT_ModuleLoader {
   // every module's format detection.
   JSRT_PkgTypeCache* pkg_type_cache;
 
+  // Cache of symlink-resolved module paths. realpath() is a heavyweight
+  // syscall (~395us on the embedded filesystem) that the loader would
+  // otherwise repeat on every require() of an already-cached module.
+  struct JSRT_SymlinkCache* symlink_cache;
+
   JSRT_ModuleRequestType current_request_type;
 
   // Configuration

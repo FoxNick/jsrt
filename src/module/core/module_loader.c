@@ -17,6 +17,7 @@
 #include "../protocols/protocol_dispatcher.h"
 #include "../resolver/path_resolver.h"
 #include "../resolver/path_util.h"
+#include "../resolver/symlink_cache.h"
 #include "../util/module_debug.h"
 #include "../util/module_errors.h"
 #include "module_cache.h"
@@ -103,7 +104,19 @@ JSValue jsrt_load_module(JSRT_ModuleLoader* loader, const char* specifier, const
   // Step 2.5: Resolve symlinks for file:// paths (not URLs or builtins)
   // This ensures __filename, __dirname, and base_path for nested requires use real paths
   if (!resolved->is_url && !resolved->is_builtin && resolved->resolved_path) {
-    char* real_path = jsrt_resolve_symlink(resolved->resolved_path);
+    /* Reuse the cached resolution: realpath() is expensive and this runs on
+       every require() even when the module is already in the module cache. */
+    const char* cached_real = NULL;
+    char* real_path = NULL;
+    if (loader->symlink_cache &&
+        jsrt_symlink_cache_get(loader->symlink_cache, resolved->resolved_path, &cached_real)) {
+      real_path = strdup(cached_real);
+    } else {
+      real_path = jsrt_resolve_symlink(resolved->resolved_path);
+      if (real_path && loader->symlink_cache) {
+        jsrt_symlink_cache_put(loader->symlink_cache, resolved->resolved_path, real_path);
+      }
+    }
     if (real_path && strcmp(real_path, resolved->resolved_path) != 0) {
       MODULE_DEBUG_LOADER("Resolved symlink: %s -> %s", resolved->resolved_path, real_path);
       free(resolved->resolved_path);

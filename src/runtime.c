@@ -180,6 +180,10 @@ JSRT_Runtime* JSRT_RuntimeNew() {
     return NULL;
   }
   JS_SetRuntimeOpaque(rt->rt, rt);
+  /* Production safety: bound the JS heap when the host asks for it
+     (JSRT_MAX_HEAP_MB). Unset/0 keeps the engine default (unlimited), so
+     existing embedders keep their current behaviour. */
+  JSRT_RuntimeApplyMemoryLimitFromEnv(rt);
   JS_SetHostPromiseRejectionTracker(rt->rt, jsrt_promise_rejection_tracker, NULL);
   /* QuickJS-Turbo(NG): 让 JS_NewClassID 兼容层拿到真实 rt 分配 class_id */
   jsrt_compat_set_runtime(rt->rt);
@@ -325,6 +329,34 @@ JSRT_Runtime* JSRT_RuntimeNew() {
 
   JSRT_Dbg("runtime ready");
   return rt;
+}
+
+void JSRT_RuntimeSetMemoryLimit(JSRT_Runtime* rt, size_t limit_bytes) {
+  if (!rt || !rt->rt)
+    return;
+  /* 0 means "no limit" for the engine. */
+  JS_SetMemoryLimit(rt->rt, limit_bytes);
+}
+
+size_t JSRT_RuntimeApplyMemoryLimitFromEnv(JSRT_Runtime* rt) {
+  if (!rt || !rt->rt)
+    return 0;
+
+  const char* env = getenv("JSRT_MAX_HEAP_MB");
+  if (!env || !env[0])
+    return 0;
+
+  char* end = NULL;
+  unsigned long long mb = strtoull(env, &end, 10);
+  /* Reject malformed values ("abc", "12x", negative) instead of silently
+     falling back to an unlimited heap. */
+  if (!end || end == env || *end != '\0' || mb == 0)
+    return 0;
+
+  size_t limit = (size_t)mb * 1024u * 1024u;
+  JS_SetMemoryLimit(rt->rt, limit);
+  JSRT_Debug("JS heap limit set to %llu MiB", mb);
+  return limit;
 }
 
 void JSRT_RuntimeFree(JSRT_Runtime* rt) {
