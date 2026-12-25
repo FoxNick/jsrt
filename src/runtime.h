@@ -67,6 +67,16 @@ typedef struct {
   // state all hold JSValues belonging to ONE runtime: sharing them across
   // runtimes (worker_threads creates a runtime per thread) corrupts memory.
   void* process_state;
+
+  // Optional worker failure recovery state. Opaque pointer to
+  // JSRT_WorkerRecoveryState, owned by this parent runtime. It contains only
+  // C bookkeeping (never JSValues from another runtime).
+  void* worker_recovery;
+
+  // True when this runtime is executing a Worker script. Its top-level module
+  // rejection is a worker failure, not an ignorable main-runtime warning.
+  bool worker_script_mode;
+  bool worker_script_failed;
 } JSRT_Runtime;
 
 JSRT_Runtime* JSRT_RuntimeNew();

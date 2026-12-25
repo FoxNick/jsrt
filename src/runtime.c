@@ -158,6 +158,8 @@ static void jsrt_promise_rejection_tracker(JSContext* ctx, JSValueConst promise,
   if (is_handled) {
     jsrt_process_emit_rejection_handled(ctx, promise);
   } else {
+    JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+    if (rt && rt->worker_script_mode) rt->worker_script_failed = true;
     jsrt_process_emit_unhandled_rejection(ctx, reason, promise);
   }
 }
@@ -414,6 +416,7 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // C-side JS refs (worker_obj) that GC cannot see, and their parent async
   // handles must be uv_close'd while the loop is still alive.
   jsrt_worker_threads_cleanup(rt->ctx);
+  jsrt_worker_recovery_free(rt->ctx);
   {
     JSPropertyEnum* props = NULL;
     uint32_t count = 0;

@@ -122,9 +122,14 @@ typedef struct WorkerState {
   atomic_bool worker_async_ready;  /* worker-side uv_async initialized (cross-thread) */
   uint64_t thread_id;          /* logical Node-style thread id */
   char* script;                /* worker script source */
+  char* recovery_key;          /* task identity: path + args, or eval source */
   bool started;
   atomic_bool terminating;   /* set by parent on terminate(), read by worker interrupt handler */
   atomic_bool finished;      /* set by worker on exit, read by parent async cb */
+  atomic_bool failed;        /* runtime creation or uncaught script failure */
+  atomic_int exit_code;      /* 0 clean, 1 uncaught failure, 2 start refused */
+  uint64_t started_ms;       /* worker-thread monotonic start (for stable reset) */
+  atomic_bool waiting_backoff;
   struct WorkerState* next;
 } WorkerState;
 
@@ -145,6 +150,226 @@ __thread JSClassID js_worker_class_id = 0;
 /* Serializes full-runtime create/teardown across threads. */
 static uv_mutex_t g_rt_init_mutex;
 static int g_rt_init_mutex_ready = 0;
+
+/* ---- optional crash recovery (capsid worker_recovery, adapted for threads) --
+ * A capsid host owns a process pool and can replace a crashed generation. jsrt
+ * exposes Node-style explicit Worker objects, so it MUST NOT rerun a script by
+ * itself. The application-facing equivalent is a budget on explicit starts of
+ * the same failing script: rapid crash/restart loops are delayed and eventually
+ * fail closed. The parent runtime owns the bounded history; sleeping happens
+ * on the new worker thread, never on its event loop.
+ *
+ * Recovery is opt-in (JSRT_WORKER_RECOVERY=1). Defaults preserve the existing
+ * unrestricted constructor behaviour for embedders that do not need it. */
+#define JSRT_WORKER_RECOVERY_MAX_EVENTS 64
+#define JSRT_WORKER_RECOVERY_MAX_SCRIPTS 128
+
+/* Early worker start refusal where the handle was never uv_async_init'd:
+ * no callback can fire, so free only the malloc'd handle (NOT ws). */
+static void worker_async_raw_close_cb(uv_handle_t* handle) {
+  free(handle);
+}
+
+/* Async close callback after shutdown reap (parent_async_cb no longer runs). */
+static void worker_async_close_cb(uv_handle_t* handle) {
+  free(handle->data);   /* data = WorkerState */
+  free(handle);
+}
+
+typedef struct {
+  char* script;
+  uint64_t events_ms[JSRT_WORKER_RECOVERY_MAX_EVENTS + 1];
+  size_t event_count;
+  uint32_t consecutive_failures;
+  uint64_t blocked_until_ms;
+} JSRT_WorkerScriptRecovery;
+
+typedef struct {
+  uv_mutex_t mutex;
+  JSRT_WorkerScriptRecovery* scripts;
+  size_t script_count;
+  size_t script_capacity;
+  uint32_t max_events;
+  uint64_t window_ms;
+  uint64_t backoff_initial_ms;
+  uint64_t backoff_maximum_ms;
+  uint32_t jitter_basis_points;
+  uint64_t stable_reset_ms;
+} JSRT_WorkerRecoveryState;
+
+typedef enum {
+  JSRT_WORKER_START_ALLOWED = 0,
+  JSRT_WORKER_START_BACKOFF,
+  JSRT_WORKER_START_CIRCUIT_OPEN,
+} JSRT_WorkerStartDecision;
+
+static uint64_t worker_monotonic_ms(void) {
+  return uv_hrtime() / 1000000u;
+}
+
+static uint32_t worker_env_u32(const char* name, uint32_t fallback,
+                               uint32_t minimum, uint32_t maximum) {
+  const char* value = getenv(name);
+  if (!value || !value[0]) return fallback;
+  char* end = NULL;
+  unsigned long parsed = strtoul(value, &end, 10);
+  if (!end || end == value || *end != '\0' || parsed < minimum || parsed > maximum) {
+    return fallback;
+  }
+  return (uint32_t)parsed;
+}
+
+static bool worker_recovery_enabled(void) {
+  const char* value = getenv("JSRT_WORKER_RECOVERY");
+  return value && (strcmp(value, "1") == 0 || strcmp(value, "true") == 0 ||
+                   strcmp(value, "yes") == 0);
+}
+
+/* Trim the rolling window in place. An event exactly window_ms old expires. */
+static void worker_recovery_trim(JSRT_WorkerRecoveryState* state,
+                                 JSRT_WorkerScriptRecovery* entry, uint64_t now) {
+  size_t first = 0;
+  while (first < entry->event_count &&
+         now - entry->events_ms[first] >= state->window_ms) {
+    first++;
+  }
+  if (first) {
+    memmove(entry->events_ms, entry->events_ms + first,
+            (entry->event_count - first) * sizeof(entry->events_ms[0]));
+    entry->event_count -= first;
+  }
+}
+
+/* Entries are owned by the parent runtime and bounded in count. Evict the
+ * least-recently-active idle script rather than letting arbitrary scripts grow
+ * native memory forever. A live circuit is never evicted. */
+static JSRT_WorkerScriptRecovery* worker_recovery_entry_locked(
+    JSRT_WorkerRecoveryState* state, const char* script, bool create) {
+  JSRT_WorkerScriptRecovery* idle = NULL;
+  for (size_t i = 0; i < state->script_count; i++) {
+    JSRT_WorkerScriptRecovery* candidate = &state->scripts[i];
+    if (strcmp(candidate->script, script) == 0) return candidate;
+    if (candidate->blocked_until_ms != 0 || candidate->event_count != 0) continue;
+    if (!idle) idle = candidate;
+  }
+  if (!create) return NULL;
+  if (state->script_count == JSRT_WORKER_RECOVERY_MAX_SCRIPTS) {
+    if (!idle) return NULL;
+    free(idle->script);
+    memset(idle, 0, sizeof(*idle));
+    idle->script = strdup(script);
+    return idle->script ? idle : NULL;
+  }
+  if (state->script_count == state->script_capacity) {
+    size_t capacity = state->script_capacity ? state->script_capacity * 2 : 8;
+    JSRT_WorkerScriptRecovery* scripts = (JSRT_WorkerScriptRecovery*)realloc(
+        state->scripts, capacity * sizeof(*scripts));
+    if (!scripts) return NULL;
+    state->scripts = scripts;
+    state->script_capacity = capacity;
+  }
+  JSRT_WorkerScriptRecovery* entry = &state->scripts[state->script_count];
+  memset(entry, 0, sizeof(*entry));
+  entry->script = strdup(script);
+  if (!entry->script) return NULL;
+  state->script_count++;
+  return entry;
+}
+
+static JSRT_WorkerStartDecision worker_recovery_before_start(
+    JSRT_WorkerRecoveryState* state, const char* script, uint64_t* delay_ms) {
+  *delay_ms = 0;
+  if (!state) return JSRT_WORKER_START_ALLOWED;
+  uint64_t now = worker_monotonic_ms();
+  JSRT_WorkerStartDecision decision = JSRT_WORKER_START_ALLOWED;
+  uv_mutex_lock(&state->mutex);
+  JSRT_WorkerScriptRecovery* entry = worker_recovery_entry_locked(state, script, false);
+  if (entry) {
+    worker_recovery_trim(state, entry, now);
+    if (entry->blocked_until_ms > now) {
+      *delay_ms = entry->blocked_until_ms - now;
+      decision = entry->event_count >= state->max_events
+          ? JSRT_WORKER_START_CIRCUIT_OPEN : JSRT_WORKER_START_BACKOFF;
+    }
+  }
+  uv_mutex_unlock(&state->mutex);
+  return decision;
+}
+
+/* Record an actual runtime/script failure on the parent thread. Exceeding the
+ * rolling budget opens the circuit for the remaining window. Otherwise compute
+ * capped exponential backoff and apply bounded deterministic jitter. */
+static void worker_recovery_after_exit(JSRT_WorkerRecoveryState* state,
+                                       const char* script, bool failed,
+                                       uint64_t runtime_ms) {
+  if (!state) return;
+  uint64_t now = worker_monotonic_ms();
+  uv_mutex_lock(&state->mutex);
+  JSRT_WorkerScriptRecovery* entry = worker_recovery_entry_locked(state, script, failed);
+  if (!entry) { uv_mutex_unlock(&state->mutex); return; }
+  worker_recovery_trim(state, entry, now);
+  if (!failed) {
+    /* Stable operation resets only the exponential attempt counter, exactly as
+     * capsid's observe_worker_stability; budget timestamps remain intact. */
+    if (runtime_ms >= state->stable_reset_ms) entry->consecutive_failures = 0;
+    uv_mutex_unlock(&state->mutex);
+    return;
+  }
+  entry->consecutive_failures++;
+  if (entry->event_count < JSRT_WORKER_RECOVERY_MAX_EVENTS + 1) {
+    entry->events_ms[entry->event_count++] = now;
+  }
+  uint64_t delay = state->backoff_initial_ms;
+  if (entry->event_count > state->max_events) {
+    entry->blocked_until_ms = now + state->window_ms;
+  } else {
+    if (delay < 1) delay = 1;
+    uint32_t shifts = entry->consecutive_failures - 1;
+    while (shifts-- && delay < state->backoff_maximum_ms) {
+      if (delay > state->backoff_maximum_ms / 2) {
+        delay = state->backoff_maximum_ms;
+        break;
+      }
+      delay *= 2;
+    }
+    if (state->jitter_basis_points) {
+      /* No shared PRNG state: script content + failure count provide bounded,
+       * reproducible decorrelation without cross-runtime data races. */
+      uint64_t hash = 1469598103934665603ULL ^ entry->consecutive_failures;
+      for (const unsigned char* p = (const unsigned char*)script; *p; p++) {
+        hash ^= *p;
+        hash *= 1099511628211ULL;
+      }
+      int32_t jitter = (int32_t)(hash % (2 * state->jitter_basis_points + 1)) -
+                       (int32_t)state->jitter_basis_points;
+      if (jitter < 0 && delay < 5000) {
+        /* Keep a deterministic minimum delay so tight crash loops are still
+         * paced even when the jitter sample is negative. */
+        delay += (uint64_t)(-jitter) * delay / 20000;
+      }
+      delay = (uint64_t)(((int64_t)delay * (10000 + jitter)) / 10000);
+      if (delay < 1) delay = 1;
+    }
+    entry->blocked_until_ms = now + delay;
+  }
+  /* Never shorten a pending circuit-open deadline with a lower backoff value. */
+  if (entry->event_count <= state->max_events &&
+      entry->blocked_until_ms < now + delay) {
+    entry->blocked_until_ms = now + delay;
+  }
+  uv_mutex_unlock(&state->mutex);
+}
+
+void jsrt_worker_recovery_free(JSContext* ctx) {
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  if (!rt || !rt->worker_recovery) return;
+  JSRT_WorkerRecoveryState* state = (JSRT_WorkerRecoveryState*)rt->worker_recovery;
+  rt->worker_recovery = NULL;
+  for (size_t i = 0; i < state->script_count; i++) free(state->scripts[i].script);
+  free(state->scripts);
+  uv_mutex_destroy(&state->mutex);
+  free(state);
+}
 
 static void workers_mutex_init(void) {
   if (!g_workers_mutex_ready) { uv_mutex_init(&g_workers_mutex); g_workers_mutex_ready = 1; }
@@ -377,22 +602,57 @@ static void parent_async_cb(uv_async_t* handle) {
      * jsrt_worker_threads_cleanup(), after JS has stopped. */
     JSValue listeners = JS_GetPropertyStr(ctx, ws->worker_obj, "_listeners");
     JSValue arr = JS_GetPropertyStr(ctx, listeners, "exit");
+    int32_t code = atomic_load(&ws->exit_code);
+    if ((code == 1 || code == 2) && !atomic_load(&ws->terminating)) {
+      /* Deliver the uncaught worker error before exit. The worker thread only
+       * serializes plain C text; this Error object belongs to the parent. */
+      JSValue error_arr = JS_GetPropertyStr(ctx, listeners, "error");
+      if (JS_IsArray(ctx, error_arr)) {
+        JSValue len = JS_GetPropertyStr(ctx, error_arr, "length");
+        int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
+        JSValue error = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, error, "message",
+                          JS_NewString(ctx, code == 2 ? "Worker recovery circuit is open"
+                                                     : "Worker script failed"));
+        for (int32_t i = 0; i < n; i++) {
+          JSValue fn = JS_GetPropertyUint32(ctx, error_arr, (uint32_t)i);
+          if (JS_IsFunction(ctx, fn)) {
+            JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 1, &error);
+            JS_FreeValue(ctx, ret);
+          }
+          JS_FreeValue(ctx, fn);
+        }
+        JS_FreeValue(ctx, error);
+      }
+      JS_FreeValue(ctx, error_arr);
+    }
     if (JS_IsArray(ctx, arr)) {
       JSValue len = JS_GetPropertyStr(ctx, arr, "length");
       int32_t n = 0; JS_ToInt32(ctx, &n, len); JS_FreeValue(ctx, len);
-      JSValue code = JS_NewInt32(ctx, 0);
+      JSValue code_value = JS_NewInt32(ctx, code);
       for (int32_t i = 0; i < n; i++) {
         JSValue fn = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
         if (JS_IsFunction(ctx, fn)) {
-          JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 1, &code);
+          JSValue ret = JS_Call(ctx, fn, ws->worker_obj, 1, &code_value);
           JS_FreeValue(ctx, ret);
         }
         JS_FreeValue(ctx, fn);
       }
-      JS_FreeValue(ctx, code);
+      JS_FreeValue(ctx, code_value);
     }
     JS_FreeValue(ctx, arr);
     JS_FreeValue(ctx, listeners);
+
+    /* Record only genuine failures. terminate() and normal drain are expected
+     * lifecycle events and consume no crash budget (capsid's equivalent rule). */
+    JSRT_Runtime* parent_rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+    if (parent_rt && parent_rt->worker_recovery) {
+      bool failed = atomic_load(&ws->failed) && !atomic_load(&ws->terminating) &&
+                    atomic_load(&ws->exit_code) == 1;
+      uint64_t runtime_ms = worker_monotonic_ms() - ws->started_ms;
+      worker_recovery_after_exit((JSRT_WorkerRecoveryState*)parent_rt->worker_recovery,
+                                 ws->recovery_key, failed, runtime_ms);
+    }
 
     /* Unpin the wrapper now that all messages + 'exit' have been delivered.
      * If the user has dropped their Worker reference, this drops it to zero
@@ -515,6 +775,45 @@ static int worker_interrupt_handler(JSContext* ctx, void* opaque) {
 
 static void worker_thread_entry(void* arg) {
   WorkerState* ws = (WorkerState*)arg;
+  ws->started_ms = worker_monotonic_ms();
+
+  JSRT_Runtime* parent_rt = (JSRT_Runtime*)JS_GetContextOpaque(ws->parent_ctx);
+  JSRT_WorkerRecoveryState* recovery = parent_rt
+      ? (JSRT_WorkerRecoveryState*)parent_rt->worker_recovery : NULL;
+  uint64_t delay_ms = 0;
+  JSRT_WorkerStartDecision start = worker_recovery_before_start(recovery, ws->recovery_key, &delay_ms);
+  if (start == JSRT_WORKER_START_CIRCUIT_OPEN) {
+    atomic_store(&ws->failed, true);
+    atomic_store(&ws->exit_code, 2);
+    atomic_store(&ws->finished, true);
+    uv_async_send(ws->parent_async);
+    return;
+  }
+  if (start == JSRT_WORKER_START_BACKOFF) {
+    atomic_store(&ws->waiting_backoff, true);
+    atomic_store(&ws->started_ms, worker_monotonic_ms());
+    /* Sleep only this worker thread. The parent event loop remains responsive;
+     * terminate() and shutdown interrupt the wait in short bounded slices. */
+    while (delay_ms && !atomic_load(&ws->terminating)) {
+      unsigned int slice = delay_ms > 20 ? 20 : (unsigned int)delay_ms;
+      uv_sleep(slice);
+      uint64_t now = worker_monotonic_ms();
+      uint64_t blocked_until = 0;
+      uv_mutex_lock(&recovery->mutex);
+      JSRT_WorkerScriptRecovery* entry = worker_recovery_entry_locked(recovery, ws->recovery_key, false);
+      if (entry) blocked_until = entry->blocked_until_ms;
+      uv_mutex_unlock(&recovery->mutex);
+      if (blocked_until == 0) break;
+      if (blocked_until <= now) break;
+      delay_ms = blocked_until - now;
+    }
+    if (atomic_load(&ws->terminating)) {
+      atomic_store(&ws->finished, true);
+      uv_async_send(ws->parent_async);
+      return;
+    }
+    atomic_store(&ws->waiting_backoff, false);
+  }
 
   // Use the full Node runtime so worker scripts get the standard globals
   // (require, Buffer, process, timers, fetch, ...) — matching Node semantics.
@@ -530,8 +829,16 @@ static void worker_thread_entry(void* arg) {
   uv_mutex_lock(&g_rt_init_mutex);
   JSRT_Runtime* wrt = JSRT_RuntimeNew();
   uv_mutex_unlock(&g_rt_init_mutex);
-  if (!wrt) { atomic_store(&ws->finished, true); uv_async_send(ws->parent_async); return; }
+  if (!wrt) {
+    atomic_store(&ws->failed, true);
+    atomic_store(&ws->exit_code, 1);
+    atomic_store(&ws->waiting_backoff, false);
+    atomic_store(&ws->finished, true);
+    uv_async_send(ws->parent_async);
+    return;
+  }
   ws->full_rt = wrt;
+  wrt->worker_script_mode = true;
   JSRuntime* jrt = wrt->rt;
   JSContext* ctx = wrt->ctx;
   ws->worker_ctx = ctx;
@@ -575,6 +882,7 @@ static void worker_thread_entry(void* arg) {
   uv_async_init(loop, &ws->worker_async, worker_async_cb);
   ws->worker_async.data = ws;
   atomic_store(&ws->worker_async_ready, true);
+  atomic_store(&ws->waiting_backoff, false);
 
   // Evaluate the worker script using the full runtime eval path so require()
   // and CJS modules work. JSRT_RuntimeEval handles module resolution; we then
@@ -583,8 +891,17 @@ static void worker_thread_entry(void* arg) {
   if (er.is_error && er.error) {
     fprintf(stderr, "[worker] script error: %s\n", er.error);
     fflush(stderr);
+    if (!atomic_load(&ws->terminating)) {
+      atomic_store(&ws->failed, true);
+      atomic_store(&ws->exit_code, 1);
+    }
   }
   JSRT_EvalResultFree(&er);
+  if (wrt->worker_script_failed && !atomic_load(&ws->terminating)) {
+    atomic_store(&ws->failed, true);
+    atomic_store(&ws->exit_code, 1);
+  }
+  ws->started_ms = worker_monotonic_ms();
 
   // Deliver messages that the parent queued before/while the script ran (its
   // 'message' listeners are registered by now).
@@ -649,13 +966,15 @@ static JSValue js_worker_terminate(JSContext* ctx, JSValueConst this_val, int ar
     atomic_store(&ws->terminating, true);
     if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   }
-  /* Node: terminate() returns a Promise resolving to the exit code. */
+  /* Node: terminate() returns a Promise resolving to the exit code. The actual
+   * exit code is published when the worker's exit event is emitted. */
   JSValue funcs[2];
   JSValue promise = JS_NewPromiseCapability(ctx, funcs);
   if (JS_IsException(promise)) return promise;
-  JSValue undef = JS_UNDEFINED;
-  JSValue r = JS_Call(ctx, funcs[0], JS_UNDEFINED, 1, &undef);  /* resolve(0) */
+  JSValue code = JS_NewInt32(ctx, ws ? atomic_load(&ws->exit_code) : 0);
+  JSValue r = JS_Call(ctx, funcs[0], JS_UNDEFINED, 1, &code);
   JS_FreeValue(ctx, r);
+  JS_FreeValue(ctx, code);
   JS_FreeValue(ctx, funcs[0]);
   JS_FreeValue(ctx, funcs[1]);
   return promise;
@@ -709,16 +1028,49 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
     }
   }
 
+  /* Job identity for recovery: file path + argv (or eval source). Raw script
+   * text alone would conflate distinct paths with identical source. */
+  char* recovery_key = NULL;
+  if (JS_IsString(argv[0])) {
+    if (is_eval) recovery_key = strdup(script);
+    else {
+      size_t key_len = strlen(script) + 1;
+      for (int i = 1; i < argc; i++) {
+        const char* arg = JS_ToCString(ctx, argv[i]);
+        if (arg) { key_len += strlen(arg) + 2; JS_FreeCString(ctx, arg); }
+      }
+      recovery_key = (char*)malloc(key_len);
+      if (recovery_key) {
+        snprintf(recovery_key, key_len, "%s", script);
+        for (int i = 1; i < argc; i++) {
+          const char* arg = JS_ToCString(ctx, argv[i]);
+          if (arg) { strcat(recovery_key, "|"); strcat(recovery_key, arg); JS_FreeCString(ctx, arg); }
+        }
+      }
+    }
+  } else {
+    recovery_key = strdup(script);
+  }
+  if (!recovery_key) { free(script); return JS_ThrowOutOfMemory(ctx); }
+
   WorkerState* ws = (WorkerState*)calloc(1, sizeof(WorkerState));
-  if (!ws) { free(script); return JS_ThrowOutOfMemory(ctx); }
+  if (!ws) { free(recovery_key); free(script); return JS_ThrowOutOfMemory(ctx); }
   ws->parent_ctx = ctx;
   ws->script = script;
+  ws->recovery_key = recovery_key;
   ws->thread_id = g_next_thread_id++;
   uv_mutex_init(&ws->to_parent.mutex);
   uv_mutex_init(&ws->to_worker.mutex);
 
   JSValue obj = JS_NewObjectClass(ctx, js_worker_class_id);
-  if (JS_IsException(obj)) { free(script); free(ws); return obj; }
+  if (JS_IsException(obj)) {
+    uv_mutex_destroy(&ws->to_parent.mutex);
+    uv_mutex_destroy(&ws->to_worker.mutex);
+    free(script);
+    free(recovery_key);
+    free(ws);
+    return obj;
+  }
   JS_SetOpaque(obj, ws);  /* finalizer owns WorkerState when wrapper is GC'd */
   JS_SetPropertyStr(ctx, obj, "threadId", JS_NewInt64(ctx, (int64_t)ws->thread_id));
   JS_SetPropertyStr(ctx, obj, "_ws", ptr_to_js(ctx, ws));
@@ -735,10 +1087,28 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
    * finalizer only runs once the pin is gone and the user dropped the object. */
   ws->worker_obj = JS_DupValue(ctx, obj);
 
-  /* parent async on the main loop */
+  /* parent async on the main loop: always initialized before thread creation
+   * so circuit-open, backoff-abort and completion can all wake the parent. */
   JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
-  if (!rt || !rt->uv_loop) { JS_FreeValue(ctx, obj); free(ws); return JS_ThrowTypeError(ctx, "event loop unavailable"); }
+  if (!rt || !rt->uv_loop) {
+    JS_FreeValue(ctx, obj);
+    uv_mutex_destroy(&ws->to_parent.mutex);
+    uv_mutex_destroy(&ws->to_worker.mutex);
+    free(script);
+    free(recovery_key);
+    free(ws);
+    return JS_ThrowTypeError(ctx, "event loop unavailable");
+  }
   ws->parent_async = (uv_async_t*)malloc(sizeof(uv_async_t));
+  if (!ws->parent_async) {
+    JS_FreeValue(ctx, obj);
+    uv_mutex_destroy(&ws->to_parent.mutex);
+    uv_mutex_destroy(&ws->to_worker.mutex);
+    free(script);
+    free(recovery_key);
+    free(ws);
+    return JS_ThrowOutOfMemory(ctx);
+  }
   uv_async_init(rt->uv_loop, ws->parent_async, parent_async_cb);
   ws->parent_async->data = ws;
 
@@ -747,7 +1117,35 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
     g_rt_init_mutex_ready = 1;
   }
   worker_state_register(ws);
-  uv_thread_create(&ws->thread, worker_thread_entry, ws);
+  if (worker_recovery_enabled() && !rt->worker_recovery) {
+    JSRT_WorkerRecoveryState* recovery =
+        (JSRT_WorkerRecoveryState*)calloc(1, sizeof(*recovery));
+    if (recovery) {
+      uv_mutex_init(&recovery->mutex);
+      recovery->max_events = worker_env_u32("JSRT_WORKER_RECOVERY_MAX_EVENTS", 5, 1,
+                                            JSRT_WORKER_RECOVERY_MAX_EVENTS);
+      recovery->window_ms = worker_env_u32("JSRT_WORKER_RECOVERY_WINDOW_MS", 10000, 1, 3600000);
+      recovery->backoff_initial_ms = worker_env_u32("JSRT_WORKER_RECOVERY_BACKOFF_INITIAL_MS", 50, 0, 60000);
+      recovery->backoff_maximum_ms = worker_env_u32("JSRT_WORKER_RECOVERY_BACKOFF_MAX_MS", 2000, 1, 600000);
+      if (recovery->backoff_maximum_ms < recovery->backoff_initial_ms) {
+        recovery->backoff_maximum_ms = recovery->backoff_initial_ms;
+      }
+      recovery->jitter_basis_points = worker_env_u32("JSRT_WORKER_RECOVERY_JITTER_BP", 1000, 0, 10000);
+      recovery->stable_reset_ms = worker_env_u32("JSRT_WORKER_RECOVERY_STABLE_RESET_MS", 30000, 0, 3600000);
+      rt->worker_recovery = recovery;
+    }
+  }
+  if (uv_thread_create(&ws->thread, worker_thread_entry, ws) != 0) {
+    worker_state_unregister(ws);
+    uv_close((uv_handle_t*)ws->parent_async, worker_async_raw_close_cb);
+    JS_FreeValue(ctx, obj);
+    uv_mutex_destroy(&ws->to_parent.mutex);
+    uv_mutex_destroy(&ws->to_worker.mutex);
+    free(script);
+    free(recovery_key);
+    free(ws);
+    return JS_ThrowInternalError(ctx, "failed to create worker thread");
+  }
   ws->started = true;
   return obj;
 }
@@ -1101,10 +1499,6 @@ int js_node_worker_threads_init(JSContext* ctx, JSModuleDef* m) {
  *      the runtime's subsequent uv_run), and unlink WorkerState.
  * Joining before freeing guarantees no worker thread dereferences a freed ws.
  */
-static void worker_async_close_cb(uv_handle_t* handle) {
-  free(handle->data);   /* data = WorkerState */
-  free(handle);
-}
 
 static void port_async_close_cb(uv_handle_t* handle) {
   PortState* p = (PortState*)handle->data;
@@ -1153,6 +1547,10 @@ void jsrt_worker_threads_cleanup(JSContext* ctx) {
 
   /* Phase 1: request termination on all workers. */
   for (WorkerState* ws = snap; ws; ws = ws->next) {
+    if (atomic_load(&ws->waiting_backoff)) {
+      atomic_store(&ws->terminating, true);
+      continue;  /* no parent_async initialized yet */
+    }
     atomic_store(&ws->terminating, true);
     if (atomic_load(&ws->worker_async_ready)) uv_async_send(&ws->worker_async);
   }
@@ -1179,6 +1577,7 @@ void jsrt_worker_threads_cleanup(JSContext* ctx) {
     msgq_clear(&ws->to_parent);
     msgq_clear(&ws->to_worker);
     free(ws->script);
+    free(ws->recovery_key);
     uv_mutex_destroy(&ws->to_parent.mutex);
     uv_mutex_destroy(&ws->to_worker.mutex);
     if (ws->parent_async) {

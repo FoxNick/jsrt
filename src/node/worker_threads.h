@@ -19,6 +19,10 @@ int js_node_worker_threads_init(JSContext* ctx, JSModuleDef* m);
 // JS execution has stopped (no callbacks can touch a Worker object anymore).
 void jsrt_worker_threads_cleanup(JSContext* ctx);
 
+// Release this runtime's optional worker recovery bookkeeping. Called by the
+// runtime teardown before its memory is released; workers are already joined.
+void jsrt_worker_recovery_free(JSContext* ctx);
+
 /* Structured-clone transfer hooks (used by src/std/clone.c). Kept here so
  * clone.c does not need to know the MessagePort internals. Both operate on
  * worker_threads' MessagePort objects, recognized by their "_port" property. */
