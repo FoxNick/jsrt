@@ -1,0 +1,272 @@
+{
+  "binaries": {
+    "jsrt": {
+      "samples": {
+        "node-compat": {
+          "buffer": {
+            "medianNs": 1145.7,
+            "rounds": [
+              1144.5,
+              1154.3,
+              1144.2,
+              1163.1,
+              1145.7
+            ]
+          },
+          "buffer-alloc": {
+            "medianNs": 762.9,
+            "rounds": [
+              760.9,
+              796.3,
+              761.9,
+              762.9,
+              781.6
+            ]
+          },
+          "crypto": {
+            "medianNs": 4896.4,
+            "rounds": [
+              4864.6,
+              4896.4,
+              5014.4,
+              4932,
+              4889.9
+            ]
+          },
+          "events": {
+            "medianNs": 3657.2,
+            "rounds": [
+              3276.9,
+              3657.2,
+              3791,
+              2335.5,
+              3808.3
+            ]
+          },
+          "json": {
+            "medianNs": 2627.9,
+            "rounds": [
+              2647.8,
+              2627.9,
+              2650,
+              2619.9,
+              2615.9
+            ]
+          },
+          "path": {
+            "medianNs": 1067.5,
+            "rounds": [
+              1067.5,
+              1089.9,
+              1067.1,
+              1083.7,
+              1064.1
+            ]
+          }
+        },
+        "startup": {
+          "startup": {
+            "medianNs": 624.1,
+            "rounds": [
+              624.1,
+              652.1,
+              620.3,
+              619.9,
+              640.9
+            ]
+          }
+        },
+        "url": {
+          "url": {
+            "medianNs": 5053.5,
+            "rounds": [
+              5053.5,
+              5107.3,
+              5029.3,
+              5043.3,
+              5057.7
+            ]
+          },
+          "url-percent": {
+            "medianNs": 4613,
+            "rounds": [
+              4833.6,
+              4610.3,
+              4613,
+              4686.9,
+              4606
+            ]
+          },
+          "url-relative": {
+            "medianNs": 9892.4,
+            "rounds": [
+              9931.7,
+              9999.6,
+              9769.2,
+              9892.4,
+              9848.8
+            ]
+          },
+          "url-scheme": {
+            "medianNs": 5917.9,
+            "rounds": [
+              5868.5,
+              5917.9,
+              5933.3,
+              5888.2,
+              5974.1
+            ]
+          }
+        }
+      },
+      "sha256": null
+    },
+    "jsrt_symlink": {
+      "samples": {
+        "node-compat": {
+          "buffer": {
+            "medianNs": 1153.4,
+            "rounds": [
+              1158.8,
+              1143.7,
+              1153.4,
+              1143.9,
+              1156.5
+            ]
+          },
+          "buffer-alloc": {
+            "medianNs": 762.9,
+            "rounds": [
+              806.5,
+              762.9,
+              780.5,
+              761.3,
+              760.3
+            ]
+          },
+          "crypto": {
+            "medianNs": 4880.6,
+            "rounds": [
+              4865.1,
+              4956.9,
+              4880.6,
+              4849.7,
+              4895.8
+            ]
+          },
+          "events": {
+            "medianNs": 2959.5,
+            "rounds": [
+              2836.6,
+              3452.2,
+              2757.8,
+              2959.5,
+              3935.8
+            ]
+          },
+          "json": {
+            "medianNs": 2619.6,
+            "rounds": [
+              2684.1,
+              2619.6,
+              2604.6,
+              2613.7,
+              2621.8
+            ]
+          },
+          "path": {
+            "medianNs": 1081.7,
+            "rounds": [
+              1095.2,
+              1072.2,
+              1081.7,
+              1072.3,
+              1104.5
+            ]
+          }
+        },
+        "startup": {
+          "startup": {
+            "medianNs": 609.9,
+            "rounds": [
+              656.2,
+              609.9,
+              609.1,
+              609.7,
+              640.1
+            ]
+          }
+        },
+        "url": {
+          "url": {
+            "medianNs": 5099.1,
+            "rounds": [
+              5156.7,
+              5076,
+              5117.3,
+              5073.4,
+              5099.1
+            ]
+          },
+          "url-percent": {
+            "medianNs": 4748.3,
+            "rounds": [
+              4748.3,
+              4737,
+              4776.7,
+              4767.1,
+              4725.9
+            ]
+          },
+          "url-relative": {
+            "medianNs": 9971.8,
+            "rounds": [
+              9960.5,
+              9971.8,
+              9997.1,
+              10552.5,
+              9961
+            ]
+          },
+          "url-scheme": {
+            "medianNs": 5995.7,
+            "rounds": [
+              5938.3,
+              6014.9,
+              5995.7,
+              5990.7,
+              6001.8
+            ]
+          }
+        }
+      },
+      "sha256": null
+    }
+  },
+  "lane": "startup-url-nodecompat",
+  "machine": {
+    "architecture": "aarch64",
+    "kernel": "Linux 4.19.157-perf-g92c089fc2d37 aarch64",
+    "logicalCpus": 8
+  },
+  "origin": {
+    "commit": "979013a79e23f5ab0fc73f2ae3a30a90fa40acc3",
+    "label": "round46",
+    "treeClean": false
+  },
+  "protocol": {
+    "groupIters": 2000,
+    "groups": [
+      "url",
+      "node-compat",
+      "startup"
+    ],
+    "rounds": 5,
+    "statistic": "median",
+    "timer": "process.hrtime.bigint()",
+    "warmupRounds": 1
+  },
+  "schema": "jsrt-bench-lane-v1",
+  "startedAt": "2026-12-25T08:39:39.070008+00:00",
+  "status": "complete"
+}
