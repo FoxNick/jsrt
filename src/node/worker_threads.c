@@ -128,7 +128,7 @@ typedef struct WorkerState {
   atomic_bool finished;      /* set by worker on exit, read by parent async cb */
   atomic_bool failed;        /* runtime creation or uncaught script failure */
   atomic_int exit_code;      /* 0 clean, 1 uncaught failure, 2 start refused */
-  uint64_t started_ms;       /* worker-thread monotonic start (for stable reset) */
+  _Atomic uint64_t started_ms; /* worker-thread monotonic start (for stable reset) */
   atomic_bool waiting_backoff;
   struct WorkerState* next;
 } WorkerState;
