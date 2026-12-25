@@ -10,6 +10,7 @@
 
 #include "../util/dbuf.h"
 #include "../util/debug.h"
+#include "encoding_tables.h"
 
 // Encoding labels table for WPT compatibility
 // Based on https://encoding.spec.whatwg.org/encodings.json
@@ -365,10 +366,10 @@ static const struct {
     // x-user-defined
     {"x-user-defined", "x-user-defined"},
 
-    // Note: For server runtimes like jsrt, we only actually support UTF-8 decoding
-    // but we accept the labels and normalize them to their canonical names
-    // The actual decoding will fall back to UTF-8 replacement behavior for non-UTF-8 encodings
-    // UTF-16LE/BE support is added for validation purposes (fatal mode error checking)
+    // Note: For server runtimes like jsrt, single-byte labels are normalized to
+    // their canonical names but they still fall back to UTF-8 replacement
+    // behaviour. Multi-byte WHATWG encodings are decoded by the dedicated
+    // decoder below using the locked Encoding Standard index tables.
     {NULL, NULL}  // Sentinel
 };
 
@@ -977,6 +978,11 @@ typedef struct {
   size_t incomplete_len;
   // Whether the BOM has already been sniffed during a streaming decode.
   bool bom_checked;
+  // WHATWG multi-byte decoder state (ISO-2022-JP escape state, etc.).
+  int iso_state;
+  int iso_output_state;
+  uint8_t iso_lead;
+  bool iso_output_flag;
 } JSRT_TextDecoder;
 
 static void JSRT_TextDecoderFinalize(JSRuntime* rt, JSValue val) {
@@ -1031,6 +1037,10 @@ static JSValue JSRT_TextDecoderConstructor(JSContext* ctx, JSValueConst new_targ
   decoder->incomplete = NULL;
   decoder->incomplete_len = 0;
   decoder->bom_checked = false;
+  decoder->iso_state = 0;
+  decoder->iso_output_state = 0;
+  decoder->iso_lead = 0;
+  decoder->iso_output_flag = false;
 
   if (argc > 0 && !JS_IsUndefined(argv[0])) {
     JS_FreeCString(ctx, encoding_label);
@@ -1074,6 +1084,444 @@ static JSValue JSRT_TextDecoderConstructor(JSContext* ctx, JSValueConst new_targ
   JS_DefinePropertyValueStr(ctx, obj, "ignoreBOM", JS_NewBool(ctx, decoder->ignore_bom), JS_PROP_C_W_E);
 
   return obj;
+}
+
+// ---- WHATWG multi-byte decoding (capsid encoding tables) ----
+/* Lookup in the locked WHATWG index tables. A 0xD800..0xDFFF sentinel in the
+ * Big5 table indexes the astral extension array. */
+static int jsrt_multibyte_cp(int table, size_t pointer) {
+  const uint16_t* data = NULL;
+  size_t length = 0;
+  bool big5_astral = false;
+  switch (table) {
+    case 0: data = kMultibyteIndexGb18030; length = sizeof(kMultibyteIndexGb18030) / sizeof(uint16_t); break;
+    case 1: data = kMultibyteIndexBig5; length = sizeof(kMultibyteIndexBig5) / sizeof(uint16_t); big5_astral = true; break;
+    case 2: data = kMultibyteIndexJis0208; length = sizeof(kMultibyteIndexJis0208) / sizeof(uint16_t); break;
+    case 3: data = kMultibyteIndexJis0212; length = sizeof(kMultibyteIndexJis0212) / sizeof(uint16_t); break;
+    case 4: data = kMultibyteIndexEuckr; length = sizeof(kMultibyteIndexEuckr) / sizeof(uint16_t); break;
+    default: return -1;
+  }
+  if (pointer >= length) return -1;
+  uint16_t raw = data[pointer];
+  if (raw == 0) return -1;
+  if (big5_astral && raw >= 0xD800 && raw <= 0xDFFF) {
+    size_t idx = raw - 0xD800;
+    if (idx >= sizeof(kMultibyteBig5Astral) / sizeof(uint32_t)) return -1;
+    return (int)kMultibyteBig5Astral[idx];
+  }
+  return (int)raw;
+}
+
+static int jsrt_gb18030_range_cp(uint32_t pointer) {
+  if (pointer > 39419 && pointer < 189000) return -1;
+  if (pointer > 1237575) return -1;
+  if (pointer == 7457) return 0xE7C7;
+  size_t low = 0, high = sizeof(kGb18030Ranges) / sizeof(kGb18030Ranges[0]);
+  while (low + 1 < high) {
+    size_t mid = (low + high) >> 1;
+    if (kGb18030Ranges[mid].pointer <= pointer) low = mid;
+    else high = mid;
+  }
+  return (int)(kGb18030Ranges[low].code_point + (pointer - kGb18030Ranges[low].pointer));
+}
+
+static bool jsrt_dbuf_put_cp(DynBuf* out, int cp) {
+  uint8_t buf[4];
+  size_t n = 0;
+  if (cp < 0x80) {
+    buf[n++] = (uint8_t)cp;
+  } else if (cp < 0x800) {
+    buf[n++] = 0xC0 | (cp >> 6);
+    buf[n++] = 0x80 | (cp & 0x3F);
+  } else if (cp < 0x10000) {
+    buf[n++] = 0xE0 | (cp >> 12);
+    buf[n++] = 0x80 | ((cp >> 6) & 0x3F);
+    buf[n++] = 0x80 | (cp & 0x3F);
+  } else {
+    buf[n++] = 0xF0 | (cp >> 18);
+    buf[n++] = 0x80 | ((cp >> 12) & 0x3F);
+    buf[n++] = 0x80 | ((cp >> 6) & 0x3F);
+    buf[n++] = 0x80 | (cp & 0x3F);
+  }
+  return dbuf_put(out, buf, n) == 0;
+}
+
+/* WHATWG "error" handling: emit U+FFFD in non-fatal mode, or return -1 in
+ * fatal mode. Byte prepending is done by the caller before invoking this. */
+static int jsrt_dec_error(JSRT_TextDecoder* decoder, DynBuf* out) {
+  if (decoder->fatal) return -1;
+  return jsrt_dbuf_put_cp(out, 0xFFFD) ? 0 : -1;
+}
+
+#define JSRT_ISO_ASCII 0
+#define JSRT_ISO_ROMAN 1
+#define JSRT_ISO_KATAKANA 2
+#define JSRT_ISO_LEAD 3
+#define JSRT_ISO_TRAIL 4
+#define JSRT_ISO_ESC_START 5
+#define JSRT_ISO_ESC 6
+
+static void jsrt_iso_reset(JSRT_TextDecoder* d) {
+  d->iso_state = JSRT_ISO_ASCII;
+  d->iso_output_state = JSRT_ISO_ASCII;
+  d->iso_lead = 0;
+  d->iso_output_flag = false;
+}
+
+static int jsrt_decode_multibyte_chunk(JSContext* ctx, JSRT_TextDecoder* decoder,
+                                       const uint8_t* bytes, size_t len,
+                                       bool stream, DynBuf* out) {
+  const char* enc = decoder->encoding;
+  bool gb18030 = strcmp(enc, "GBK") == 0 || strcmp(enc, "gb18030") == 0;
+  bool big5 = strcmp(enc, "Big5") == 0;
+  bool sjis = strcmp(enc, "Shift_JIS") == 0;
+  bool euckr = strcmp(enc, "EUC-KR") == 0;
+  bool eucjp = strcmp(enc, "EUC-JP") == 0;
+  bool iso2022 = strcmp(enc, "ISO-2022-JP") == 0;
+  bool userdef = strcmp(enc, "x-user-defined") == 0;
+
+  if (iso2022) {
+    /* ISO-2022-JP keeps escape state across stream chunks; EOF (-1) is only
+     * processed on the final chunk. */
+    for (size_t i = 0; ; ) {
+      int byte = i < len ? (int)bytes[i] : -1;
+      bool at_eof = (i >= len);
+      if (!at_eof) i++;
+      int next_state = decoder->iso_state;
+
+      switch (decoder->iso_state) {
+        case JSRT_ISO_ASCII:
+        case JSRT_ISO_ROMAN:
+          if (byte == 0x1B) {
+            next_state = JSRT_ISO_ESC_START;
+          } else if (byte == -1) {
+            goto iso_done;
+          } else if (decoder->iso_state == JSRT_ISO_ROMAN && byte == 0x5C) {
+            decoder->iso_output_flag = false;
+            if (!jsrt_dbuf_put_cp(out, 0x00A5)) return -1;
+          } else if (decoder->iso_state == JSRT_ISO_ROMAN && byte == 0x7E) {
+            decoder->iso_output_flag = false;
+            if (!jsrt_dbuf_put_cp(out, 0x203E)) return -1;
+          } else if (byte >= 0 && byte <= 0x7F && byte != 0x0E && byte != 0x0F) {
+            decoder->iso_output_flag = false;
+            if (!jsrt_dbuf_put_cp(out, byte)) return -1;
+          } else {
+            decoder->iso_output_flag = false;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          }
+          break;
+        case JSRT_ISO_KATAKANA:
+          if (byte == 0x1B) next_state = JSRT_ISO_ESC_START;
+          else if (byte == -1) goto iso_done;
+          else if (byte >= 0x21 && byte <= 0x5F) {
+            decoder->iso_output_flag = false;
+            if (!jsrt_dbuf_put_cp(out, 0xFF61 + byte - 0x21)) return -1;
+          } else {
+            decoder->iso_output_flag = false;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          }
+          break;
+        case JSRT_ISO_LEAD:
+          if (byte == 0x1B) next_state = JSRT_ISO_ESC_START;
+          else if (byte == -1) goto iso_done;
+          else if (byte >= 0x21 && byte <= 0x7E) {
+            decoder->iso_output_flag = false;
+            decoder->iso_lead = (uint8_t)byte;
+            next_state = JSRT_ISO_TRAIL;
+          } else {
+            decoder->iso_output_flag = false;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          }
+          break;
+        case JSRT_ISO_TRAIL:
+          if (byte == 0x1B) {
+            next_state = JSRT_ISO_ESC_START;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          } else if (byte >= 0x21 && byte <= 0x7E) {
+            int cp = jsrt_multibyte_cp(2, (size_t)((decoder->iso_lead - 0x21) * 94 + byte - 0x21));
+            next_state = JSRT_ISO_LEAD;
+            if (cp < 0) {
+              if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+            } else if (!jsrt_dbuf_put_cp(out, cp)) return -1;
+          } else if (byte == -1) {
+            next_state = JSRT_ISO_LEAD;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          } else {
+            next_state = JSRT_ISO_LEAD;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          }
+          break;
+        case JSRT_ISO_ESC_START:
+          if (byte == 0x24 || byte == 0x28) {
+            decoder->iso_lead = (uint8_t)byte;
+            next_state = JSRT_ISO_ESC;
+          } else if (byte == -1) {
+            decoder->iso_state = decoder->iso_output_state;
+            decoder->iso_output_flag = false;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+            i--;
+            continue;
+          } else {
+            decoder->iso_state = decoder->iso_output_state;
+            decoder->iso_output_flag = false;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+            i--;
+            continue;
+          }
+          break;
+        case JSRT_ISO_ESC: {
+          int state = -1;
+          if (decoder->iso_lead == 0x28 && byte == 0x42) state = JSRT_ISO_ASCII;
+          else if (decoder->iso_lead == 0x28 && byte == 0x4A) state = JSRT_ISO_ROMAN;
+          else if (decoder->iso_lead == 0x28 && byte == 0x49) state = JSRT_ISO_KATAKANA;
+          else if (decoder->iso_lead == 0x24 && (byte == 0x40 || byte == 0x42)) state = JSRT_ISO_LEAD;
+          if (state >= 0) {
+            bool prev = decoder->iso_output_flag;
+            next_state = state;
+            decoder->iso_output_state = state;
+            decoder->iso_output_flag = true;
+            if (prev && jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+          } else {
+            uint8_t lead = decoder->iso_lead;
+            decoder->iso_state = decoder->iso_output_state;
+            decoder->iso_output_flag = false;
+            if (jsrt_dec_error(decoder, out) < 0) goto iso_fail;
+            /* Rewind both bytes from the failed escape sequence. */
+            i = (i >= 2) ? i - 2 : 0;
+            if (i == 0 && byte == -1) { (void)lead; goto iso_done; }
+            continue;
+          }
+          break;
+        }
+        default: return -1;
+      }
+      decoder->iso_state = next_state;
+      if (at_eof) break;
+    }
+iso_done:
+    if (!stream) jsrt_iso_reset(decoder);
+    return 0;
+iso_fail:
+    if (!stream) jsrt_iso_reset(decoder);
+    return -1;
+  }
+
+  size_t i = 0;
+  while (i < len) {
+    size_t start = i;
+    uint8_t first = bytes[i++];
+    if (first < 0x80) {
+      if (!jsrt_dbuf_put_cp(out, first)) return -1;
+      continue;
+    }
+    if (userdef) {
+      if (!jsrt_dbuf_put_cp(out, 0xF780 + first - 0x80)) return -1;
+      continue;
+    }
+
+    int cp = -1;
+    bool prepend = false;
+    bool incomplete = false;
+    int table = -1;
+
+    if (gb18030) {
+      if (first == 0x80) cp = 0x20AC;
+      else if (first < 0x81 || first > 0xFE) cp = -1;
+      else if (i == len) incomplete = true;
+      else {
+        uint8_t second = bytes[i++];
+        if (second >= 0x40 && second <= 0xFE && second != 0x7F) {
+          size_t pointer = (size_t)(first - 0x81) * 190 +
+                           (second - (second < 0x7F ? 0x40 : 0x41));
+          cp = jsrt_multibyte_cp(0, pointer);
+        } else if (second >= 0x30 && second <= 0x39) {
+          if (i == len) incomplete = true;
+          else {
+            uint8_t third = bytes[i++];
+            if (third < 0x81 || third > 0xFE) { prepend = true; }
+            else if (i == len) incomplete = true;
+            else {
+              uint8_t fourth = bytes[i++];
+              if (fourth < 0x30 || fourth > 0x39) prepend = true;
+              else {
+                uint32_t pointer = (uint32_t)(first - 0x81) * 12600 +
+                                   (uint32_t)(second - 0x30) * 1260 +
+                                   (uint32_t)(third - 0x81) * 10 +
+                                   (uint32_t)(fourth - 0x30);
+                cp = jsrt_gb18030_range_cp(pointer);
+              }
+            }
+          }
+          if (prepend) { i = start + 1; }
+        } else {
+          prepend = (second < 0x80);
+          if (prepend) i = start + 1;
+        }
+      }
+    } else if (big5) {
+      if (first < 0x81 || first > 0xFE) cp = -1;
+      else if (i == len) incomplete = true;
+      else {
+        uint8_t second = bytes[i++];
+        bool valid = (second >= 0x40 && second <= 0x7E) || (second >= 0xA1 && second <= 0xFE);
+        if (!valid) {
+          prepend = (second < 0x80);
+          if (prepend) i = start + 1;
+        } else {
+          size_t pointer = (size_t)(first - 0x81) * 157 +
+                           (second - (second < 0x7F ? 0x40 : 0x62));
+          static const int combos[4][2] = {{1133, 0x00CA}, {1135, 0x00CA},
+                                           {1164, 0x00EA}, {1166, 0x00EA}};
+          static const int marks[4] = {0x0304, 0x030C, 0x0304, 0x030C};
+          int combo = -1;
+          for (int k = 0; k < 4; k++) if ((int)pointer == combos[k][0]) combo = k;
+          if (combo >= 0) {
+            if (!jsrt_dbuf_put_cp(out, combos[combo][1]) || !jsrt_dbuf_put_cp(out, marks[combo])) return -1;
+            continue;
+          }
+          cp = jsrt_multibyte_cp(1, pointer);
+          if (cp < 0) { prepend = (second < 0x80); if (prepend) i = start + 1; }
+        }
+      }
+    } else if (sjis) {
+      if (first == 0x80) cp = 0x0080;
+      else if (first >= 0xA1 && first <= 0xDF) cp = 0xFF61 + first - 0xA1;
+      else if ((first >= 0x81 && first <= 0x9F) || (first >= 0xE0 && first <= 0xFC)) {
+        if (i == len) incomplete = true;
+        else {
+          uint8_t second = bytes[i++];
+          bool valid = second >= 0x40 && second <= 0xFC && second != 0x7F;
+          if (!valid) { prepend = (second < 0x80); if (prepend) i = start + 1; }
+          else {
+            size_t pointer = (size_t)(first - (first < 0xA0 ? 0x81 : 0xC1)) * 188 +
+                             (second - (second < 0x7F ? 0x40 : 0x41));
+            if (pointer >= 8836 && pointer <= 10715) cp = 0xE000 + (int)pointer - 8836;
+            else cp = jsrt_multibyte_cp(2, pointer);
+            if (cp < 0) { prepend = (second < 0x80); if (prepend) i = start + 1; }
+          }
+        }
+      }
+    } else if (euckr) {
+      if (first < 0x81 || first > 0xFE) cp = -1;
+      else if (i == len) incomplete = true;
+      else {
+        uint8_t second = bytes[i++];
+        if (second < 0x41 || second > 0xFE) { prepend = (second < 0x80); if (prepend) i = start + 1; }
+        else {
+          cp = jsrt_multibyte_cp(4, (size_t)(first - 0x81) * 190 + (second - 0x41));
+          if (cp < 0) { prepend = (second < 0x80); if (prepend) i = start + 1; }
+        }
+      }
+    } else if (eucjp) {
+      size_t seq_len = 0;
+      if (first == 0x8E || (first >= 0xA1 && first <= 0xFE)) seq_len = 2;
+      else if (first == 0x8F) seq_len = 3;
+      else cp = -1;
+      if (seq_len) {
+        if (len - start < seq_len) incomplete = true;
+        else {
+          uint8_t second = bytes[start + 1];
+          uint8_t third = seq_len == 3 ? bytes[start + 2] : 0;
+          bool valid_second = first == 0x8E ? (second >= 0xA1 && second <= 0xDF)
+                                            : (second >= 0xA1 && second <= 0xFE);
+          bool valid_third = seq_len != 3 || (third >= 0xA1 && third <= 0xFE);
+          if (!valid_second || !valid_third) {
+            prepend = true;
+            i = (second < 0x80) ? start + 1 : start + seq_len;
+          } else {
+            i = start + seq_len;
+            if (first == 0x8E) cp = 0xFF61 + second - 0xA1;
+            else {
+              uint8_t pl = (first == 0x8F) ? second : first;
+              uint8_t pt = (first == 0x8F) ? third : second;
+              table = (first == 0x8F) ? 3 : 2;
+              cp = jsrt_multibyte_cp(table, (size_t)(pl - 0xA1) * 94 + (pt - 0xA1));
+              if (cp < 0) prepend = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (incomplete && stream) {
+      /* Retain the exact partial sequence for the next decode() call. */
+      size_t rem = len - start;
+      uint8_t* hold = (uint8_t*)realloc(decoder->incomplete, decoder->incomplete_len + rem);
+      if (!hold) return -1;
+      decoder->incomplete = hold;
+      memcpy(hold + decoder->incomplete_len, bytes + start, rem);
+      decoder->incomplete_len += rem;
+      break;
+    }
+    if (incomplete) cp = -1;  /* final call: no prepend, emit one error */
+
+    if (cp < 0) {
+      if (jsrt_dec_error(decoder, out) < 0) return -1;
+    } else if (!jsrt_dbuf_put_cp(out, cp)) return -1;
+  }
+  return 0;
+}
+
+static bool jsrt_is_multibyte_encoding(const char* enc) {
+  return strcmp(enc, "GBK") == 0 || strcmp(enc, "gb18030") == 0 ||
+         strcmp(enc, "Big5") == 0 || strcmp(enc, "Shift_JIS") == 0 ||
+         strcmp(enc, "EUC-KR") == 0 || strcmp(enc, "EUC-JP") == 0 ||
+         strcmp(enc, "ISO-2022-JP") == 0 || strcmp(enc, "x-user-defined") == 0;
+}
+
+static JSValue JSRT_DecodeMultibyteChunk(JSContext* ctx, JSRT_TextDecoder* decoder,
+                                         const uint8_t* input, size_t input_len, bool stream) {
+  const uint8_t* combined = input;
+  size_t combined_len = input_len;
+  uint8_t* combined_buf = NULL;
+  if (decoder->incomplete && decoder->incomplete_len > 0) {
+    combined_len = decoder->incomplete_len + input_len;
+    combined_buf = (uint8_t*)malloc(combined_len ? combined_len : 1);
+    if (!combined_buf) return JS_ThrowOutOfMemory(ctx);
+    memcpy(combined_buf, decoder->incomplete, decoder->incomplete_len);
+    if (input_len) memcpy(combined_buf + decoder->incomplete_len, input, input_len);
+    combined = combined_buf;
+    free(decoder->incomplete);
+    decoder->incomplete = NULL;
+    decoder->incomplete_len = 0;
+  }
+
+  size_t start = 0;
+  if (!decoder->ignore_bom && !(stream && decoder->bom_checked)) {
+    decoder->bom_checked = true;
+    if (combined_len >= 3 && combined[0] == 0xEF && combined[1] == 0xBB && combined[2] == 0xBF) {
+      start = 3;
+    }
+  }
+
+  DynBuf output;
+  dbuf_init2(&output, JS_GetRuntime(ctx), (DynBufReallocFunc*)js_realloc_rt);
+  int rc = jsrt_decode_multibyte_chunk(ctx, decoder, combined + start, combined_len - start,
+                                       stream, &output);
+  free(combined_buf);
+  if (rc < 0) {
+    dbuf_free(&output);
+    if (decoder->fatal) {
+      JSValue err = JS_NewTypeError(ctx, "The encoded data was not valid for encoding %s",
+                                    decoder->encoding);
+      JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, "ERR_ENCODING_INVALID_ENCODED_DATA"));
+      return JS_Throw(ctx, err);
+    }
+    free(decoder->incomplete);
+    decoder->incomplete = NULL;
+    decoder->incomplete_len = 0;
+    if (!stream) decoder->bom_checked = false;
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  JSValue result = JS_NewStringLen(ctx, (const char*)output.buf, output.size);
+  dbuf_free(&output);
+  if (!stream) {
+    free(decoder->incomplete);
+    decoder->incomplete = NULL;
+    decoder->incomplete_len = 0;
+    decoder->bom_checked = false;
+  }
+  return result;
 }
 
 // Decode a chunk of UTF-8 bytes into a JS string with full handling of the
@@ -1296,7 +1744,11 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
 
   // Handle different encodings
   JSValue result;
-  if (strcmp(decoder->encoding, "utf-16le") == 0 || strcmp(decoder->encoding, "UTF-16LE") == 0) {
+  if (jsrt_is_multibyte_encoding(decoder->encoding)) {
+    /* Multi-byte WHATWG decoders manage their own BOM, streaming and fatal
+     * semantics (their lead bytes can be ASCII range in error-recovery). */
+    result = JSRT_DecodeMultibyteChunk(ctx, decoder, input_data, input_len, stream);
+  } else if (strcmp(decoder->encoding, "utf-16le") == 0 || strcmp(decoder->encoding, "UTF-16LE") == 0) {
     // UTF-16LE decoding
     size_t remaining_len = input_len - start_pos;
     const uint8_t* utf16_data = input_data + start_pos;
