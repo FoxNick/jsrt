@@ -16,6 +16,9 @@ typedef struct {
   uint64_t immediate_id;
   uv_check_t check_handle;
   bool is_cleared;
+  // AsyncLocalStorage snapshot captured at creation (capsid ALS-ISO-01 host
+  // bridge: setImmediate fires from a uv_check with a direct JS_Call).
+  JSValue als_snapshot;
 } NodeImmediate;
 
 // Per-thread state: each worker has its own JSRuntime/uv_loop on its own OS
@@ -63,6 +66,7 @@ static void remove_immediate(uint64_t immediate_id) {
 static void immediate_release(NodeImmediate* immediate) {
   JSContext* ctx = immediate->ctx;
   JS_FreeValue(ctx, immediate->callback);
+  JS_FreeValue(ctx, immediate->als_snapshot);
   for (int i = 0; i < immediate->argc; i++) {
     JS_FreeValue(ctx, immediate->args[i]);
   }
@@ -94,8 +98,14 @@ static void immediate_check_callback(uv_check_t* check) {
 
   JSContext* ctx = immediate->ctx;
 
-  // Execute the callback
+  // Run the callback under the snapshot captured at creation
+  // (capsid ALS-ISO-01 host bridge), then restore the outer snapshot.
+  // Swap consumes the installed reference, so dup the record's snapshot.
+  JSValue als_fire = JS_DupValue(ctx, immediate->als_snapshot);
+  JSValue als_prev = JS_SwapAsyncLocalSnapshot(ctx, als_fire);
   JSValue result = JS_Call(ctx, immediate->callback, JS_UNDEFINED, immediate->argc, immediate->args);
+  JSValue als_restored = JS_SwapAsyncLocalSnapshot(ctx, als_prev);
+  JS_FreeValue(ctx, als_restored);
 
   if (JS_IsException(result)) {
     JSRT_Debug("setImmediate callback threw an exception");
@@ -126,6 +136,7 @@ static JSValue js_set_immediate(JSContext* ctx, JSValueConst this_val, int argc,
     return JS_ThrowOutOfMemory(ctx);
   immediate->ctx = ctx;
   immediate->callback = JS_DupValue(ctx, argv[0]);
+  immediate->als_snapshot = JS_GetAsyncLocalSnapshot(ctx);
   immediate->immediate_id = next_immediate_id++;
   immediate->is_cleared = false;
 

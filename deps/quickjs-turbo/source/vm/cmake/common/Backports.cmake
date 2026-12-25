@@ -38,6 +38,8 @@ option(QJS_HYBRID_GC "Build hybrid reference counting with generational partial 
 option(QJS_DEBUGGER "Build zero-overhead dev debugger overlay" OFF)
 option(QJS_REALM_ISOLATION "Queue promise jobs and C data calls in their owning realm"
        ${QJS_ENABLE_TURBO_CORE_OVERLAY})
+option(QJS_ASYNC_LOCAL_STORAGE "Propagate AsyncLocalStorage snapshots across jobs (capsid ALS-ISO-01)"
+       OFF)
 if(QJS_REALM_ISOLATION AND NOT QJS_ENABLE_TURBO_CORE_OVERLAY)
     message(FATAL_ERROR "Realm isolation requires the declared core source overlay")
 endif()
@@ -136,6 +138,9 @@ function(qjs_apply_declared_backports target)
     if(QJS_REALM_ISOLATION)
         list(APPEND backport_launcher --realm-isolation)
     endif()
+    if(QJS_ASYNC_LOCAL_STORAGE)
+        list(APPEND backport_launcher --async-local-storage)
+    endif()
     set(backport_generation ${backport_launcher})
     list(APPEND backport_launcher --)
     get_target_property(existing_launcher ${target} C_COMPILER_LAUNCHER)
@@ -193,6 +198,7 @@ function(qjs_apply_declared_backports target)
                  "${CMAKE_CURRENT_SOURCE_DIR}/quickjs-turbo-debug.h"
                  "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/debugger.py"
                  "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/realm_isolation.py"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/async_local_storage.py"
                  "${CMAKE_CURRENT_SOURCE_DIR}/src/common/call/realm-isolation.inc"
                  "${CMAKE_CURRENT_SOURCE_DIR}/src/common/debug/debug-hooks.h"
                  "${CMAKE_CURRENT_SOURCE_DIR}/src/common/debug/debug-core.inc"

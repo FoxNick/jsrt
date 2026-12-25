@@ -540,6 +540,12 @@ JS_EXTERN JSContext *JS_DupContext(JSContext *ctx);
 JS_EXTERN void *JS_GetContextOpaque(JSContext *ctx);
 JS_EXTERN void JS_SetContextOpaque(JSContext *ctx, void *opaque);
 JS_EXTERN JSRuntime *JS_GetRuntime(JSContext *ctx);
+/* AsyncLocalStorage snapshot slot on JSContext (capsid ALS-ISO-01 model).
+ * The engine installs the snapshot captured at job-enqueue time for the
+ * duration of each job, so async context follows promise/timer jobs. */
+JS_EXTERN JSValue JS_GetAsyncLocalSnapshot(JSContext *ctx);
+/* Swap the current snapshot; returns the previous snapshot (owned). */
+JS_EXTERN JSValue JS_SwapAsyncLocalSnapshot(JSContext *ctx, JSValue new_snapshot);
 JS_EXTERN void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj);
 JS_EXTERN JSValue JS_GetClassProto(JSContext *ctx, JSClassID class_id);
 JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);

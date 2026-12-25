@@ -47,6 +47,7 @@ parser.add_argument("--portable-regexp", action="store_true")
 parser.add_argument("--external-compiler-plan", action="store_true")
 parser.add_argument("--debugger", action="store_true")
 parser.add_argument("--realm-isolation", action="store_true")
+parser.add_argument("--async-local-storage", action="store_true")
 parser.add_argument("--generate-only", action="store_true")
 args, command = parser.parse_known_args()
 if command and command[0] == "--":
@@ -3216,6 +3217,18 @@ for _do, _dn, _dd in _density_hooks:
     if patched.count(_do) != 1:
         raise ValueError(f"expected 1 {_dd} site, got {patched.count(_do)}")
     patched = patched.replace(_do, _dn, 1)
+
+if args.async_local_storage:
+    from async_local_storage import core_overlay as als_overlay
+
+    patched = als_overlay(patched, root, build_root)
+    fixes.append(
+        dict(
+            mechanism="AsyncLocalStorage snapshot rides promise/timer jobs (capsid ALS-ISO-01 model); JSContext tail slot + job entry snapshot + reaction capture",
+            source="vm/tools/common/backports/async_local_storage.py",
+            line_count_preserved=True,
+        )
+    )
 
 if not args.portable_regexp:
     from portable_regexp import apply_wire_source_offsets_and_inline_pc2line

@@ -109,14 +109,50 @@ static JSValue js_async_hooks_disable(JSContext* ctx, JSValueConst this_val, int
   return JS_DupValue(ctx, this_val);
 }
 
+// Capsid ALS-ISO-01 snapshot model: the engine carries an immutable
+// AsyncLocalStorage snapshot slot on JSContext (propagated across jobs).
+// The snapshot is a global Map (instance -> store). `run()` clones the
+// current snapshot, writes `this -> store`, and installs it in the engine
+// slot for the callback's duration (the slot then propagates through
+// promises/timers/await). `getStore()` reads its own slot from the current
+// snapshot. `exit()` swaps the instance out and runs the callback under the
+// outer snapshot. The helper below clones a Map (`new Map(snapshot)`);
+// `new Map(undefined)` yields an empty Map, which is the desired semantics.
+static JSValue js_als_clone_map(JSContext* ctx, JSValueConst snapshot) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue map_ctor = JS_GetPropertyStr(ctx, global, "Map");
+  JSValue cloned = JS_CallConstructor(ctx, map_ctor, 1, &snapshot);
+  JS_FreeValue(ctx, map_ctor);
+  JS_FreeValue(ctx, global);
+  return cloned;
+}
+
+static JSValue js_als_map_get(JSContext* ctx, JSValueConst snapshot, JSValueConst key) {
+  if (!JS_IsObject(snapshot))
+    return JS_UNDEFINED;
+  JSValue get_fn = JS_GetPropertyStr(ctx, snapshot, "get");
+  JSValue store = JS_UNDEFINED;
+  if (JS_IsFunction(ctx, get_fn))
+    store = JS_Call(ctx, get_fn, snapshot, 1, &key);
+  JS_FreeValue(ctx, get_fn);
+  return store;
+}
+
+static JSValue js_als_map_set(JSContext* ctx, JSValueConst snapshot, JSValueConst key, JSValueConst store) {
+  JSValue set_fn = JS_GetPropertyStr(ctx, snapshot, "set");
+  JSValueConst set_args[2] = {key, store};
+  JSValue ret = JS_UNDEFINED;
+  if (JS_IsFunction(ctx, set_fn))
+    ret = JS_Call(ctx, set_fn, snapshot, 2, set_args);
+  JS_FreeValue(ctx, set_fn);
+  JS_FreeValue(ctx, ret);
+}
+
 // Simple AsyncLocalStorage constructor function
 static JSValue js_async_local_storage_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  // Create a new object with storage and methods attached
+  // Create a new object with methods attached. Per-instance state lives in
+  // the engine snapshot Map (keyed by the instance object itself).
   JSValue obj = JS_NewObject(ctx);
-
-  // Create internal storage for context data
-  JSValue storage = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, obj, "_storage", storage);
 
   // Add methods directly to the object (simpler approach)
   JS_SetPropertyStr(ctx, obj, "run", JS_NewCFunction(ctx, js_async_local_storage_run, "run", 3));
@@ -132,20 +168,21 @@ static JSValue js_async_local_storage_run(JSContext* ctx, JSValueConst this_val,
     return JS_ThrowTypeError(ctx, "AsyncLocalStorage.run() requires at least 2 arguments");
   }
 
-  // Get the storage value and function to run
-  JSValue storage = JS_GetPropertyStr(ctx, this_val, "_storage");
   JSValue store = argv[0];
   JSValue func = argv[1];
 
   if (!JS_IsFunction(ctx, func)) {
-    JS_FreeValue(ctx, storage);
     return JS_ThrowTypeError(ctx, "Second argument must be a function");
   }
 
-  // Store the context value. JS_SetPropertyStr consumes a reference, and
-  // `store` (argv[0]) is only borrowed by us — dup it or the object is freed
-  // while the caller still holds it (use-after-free / SIGSEGV in GC teardown).
-  JS_SetPropertyStr(ctx, storage, "_current_context", JS_DupValue(ctx, store));
+  // Clone the current snapshot, register this instance's store, and install
+  // it in the engine slot. JS_SwapAsyncLocalSnapshot consumes the new
+  // snapshot and returns the previous slot value (owned reference).
+  JSValue current = JS_GetAsyncLocalSnapshot(ctx);
+  JSValue next = js_als_clone_map(ctx, current);
+  JS_FreeValue(ctx, current);
+  js_als_map_set(ctx, next, this_val, store);
+  JSValue engine_prev = JS_SwapAsyncLocalSnapshot(ctx, next);
 
   // Call the function with remaining arguments
   JSValue ret;
@@ -156,15 +193,17 @@ static JSValue js_async_local_storage_run(JSContext* ctx, JSValueConst this_val,
     ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
   }
 
-  JS_FreeValue(ctx, storage);
+  // Restore the engine slot: Swap consumes engine_prev (the snapshot the
+  // callback ran under) and returns the outer snapshot, which we release.
+  JSValue restored = JS_SwapAsyncLocalSnapshot(ctx, engine_prev);
+  JS_FreeValue(ctx, restored);
   return ret;
 }
 
 static JSValue js_async_local_storage_getStore(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-  JSValue storage = JS_GetPropertyStr(ctx, this_val, "_storage");
-  JSValue store = JS_GetPropertyStr(ctx, storage, "_current_context");
-
-  JS_FreeValue(ctx, storage);
+  JSValue snapshot = JS_GetAsyncLocalSnapshot(ctx);
+  JSValue store = js_als_map_get(ctx, snapshot, this_val);
+  JS_FreeValue(ctx, snapshot);
   return store;
 }
 
@@ -178,12 +217,13 @@ static JSValue js_async_local_storage_exit(JSContext* ctx, JSValueConst this_val
     return JS_ThrowTypeError(ctx, "First argument must be a function");
   }
 
-  // Store the current context
-  JSValue storage = JS_GetPropertyStr(ctx, this_val, "_storage");
-  JSValue current_store = JS_GetPropertyStr(ctx, storage, "_current_context");
-
-  // Clear the context temporarily (set to undefined)
-  JS_SetPropertyStr(ctx, storage, "_current_context", JS_UNDEFINED);
+  // Swap the instance out of the current snapshot so the callback runs
+  // without this AsyncLocalStorage's store (Node.js exit semantics).
+  JSValue current = JS_GetAsyncLocalSnapshot(ctx);
+  JSValue next = js_als_clone_map(ctx, current);
+  JS_FreeValue(ctx, current);
+  js_als_map_set(ctx, next, this_val, JS_UNDEFINED);
+  JSValue engine_prev = JS_SwapAsyncLocalSnapshot(ctx, next);
 
   // Call the function with remaining arguments
   JSValue ret;
@@ -194,12 +234,10 @@ static JSValue js_async_local_storage_exit(JSContext* ctx, JSValueConst this_val
     ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
   }
 
-  // Restore the context. JS_SetPropertyStr consumes the reference, so
-  // `current_store` must not be freed again here (it was moved into storage,
-  // not copied) — a second JS_FreeValue would double-free.
-  JS_SetPropertyStr(ctx, storage, "_current_context", current_store);
-
-  JS_FreeValue(ctx, storage);
+  // Restore the previous engine slot: Swap consumes engine_prev (the snapshot
+  // the callback ran under) and returns the installed one, released here.
+  JSValue restored = JS_SwapAsyncLocalSnapshot(ctx, engine_prev);
+  JS_FreeValue(ctx, restored);
   return ret;
 }
 

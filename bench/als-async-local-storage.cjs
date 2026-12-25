@@ -28,10 +28,12 @@ async function main() {
   // 1. sync-only run
   check('sync-only', als.run({ id: 1 }, () => als.getStore()), { id: 1 });
 
-  // 2. store must survive the run() call (no premature free)
+  // 2. engine snapshot semantics (capsid ALS-ISO-01 / Node.js): the store is
+  // only visible while the run() callback executes; the engine slot is
+  // restored afterwards.
   const storeObj = { id: 2 };
   als.run(storeObj, () => {});
-  check('store-after-run', als.getStore(), { id: 2 });
+  check('store-after-run', als.getStore(), undefined);
 
   // 3. microtask scheduled inside run keeps the store reachable
   const results = [];

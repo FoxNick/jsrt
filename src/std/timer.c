@@ -19,6 +19,10 @@ typedef struct JSRT_Timer {
   int argc;
   JSValue* argv;
   JSValue callback;
+  // AsyncLocalStorage snapshot captured at timer creation (capsid ALS-ISO-01
+  // host bridge: jsrt timers fire from libuv with a direct JS_Call instead of
+  // the engine job queue, so the snapshot must ride the timer record).
+  JSValue als_snapshot;
   // Linkage for the active-timer registry, which maps the integer timer id
   // returned to JavaScript back to the internal JSRT_Timer struct so that
   // clearTimeout/clearInterval can cancel a timer by its integer id.
@@ -178,6 +182,9 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
   timer->prev = NULL;
   timer->next = NULL;
   timer->callback = JS_DupValue(rt->ctx, callback);
+  // Capture the ALS snapshot at creation so the uv callback runs under the
+  // context that scheduled the timer (capsid ALS-ISO-01 host bridge).
+  timer->als_snapshot = JS_GetAsyncLocalSnapshot(rt->ctx);
   timer->this_val = JS_DupValue(rt->ctx, this_val);
   timer->argc = argc - 2;
   if (timer->argc > 0) {
@@ -272,7 +279,15 @@ void jsrt_on_timer_callback(uv_timer_t* uv_timer) {
   JSValue* argv = timer->argv;
   JSValue callback = timer->callback;
 
+  // Run the callback under the snapshot captured at timer creation
+  // (capsid ALS-ISO-01 host bridge), then restore the outer snapshot.
+  // Swap consumes the installed reference, so dup the record's snapshot:
+  // interval timers fire repeatedly and the struct field stays valid.
+  JSValue als_fire = JS_DupValue(timer->rt->ctx, timer->als_snapshot);
+  JSValue als_prev = JS_SwapAsyncLocalSnapshot(timer->rt->ctx, als_fire);
   JSValue ret = JS_Call(timer->rt->ctx, callback, this_val, argc, argv);
+  JSValue als_restored = JS_SwapAsyncLocalSnapshot(timer->rt->ctx, als_prev);
+  JS_FreeValue(timer->rt->ctx, als_restored);
   if (JS_IsException(ret)) {
     JSValue e = JS_GetException(timer->rt->ctx);
     // Node semantics: an exception thrown in a timer callback goes through
@@ -322,6 +337,8 @@ static void jsrt_timer_close_callback(uv_handle_t* handle) {
     timer->timer_obj = JS_UNDEFINED;
     JSRT_RuntimeFreeValue(timer->rt, timer->callback);
     timer->callback = JS_UNDEFINED;
+    JSRT_RuntimeFreeValue(timer->rt, timer->als_snapshot);
+    timer->als_snapshot = JS_UNDEFINED;
     JSRT_RuntimeFreeValue(timer->rt, timer->this_val);
     timer->this_val = JS_UNDEFINED;
 
