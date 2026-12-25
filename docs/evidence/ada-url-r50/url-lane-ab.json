@@ -1,0 +1,138 @@
+{
+  "binaries": {
+    "jsrt": {
+      "samples": {
+        "url": {
+          "url": {
+            "medianNs": 2435.6,
+            "rounds": [
+              2685.3,
+              2751.1,
+              2708.3,
+              2435.6,
+              2052.4,
+              2033.5,
+              2056.1
+            ]
+          },
+          "url-percent": {
+            "medianNs": 1938.6,
+            "rounds": [
+              1958.3,
+              1955.6,
+              1944,
+              1934.1,
+              1938.6,
+              1935.6,
+              1936.2
+            ]
+          },
+          "url-relative": {
+            "medianNs": 4702.2,
+            "rounds": [
+              4723.8,
+              4718.3,
+              4760.1,
+              4693.4,
+              4701.9,
+              4689.4,
+              4702.2
+            ]
+          },
+          "url-scheme": {
+            "medianNs": 2580.6,
+            "rounds": [
+              2580.6,
+              2578.8,
+              2575.7,
+              2578.4,
+              2581,
+              2609,
+              2584.2
+            ]
+          }
+        }
+      },
+      "sha256": null
+    },
+    "jsrt-base": {
+      "samples": {
+        "url": {
+          "url": {
+            "medianNs": 3633.4,
+            "rounds": [
+              4984.3,
+              4513.8,
+              3633.4,
+              3620.3,
+              3634.6,
+              3623.8,
+              3632.5
+            ]
+          },
+          "url-percent": {
+            "medianNs": 3389.3,
+            "rounds": [
+              3387.8,
+              3389.3,
+              3373.9,
+              3379.2,
+              3392.7,
+              3390.7,
+              3393.8
+            ]
+          },
+          "url-relative": {
+            "medianNs": 7130.2,
+            "rounds": [
+              7129.2,
+              7253,
+              7120.6,
+              7150.3,
+              7130.2,
+              7114.7,
+              7141.1
+            ]
+          },
+          "url-scheme": {
+            "medianNs": 4311.9,
+            "rounds": [
+              4315.9,
+              4311.9,
+              4314.6,
+              4327.2,
+              4311.9,
+              4303.4,
+              4300.6
+            ]
+          }
+        }
+      },
+      "sha256": null
+    }
+  },
+  "lane": "startup-url-nodecompat",
+  "machine": {
+    "architecture": "aarch64",
+    "kernel": "Linux 4.19.157-perf-g92c089fc2d37 aarch64",
+    "logicalCpus": 8
+  },
+  "origin": {
+    "commit": "d2c2a1df6e3ed617e4094f819cb7b6461fe4edb0",
+    "label": "ada-ab",
+    "treeClean": false
+  },
+  "protocol": {
+    "groupIters": 2000,
+    "groups": [
+      "url"
+    ],
+    "rounds": 7,
+    "statistic": "median",
+    "timer": "process.hrtime.bigint()",
+    "warmupRounds": 1
+  },
+  "schema": "jsrt-bench-lane-v1",
+  "startedAt": "2026-12-25T13:08:20.904266+00:00",
+  "status": "complete"
+}

@@ -1,0 +1,33 @@
+{
+  "schema": "jsrt-bench-lane-v1",
+  "rounds": 1,
+  "iters": 3,
+  "groups": {
+    "url": {
+      "url": {
+        "medianNs": 3038.3,
+        "rounds": [
+          3038.3
+        ]
+      },
+      "url-scheme": {
+        "medianNs": 3628.3,
+        "rounds": [
+          3628.3
+        ]
+      },
+      "url-relative": {
+        "medianNs": 11024.3,
+        "rounds": [
+          11024.3
+        ]
+      },
+      "url-percent": {
+        "medianNs": 4826.3,
+        "rounds": [
+          4826.3
+        ]
+      }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(jsrt C)
+project(jsrt C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_FLAGS "-Wall -Wextra")
 set(CMAKE_CFLAGS "-Wall -Wextra")
@@ -139,7 +139,7 @@ endif()
 # 头文件与预编译静态库来自 deps/quickjs-turbo/（x86_64 / arm64 各一份）。
 set(QJS_TURBO_DIR "${CMAKE_SOURCE_DIR}/deps/quickjs-turbo")
 set(QJS_TURBO_INC "${QJS_TURBO_DIR}/include")
-include_directories(src ${QJS_TURBO_INC} deps/libuv/include deps/libuv/src deps/readline deps/llhttp/build deps/wasm3 deps/zlib)
+include_directories(src ${QJS_TURBO_INC} deps/libuv/include deps/libuv/src deps/readline deps/llhttp/build deps/wasm3 deps/zlib deps/ada/singleheader)
 
 # 让所有 C/C++ 翻译单元在 quickjs.h 之后自动获得 API 兼容映射（Bellard -> NG 命名）
 add_definitions(-include quickjs-compat.h)
@@ -379,6 +379,15 @@ target_include_directories(wasm3 PUBLIC deps/wasm3)
 # wasm3 needs this define for proper platform detection
 target_compile_definitions(wasm3 PRIVATE _GNU_SOURCE)
 message(STATUS "wasm3 static library configured")
+
+# build ada (WHATWG URL reference implementation, vendored singleheader at
+# deps/ada, MIT / Apache-2.0 dual license). Fixed at -O2: GCC 13 rejects
+# always_inline + std::ranges indirect calls at -O1/Debug levels.
+set_source_files_properties(deps/ada/singleheader/ada.cpp PROPERTIES
+    COMPILE_OPTIONS "-O2")
+add_library(ada STATIC deps/ada/singleheader/ada.cpp)
+set_target_properties(ada PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+message(STATUS "ada static library configured (WHATWG URL parser)")
 
 # build llhttp (minimal implementation)
 # Check if llhttp generated files exist, if not, build them
@@ -976,6 +985,7 @@ endif()
 list(APPEND JSRT_LINK_LIBS
     llhttp
     wasm3
+    ada
     ${JSRT_PLATFORM_LIBS}
     ${FFI_LIBRARIES}
     ${OPENSSL_LIBRARIES})
