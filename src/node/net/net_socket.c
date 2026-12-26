@@ -1,4 +1,5 @@
 #include "../../util/debug.h"
+#include "../../util/dns_cache.h"
 #include "../../util/jsutils.h"
 #include "net_internal.h"
 
@@ -162,6 +163,35 @@ JSValue js_socket_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVal
       hints.ai_family = AF_UNSPEC;      // Allow IPv4 or IPv6
       hints.ai_socktype = SOCK_STREAM;  // TCP socket
       hints.ai_protocol = IPPROTO_TCP;
+
+      /* Cache hit: connect directly, skipping the resolver round-trip. */
+      struct sockaddr_storage cached_addr;
+      int cached_family = 0;
+      JSRT_DnsCache* dns_cache = jsrt_dns_cache_for_runtime(rt);
+      if (dns_cache && jsrt_dns_cache_lookup(dns_cache, connect_host, &cached_addr, &cached_family)) {
+        if (cached_family == AF_INET) {
+          ((struct sockaddr_in*)&cached_addr)->sin_port = htons(conn->port);
+        } else if (cached_family == AF_INET6) {
+          ((struct sockaddr_in6*)&cached_addr)->sin6_port = htons(conn->port);
+        }
+        JSRT_Debug("js_socket_connect: DNS cache hit for %s", connect_host);
+        result = uv_tcp_connect(&conn->connect_req, &conn->handle, (struct sockaddr*)&cached_addr, on_connect);
+        if (result < 0) {
+          conn->connecting = false;
+          js_net_connection_clear_pending_writes(conn);
+          char* error_host = conn->host;
+          conn->host = NULL;
+          JSValue error = JS_ThrowInternalError(ctx, "TCP connect failed for %s: %s", error_host, uv_strerror(result));
+          free(error_host);
+          if (conn->encoding) {
+            free(conn->encoding);
+            conn->encoding = NULL;
+          }
+          uv_close((uv_handle_t*)&conn->handle, NULL);
+          return error;
+        }
+        return JS_DupValue(ctx, this_val);
+      }
 
       conn->getaddrinfo_req.data = conn;
       result = uv_getaddrinfo(rt->uv_loop, &conn->getaddrinfo_req, on_getaddrinfo, connect_host, NULL, &hints);

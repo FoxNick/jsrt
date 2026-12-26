@@ -28,6 +28,7 @@
 #include <uv.h>
 #include "../crypto/crypto.h"
 #include "../util/debug.h"
+#include "../util/dns_cache.h"
 #include "../util/http_request.h"
 #include "../util/jsutils.h"
 #include "../util/ssl_client.h"
@@ -1178,6 +1179,13 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
    * service=NULL, so ai_addr carries port 0; getaddrinfo results may also
    * arrive without a port when the caller passes a NULL service. Always
    * stamp the real port before connecting. */
+  /* Store in the runtime cache for subsequent fetches to this host. */
+  {
+    JSRT_DnsCache* dns_cache = jsrt_dns_cache_for_runtime(ctx->rt);
+    if (dns_cache) {
+      jsrt_dns_cache_store(dns_cache, ctx->connect_host, res);
+    }
+  }
   if (res->ai_family == AF_INET) {
     ((struct sockaddr_in*)res->ai_addr)->sin_port = htons(ctx->connect_port);
   } else if (res->ai_family == AF_INET6) {
@@ -2648,6 +2656,41 @@ static void fetch_start_internal(JSContext* ctx, const char* url, const char* me
 
   char port_str[16];
   snprintf(port_str, sizeof(port_str), "%d", fetch_ctx->connect_port);
+
+  /* Cache hit: connect directly, skipping the resolver round-trip. */
+  {
+    JSRT_DnsCache* dns_cache = jsrt_dns_cache_for_runtime(fetch_ctx->rt);
+    struct sockaddr_storage cached_addr;
+    int cached_family = 0;
+    if (dns_cache && jsrt_dns_cache_lookup(dns_cache, fetch_ctx->connect_host, &cached_addr, &cached_family) &&
+        (cached_family == AF_INET || cached_family == AF_INET6)) {
+      if (cached_family == AF_INET) {
+        ((struct sockaddr_in*)&cached_addr)->sin_port = htons(fetch_ctx->connect_port);
+      } else {
+        ((struct sockaddr_in6*)&cached_addr)->sin6_port = htons(fetch_ctx->connect_port);
+      }
+      JSRT_Debug("fetch: DNS cache hit for %s", fetch_ctx->connect_host);
+      int cret = uv_tcp_init(fetch_ctx->rt->uv_loop, &fetch_ctx->tcp_handle);
+      if (cret == 0) {
+        fetch_ctx->tcp_initialized = 1;
+        fetch_ctx->tcp_handle.data = fetch_ctx;
+        fetch_ctx->connect_req.data = fetch_ctx;
+        cret = uv_tcp_connect(&fetch_ctx->connect_req, &fetch_ctx->tcp_handle, (const struct sockaddr*)&cached_addr,
+                              on_connect);
+        if (cret == 0) {
+          return;  /* connection in flight; no DNS request started */
+        }
+        char error_msg[256];
+        snprintf(error_msg, sizeof(error_msg), "TCP connect failed: %s", uv_strerror(cret));
+        JSValue error = fetch_make_network_error(ctx, error_msg);
+        fetch_settle_reject(fetch_ctx, error);
+        fetch_context_safe_close(fetch_ctx);
+        return;
+      }
+      /* uv_tcp_init failed: fall through to the DNS path which reports the
+       * same class of error consistently. */
+    }
+  }
 
   fetch_ctx->dns_pending = 1;  /* UAF fix: mark DNS in flight */
   int ret = uv_getaddrinfo(fetch_ctx->rt->uv_loop, &fetch_ctx->dns_req, on_resolve, fetch_ctx->connect_host, port_str, &hints);

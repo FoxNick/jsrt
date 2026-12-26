@@ -1,4 +1,6 @@
 #include "../../../src/util/debug.h"
+#include "../../../src/runtime.h"
+#include "../../../src/util/dns_cache.h"
 #include "../dns/dns_fallback.h"
 #include "net_internal.h"
 
@@ -63,6 +65,13 @@ void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
 
   // DNS lookup succeeded - use first address to connect
   if (res && res->ai_addr) {
+    /* Store in the runtime cache for subsequent connects to this host. */
+    JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(conn->ctx);
+    JSRT_DnsCache* dns_cache = jsrt_dns_cache_for_runtime(rt);
+    if (dns_cache) {
+      jsrt_dns_cache_store(dns_cache, conn->host, res);
+    }
+
     struct sockaddr_storage addr_storage;
     if (res->ai_family == AF_INET) {
       memcpy(&addr_storage, res->ai_addr, sizeof(struct sockaddr_in));

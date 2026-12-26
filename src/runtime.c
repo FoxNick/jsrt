@@ -13,6 +13,7 @@
 #include "http/fetch.h"
 #include "node/websocket.h"
 #include "runtime_sab.h"
+#include "util/dns_cache.h"
 #include "module/core/module_context.h"
 #include "module/core/module_loader.h"
 #include "module/module.h"
@@ -415,6 +416,11 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // handles must be uv_close'd while the loop is still alive.
   jsrt_worker_threads_cleanup(rt->ctx);
   jsrt_worker_recovery_free(rt->ctx);
+  // Free the DNS resolution cache (C data only; safe after JS teardown).
+  if (rt->dns_cache) {
+    jsrt_dns_cache_free((JSRT_DnsCache*)rt->dns_cache);
+    rt->dns_cache = NULL;
+  }
   {
     JSPropertyEnum* props = NULL;
     uint32_t count = 0;

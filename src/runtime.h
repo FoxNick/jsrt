@@ -77,6 +77,11 @@ typedef struct {
   // rejection is a worker failure, not an ignorable main-runtime warning.
   bool worker_script_mode;
   bool worker_script_failed;
+
+  // Per-runtime DNS resolution cache (net + fetch connect paths). Opaque
+  // pointer to a JSRT_DnsCache; C data only, touched from this runtime's
+  // loop thread. NULL until first created lazily by the network paths.
+  void* dns_cache;
 } JSRT_Runtime;
 
 JSRT_Runtime* JSRT_RuntimeNew();
