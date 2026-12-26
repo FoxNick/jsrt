@@ -385,6 +385,18 @@ int JSRT_CmdRunFile(const char* filename, bool compact_node, bool compile_cache_
     goto end;
   }
 
+  /* Node sets __dirname/__filename to the absolute entry path; the runtime's
+   * defaults are synthetic placeholders (".", "__main__.js"). Override with
+   * the resolved entry so `path.join(__dirname, ...)` works in main scripts. */
+  if (entry_path) {
+    char* entry_dir = jsrt_cli_dirname(entry_path);
+    if (entry_dir) {
+      JS_SetPropertyStr(rt->ctx, rt->global, "__dirname", JS_NewString(rt->ctx, entry_dir));
+      free(entry_dir);
+    }
+    JS_SetPropertyStr(rt->ctx, rt->global, "__filename", JS_NewString(rt->ctx, entry_path));
+  }
+
   module_filename = entry_path ? entry_path : filename;
   JSRT_Dbg("detect module...");
   treat_as_module = JSRT_PathHasSuffix(filename, ".mjs") || JS_DetectModule((const uint8_t*)file.data, file.size);

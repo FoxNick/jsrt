@@ -1563,6 +1563,61 @@ static JSValue JSRT_TransformStreamGetWritable(JSContext* ctx, JSValueConst this
   return JS_DupValue(ctx, stream->writable);
 }
 
+/* ---- ByteLengthQueuingStrategy / CountQueuingStrategy (Web Streams) ---- */
+/* The streams implementation reads `size` and `highWaterMark` from the
+ * strategy object; these are the two default strategies Node exposes as
+ * globals. size(chunk) = chunk.byteLength / 1 per the Web Streams spec. */
+static JSValue JSRT_ByteLengthQueuingStrategySize(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)this_val;
+  if (argc < 1 || JS_IsUndefined(argv[0])) return JS_NewInt32(ctx, 0);
+  JSValue byteLength = JS_GetPropertyStr(ctx, argv[0], "byteLength");
+  if (JS_IsException(byteLength)) return byteLength;
+  if (JS_IsUndefined(byteLength)) {
+    JS_FreeValue(ctx, byteLength);
+    return JS_NewInt32(ctx, 0);
+  }
+  JSValue n = JS_ToNumber(ctx, byteLength);
+  JS_FreeValue(ctx, byteLength);
+  return n;
+}
+
+static JSValue JSRT_CountQueuingStrategySize(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  (void)ctx; (void)this_val; (void)argc; (void)argv;
+  return JS_NewInt32(ctx, 1);
+}
+
+static JSValue JSRT_QueuingStrategyConstructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv,
+                                               JSValue (*size_fn)(JSContext*, JSValueConst, int, JSValueConst*),
+                                               const char* name) {
+  (void)new_target;
+  JSValue obj = JS_NewObject(ctx);
+  if (JS_IsException(obj)) return obj;
+  JS_SetPropertyStr(ctx, obj, "size", JS_NewCFunction(ctx, size_fn, "size", 1));
+  /* options: object with highWaterMark, or a raw number */
+  if (argc > 0) {
+    JSValue hwm;
+    if (JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0])) {
+      hwm = JS_GetPropertyStr(ctx, argv[0], "highWaterMark");
+    } else {
+      hwm = JS_ToNumber(ctx, argv[0]);
+    }
+    if (!JS_IsException(hwm)) {
+      JS_SetPropertyStr(ctx, obj, "highWaterMark", hwm);
+    } else {
+      JS_FreeValue(ctx, hwm);
+    }
+  }
+  return obj;
+}
+
+static JSValue JSRT_ByteLengthQueuingStrategyConstructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  return JSRT_QueuingStrategyConstructor(ctx, new_target, argc, argv, JSRT_ByteLengthQueuingStrategySize, "ByteLengthQueuingStrategy");
+}
+
+static JSValue JSRT_CountQueuingStrategyConstructor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  return JSRT_QueuingStrategyConstructor(ctx, new_target, argc, argv, JSRT_CountQueuingStrategySize, "CountQueuingStrategy");
+}
+
 void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
   JSRT_Debug("JSRT_RuntimeSetupStdStreams: initializing Streams API");
 
@@ -1723,4 +1778,13 @@ void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
       JS_NewCFunction2(ctx, JSRT_TransformStreamConstructor, "TransformStream", 0, JS_CFUNC_constructor, 0);
   JS_SetConstructor(ctx, transform_ctor, transform_proto);
   JS_SetPropertyStr(ctx, rt->global, "TransformStream", transform_ctor);
+
+  /* Default Web Streams queuing strategies (Node/whatwg-aligned globals). */
+  JSValue bytelen_ctor =
+      JS_NewCFunction2(ctx, JSRT_ByteLengthQueuingStrategyConstructor, "ByteLengthQueuingStrategy", 1, JS_CFUNC_constructor, 0);
+  JS_SetPropertyStr(ctx, rt->global, "ByteLengthQueuingStrategy", bytelen_ctor);
+
+  JSValue count_ctor =
+      JS_NewCFunction2(ctx, JSRT_CountQueuingStrategyConstructor, "CountQueuingStrategy", 1, JS_CFUNC_constructor, 0);
+  JS_SetPropertyStr(ctx, rt->global, "CountQueuingStrategy", count_ctor);
 }

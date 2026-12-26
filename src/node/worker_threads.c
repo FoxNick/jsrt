@@ -1014,8 +1014,9 @@ static JSValue js_worker_constructor(JSContext* ctx, JSValueConst new_target, in
   }
   if (!script) return JS_ThrowTypeError(ctx, "Worker requires a script path or eval string");
 
-  // A non-eval string is a FILE PATH: read its contents as the script source.
-  if (!is_eval && JS_IsString(argv[0])) {
+  // A non-eval script is a FILE PATH: read its contents as the script source.
+  // Covers both `new Worker("/path")` (string) and `{filename: "/path"}`.
+  if (!is_eval) {
     FILE* fp = fopen(script, "rb");
     if (fp) {
       fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
@@ -1447,6 +1448,23 @@ static JSValue js_message_channel_constructor(JSContext* ctx, JSValueConst new_t
   return channel;
 }
 
+/* Thread-scoped module values: in a worker runtime the thread entry installs
+ * the correct `worker_threads` namespace on the global before any module runs
+ * (isMainThread=false, real threadId, the worker's parentPort object). */
+static bool jsrt_is_worker_script_runtime(JSContext* ctx) {
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+  return rt ? rt->worker_script_mode : false;
+}
+
+static JSValue JSRT_GetGlobalWorkerNamespace(JSContext* ctx) {
+  /* JS_GetGlobalObject returns an owned reference (see crypto_subtle.c usage);
+   * the property lookup's owned reference is handed back to the caller. */
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue ns = JS_GetPropertyStr(ctx, global, "worker_threads");
+  JS_FreeValue(ctx, global);
+  return ns;
+}
+
 JSValue JSRT_InitNodeWorkerThreads(JSContext* ctx) {
   /* Register the Worker wrapper class (finalizer releases unpinned wrappers). */
   if (js_worker_class_id == 0) {
@@ -1466,6 +1484,27 @@ JSValue JSRT_InitNodeWorkerThreads(JSContext* ctx) {
 
   JSValue mc_cls = JS_NewCFunction2(ctx, js_message_channel_constructor, "MessageChannel", 0, JS_CFUNC_constructor, 0);
   JS_SetPropertyStr(ctx, m, "MessageChannel", mc_cls);
+  /* Node exposes these as value properties (not functions) on the module.
+   * In a worker runtime the worker thread entry already installs a correct
+   * `worker_threads` namespace on the global (isMainThread=false, real
+   * threadId, the worker's parentPort), so the module must report those
+   * thread-scoped values instead of hard-coded main-thread ones. */
+  if (jsrt_is_worker_script_runtime(ctx)) {
+    JSValue g = JSRT_GetGlobalWorkerNamespace(ctx);
+    if (!JS_IsException(g)) {
+      const char* names[] = {"isMainThread", "parentPort", "threadId", NULL};
+      for (int i = 0; names[i]; i++) {
+        JSValue v = JS_GetPropertyStr(ctx, g, names[i]);
+        if (!JS_IsException(v)) JS_SetPropertyStr(ctx, m, names[i], v);
+        else JS_FreeValue(ctx, v);
+      }
+      JS_FreeValue(ctx, g);
+    }
+    JS_SetPropertyStr(ctx, m, "getEnvironmentData", JS_NewCFunction(ctx, js_worker_getEnvData, "getEnvironmentData", 0));
+    JS_SetPropertyStr(ctx, m, "setEnvironmentData", JS_NewCFunction(ctx, js_worker_setEnvData, "setEnvironmentData", 2));
+    JS_SetPropertyStr(ctx, m, "SHARE_ENV", JS_NewInt32(ctx, 0));
+    return m;
+  }
   // Node exposes these as value properties (not functions) on the module.
   JS_SetPropertyStr(ctx, m, "isMainThread", JS_TRUE);
   JS_SetPropertyStr(ctx, m, "parentPort", JS_NULL);

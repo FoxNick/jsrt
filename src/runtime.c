@@ -41,7 +41,6 @@ JSValue JSRT_InitNodeBuffer(JSContext* ctx);
 #include "std/dom.h"
 #include "std/encoding.h"
 #include "std/event.h"
-#include "std/fetch.h"
 #include "std/ffi.h"
 #include "std/formdata.h"
 #include "std/microtask.h"
@@ -297,7 +296,6 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   JSRT_RuntimeSetupStdStreams(rt);
   JSRT_RuntimeSetupStdBlob(rt);
   JSRT_RuntimeSetupStdFormData(rt);
-  // JSRT_RuntimeSetupStdFetch(rt);  // Replaced with llhttp version
   JSRT_Dbg("http fetch...");
   JSRT_RuntimeSetupHttpFetch(rt);
   jsrt_ensure_fetch_prototypes(rt);
