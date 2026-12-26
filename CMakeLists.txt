@@ -70,10 +70,17 @@ if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release")
     # CMAKE_EXE_LINKER_FLAGS: static libc breaks getaddrinfo/DNS on Android.
     # Also drop -libstdc++ injected by NDK r30 toolchain: libc++ is linked
     # statically below (libc++_static.a) and Android has no libstdc++.so.
+    # NDK r30 clang++ driver also injects -lc++_shared by default; add
+    # -static-libstdc++ so the binary only needs system libs on device
+    # (libc++_static.a/libc++abi.a in JSRT_LINK_LIBS cover the C++ runtime).
+    # NOTE: the REPLACE below strips "-static" as a substring, so apply it
+    # BEFORE adding -static-libstdc++.
     string(REPLACE "-static" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
     string(REPLACE "-static" "" CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
     string(REPLACE "-libstdc++" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
     string(REPLACE "-libstdc++" "" CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " -static-libstdc++")
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -static-libstdc++")
     set(CMAKE_CXX_IMPLICIT_LINK_LIBRARIES "")
     message(STATUS "Android Release build (optimized): -O2 + inlining -fsigned-char + size opt + crash backtrace symbols (NDK r26, API 24+)")
     message(STATUS "  CFLAGS: ${CMAKE_C_FLAGS}")
