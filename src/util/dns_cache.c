@@ -10,8 +10,6 @@
 
 #include "../runtime.h"
 
-#include "dns_cache.h"
-
 struct JSRT_DnsCacheEntry {
   char host[256];                   /* lowercased hostname, NUL-terminated */
   int family;                       /* AF_INET / AF_INET6 */
