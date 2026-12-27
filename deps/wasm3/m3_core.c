@@ -174,19 +174,47 @@ int m3StackGetMax() { return stack_start - stack_end; }
 
 //--------------------------------------------------------------------------------------------
 
-M3Result NormalizeType(u8* o_type, i8 i_convolutedWasmType) {
+M3Result NormalizeTypeByte(u8* o_type, u8 i_wasmType) {
   M3Result result = m3Err_none;
+  u8 type = i_wasmType;
 
-  u8 type = -i_convolutedWasmType;
 
-  if (type == 0x40)
-    type = c_m3Type_none;
-  else if (type < c_m3Type_i32 or type > c_m3Type_f64)
-    result = m3Err_invalidTypeId;
+  switch (type) {
+    case 0x40:
+      type = c_m3Type_none;
+      break;
+    case 0x7f:
+      type = c_m3Type_i32;
+      break;
+    case 0x7e:
+      type = c_m3Type_i64;
+      break;
+    case 0x7d:
+      type = c_m3Type_f32;
+      break;
+    case 0x7c:
+      type = c_m3Type_f64;
+      break;
+    case 0x70:
+      type = c_m3Type_funcref;
+      break;
+    case 0x6f:
+      type = c_m3Type_externref;
+      break;
+    case 0x7b:
+      type = c_m3Type_v128;
+      break;
+    default:
+      result = m3Err_invalidTypeId;
+  }
 
   *o_type = type;
 
   return result;
+}
+
+M3Result NormalizeType(u8* o_type, i8 i_convolutedWasmType) {
+  return NormalizeTypeByte(o_type, (u8)(-i_convolutedWasmType));
 }
 
 bool IsFpType(u8 i_m3Type) {
@@ -198,19 +226,33 @@ bool IsIntType(u8 i_m3Type) {
 }
 
 bool Is64BitType(u8 i_m3Type) {
-  if (i_m3Type == c_m3Type_i64 or i_m3Type == c_m3Type_f64)
+  // v128 is wider than 64 bits but is handled as a multi-slot type, never as
+  // a single 64-bit word; treating it as "64-bit" here keeps it out of the
+  // 32-bit fast paths that assume a one-or-two-slot value.
+  if (i_m3Type == c_m3Type_i64 or i_m3Type == c_m3Type_f64 or
+      i_m3Type == c_m3Type_funcref or i_m3Type == c_m3Type_externref or
+      i_m3Type == c_m3Type_v128)
     return true;
-  else if (i_m3Type == c_m3Type_i32 or i_m3Type == c_m3Type_f32 or
-           i_m3Type == c_m3Type_none)
-    return false;
   else
-    return (sizeof(voidptr_t) == 8);  // all other cases are pointers
+    return false;
 }
 
 u32 SizeOfType(u8 i_m3Type) {
   if (i_m3Type == c_m3Type_i32 or i_m3Type == c_m3Type_f32) return sizeof(i32);
+  if (i_m3Type == c_m3Type_v128) return sizeof(m3v128_t);
 
   return sizeof(i64);
+}
+
+// Number of 32-bit execution slots a value of this type occupies. The 64-bit
+// slot build keeps one slot per value, so this collapses to 1 there.
+u32 NumSlotsOfType(u8 i_m3Type) {
+#if d_m3Use32BitSlots
+  return SizeOfType(i_m3Type) / sizeof(m3slot_t);
+#else
+  (void)i_m3Type;
+  return 1;
+#endif
 }
 
 //-- Binary Wasm parsing utils

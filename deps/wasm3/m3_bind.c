@@ -26,6 +26,12 @@ u8 ConvertTypeCharToTypeId(char i_code) {
       return c_m3Type_f64;
     case '*':
       return c_m3Type_i32;
+    case 'r':
+      return c_m3Type_funcref;
+    case 'e':
+      return c_m3Type_externref;
+    case 'V':
+      return c_m3Type_v128;
   }
   return c_m3Type_unknown;
 }
@@ -200,6 +206,10 @@ M3Result m3_LinkMemory(IM3Module io_module, IM3Memory i_memory) {
   }
 
   M3ModuleList* moduleList = m3_AllocStruct(M3ModuleList);
+  if (not moduleList) {
+    io_module->memory = NULL;
+    return m3Err_mallocFailed;
+  }
 
   moduleList->next = i_memory->mallocated->moduleList;
   i_memory->mallocated->moduleList = moduleList;
@@ -263,8 +273,9 @@ M3Result m3_FreeMemory(IM3Memory i_memory) {
 
 M3Result m3_GrowMemory(IM3Memory i_memory, IM3Runtime io_runtime,
                        uint32_t numPagesToGrow) {
-  return ResizeMemory(i_memory, io_runtime,
-                      i_memory->numPages + numPagesToGrow);
+  uint64_t total = (uint64_t)i_memory->numPages + numPagesToGrow;
+  if (total > UINT32_MAX) return m3Err_wasmMemoryOverflow;
+  return ResizeMemory(i_memory, io_runtime, (uint32_t)total);
 }
 
 // Table
@@ -328,16 +339,17 @@ M3Result m3_LinkTable(IM3Module io_module, IM3Table i_table) {
 }
 
 M3Result m3_GrowTable(IM3Table i_table, uint32_t numToGrow) {
-  uint32_t newSize = i_table->info.curSize + numToGrow;
-  if (newSize > i_table->info.maxSize) {
+  uint64_t total = (uint64_t)i_table->info.curSize + numToGrow;
+  if (total > i_table->info.maxSize || total > UINT32_MAX) {
     return m3Err_tableInvalidRange;
   }
-  i_table->funcs = m3_ReallocArray(IM3Function, i_table->funcs, newSize,
-                                   i_table->info.curSize);
-
-  if (not i_table->funcs) {
+  uint32_t newSize = (uint32_t)total;
+  IM3Function *newFuncs = m3_ReallocArray(IM3Function, i_table->funcs,
+                                          newSize, i_table->info.curSize);
+  if (not newFuncs) {
     return m3Err_mallocFailed;
   }
+  i_table->funcs = newFuncs;
   if (i_table->mod) {
     i_table->mod->tableElems = i_table->funcs;
     i_table->mod->tableInfo.curSize = newSize;

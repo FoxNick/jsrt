@@ -49,6 +49,7 @@ typedef struct M3Global {
 
   union {
     i64 intValue;
+    m3v128_t v128Value;
 #if d_m3HasFloat
     f64 f64Value;
     f32 f32Value;
@@ -111,12 +112,19 @@ typedef struct M3Module {
   M3Global* globals;
 
   u32 numElementSegments;
+  // Passive/declarative element segments (flags >= 1), each a list of function refs.
+  IM3Function *passiveElems[64];
+  u32 passiveElemCounts[64];
+  u32 numPassiveElems;
   bytes_t elementSection;
   bytes_t elementSectionEnd;
 
   // table instance
   IM3Function* tableElems;
   M3TableInfo tableInfo;
+  u32 numTables;
+  M3TableInfo extraTableInfo[3];
+  IM3Function* extraTableElems[3];
   IM3Table table;
   IM3ImportInfo tableImportInfo;
 
@@ -192,6 +200,7 @@ typedef struct M3Runtime {
   IM3Module modules;  // linked list of imported modules
 
   void* stack;
+  void* stackAllocBase;  // unaligned base returned by m3_Malloc
   u32 stackSize;
   u32 numStackSlots;
   IM3Function lastCalled;  // last function that successfully executed

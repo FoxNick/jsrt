@@ -58,7 +58,7 @@ void m3_PrintRuntimeInfo(IM3Runtime i_runtime) {
 }
 
 cstr_t GetTypeName(u8 i_m3Type) {
-  if (i_m3Type < 5)
+  if (i_m3Type < c_m3Type_count)
     return c_waTypes[i_m3Type];
   else
     return "?";
@@ -106,6 +106,16 @@ size_t SPrintArg(char *o_string, size_t i_stringBufferSize, voidptr_t i_sp,
   else if (i_type == c_m3Type_f64)
     len = snprintf(o_string, i_stringBufferSize, "%" PRIf64, *(f64 *)i_sp);
 #endif
+  else if (IsRefType(i_type))
+    len = snprintf(o_string, i_stringBufferSize, "ref:%" PRIx64, *(m3ref_t *)i_sp);
+  else if (i_type == c_m3Type_v128) {
+    const u8 *p = (const u8 *)i_sp;
+    len = snprintf(o_string, i_stringBufferSize,
+                   "v128:%02x%02x%02x%02x%02x%02x%02x%02x"
+                   "%02x%02x%02x%02x%02x%02x%02x%02x",
+                   p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+                   p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+  }
 
   len = M3_MAX(0, len);
 

@@ -36,6 +36,8 @@
 #include "m3_exec_defs.h"
 #include "m3_info.h"
 #include "m3_math_utils.h"
+#define SIMDE_NO_NATIVE 1
+#include "simde/wasm/simd128.h"
 
 d_m3BeginExternC
 
@@ -635,7 +637,10 @@ d_m3Op(CallIndirect) {
 
   m3ret_t r = m3Err_none;
 
-  if (M3_LIKELY(tableIndex < module->tableInfo.curSize)) {
+
+  IM3Function *elems = module->tableElems;
+
+  if (M3_LIKELY(elems && tableIndex < module->tableInfo.curSize)) {
     IM3Function function = module->tableElems[tableIndex];
 
     if (M3_LIKELY(function)) {
@@ -1257,6 +1262,20 @@ d_m3Op(End) {
   return m3Err_none;
 }
 
+d_m3Op(GetGlobal_s128) {
+  u8 *global = (u8 *)immediate(void *);
+  i32 _dst = immediate(i32);
+  memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), global, 16);
+  nextOp();
+}
+
+d_m3Op(SetGlobal_s128) {
+  u8 *global = (u8 *)immediate(void *);
+  i32 _src = immediate(i32);
+  memcpy(global, (const u8 *)_sp + (u32)_src * sizeof(m3slot_t), 16);
+  nextOp();
+}
+
 d_m3Op(SetGlobal_s32) {
   u32 *global = immediate(u32 *);
   *global = slot(u32);
@@ -1459,6 +1478,391 @@ d_m3RetSig profileOp(d_m3OpSig, cstr_t i_operationName) {
   nextOpDirect();
 }
 #endif
+
+#define m3ImmU32() (*(u32 *)_pc++)
+#define m3ImmU8() (*(u8 *)_pc++)
+#define m3V128Slot(SLOT) ((simde_v128_t *)(void *)(_sp + (SLOT)))
+
+#define m3SimdMemAddr(ADDR, BASE, OFFSET, SIZE)                              \
+  u64 ADDR = (u64)(u32)(BASE);                                               \
+  ADDR += (OFFSET);                                                          \
+  if (M3_UNLIKELY(ADDR + (SIZE) > _mem->length)) d_outOfBoundsMemOp(ADDR, SIZE)
+
+#define m3SimdLoad(FN, BASE, OFFSET, SIZE)                                   \
+  {                                                                          \
+    m3SimdMemAddr(_addr, (BASE), (OFFSET), (SIZE));                          \
+    simde_v128_t _v = FN(m3MemData(_mem) + _addr);                           \
+    i32 _dst = immediate(i32);                                               \
+    memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), &_v, 16);                                             \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdStore(FN, BASE, OFFSET, SIZE)                                  \
+  {                                                                          \
+    i32 _src = immediate(i32);                                               \
+    m3SimdMemAddr(_addr, (BASE), (OFFSET), (SIZE));                          \
+    FN(m3MemData(_mem) + _addr, *m3V128Slot(_src));                          \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdUnary(FN)                                                      \
+  {                                                                          \
+    i32 _sa = immediate(i32);                                                \
+    i32 _dst = immediate(i32);                                               \
+    simde_v128_t _a; memcpy(&_a, (const u8 *)_sp + (u32)_sa * sizeof(m3slot_t), 16);                                      \
+    simde_v128_t _r = FN(_a);                                                \
+    memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), &_r, 16);                                             \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdBinary(FN)                                                     \
+  {                                                                          \
+    i32 _sa = immediate(i32);                                                \
+    i32 _sb = immediate(i32);                                                \
+    i32 _dst = immediate(i32);                                               \
+    simde_v128_t _a; memcpy(&_a, (const u8 *)_sp + (u32)_sa * sizeof(m3slot_t), 16);                                      \
+    simde_v128_t _b; memcpy(&_b, (const u8 *)_sp + (u32)_sb * sizeof(m3slot_t), 16);                                      \
+    simde_v128_t _r = FN(_b, _a);                                            \
+    memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), &_r, 16);                                             \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdShift(FN)                                                      \
+  {                                                                          \
+    u32 _sh = (u32)slot(u32);                                                \
+    i32 _sb = immediate(i32);                                                \
+    i32 _dst = immediate(i32);                                               \
+    simde_v128_t _a;                                                         \
+    memcpy(&_a, (const u8 *)_sp + (u32)_sb * sizeof(m3slot_t), 16);           \
+    simde_v128_t _r = FN(_a, _sh);                                           \
+    memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), &_r, 16);                \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdExtract(FN, CTYPE)                                             \
+  {                                                                          \
+    i32 _sa = immediate(i32);                                                \
+    u32 _lane = m3ImmU32();                                                  \
+    const u8 *p = (const u8 *)_sp + (u32)_sa * sizeof(m3slot_t);             \
+    CTYPE _v;                                                                \
+    memcpy(&_v, p + _lane * sizeof(CTYPE), sizeof(CTYPE));                   \
+    memset((u8 *)_sp + (u32)_sa * sizeof(m3slot_t), 0, sizeof(u64)); \
+    memcpy((u8 *)_sp + (u32)_sa * sizeof(m3slot_t), &_v, sizeof(CTYPE));             \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdReplace(FN, CTYPE)                                             \
+  {                                                                          \
+    i32 _sa = immediate(i32);                                                \
+    i32 _sc = immediate(i32);                                                \
+    CTYPE _val;                                                              \
+    memcpy(&_val, (const u8 *)_sp + (u32)_sc * sizeof(m3slot_t), sizeof(CTYPE)); \
+    u32 _lane = m3ImmU32();                                                  \
+    i32 _dst = immediate(i32);                                               \
+    u8 *p = (u8 *)m3V128Slot(_sa);                                           \
+    memcpy(p + _lane * sizeof(CTYPE), &_val, sizeof(CTYPE));                 \
+    memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), p, 16);                 \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdLaneLoad(FN, SIZE)                                             \
+  {                                                                          \
+    i32 _sv = immediate(i32);                                                \
+    u32 _addr = slot(u32);                                                   \
+    _addr += m3ImmU32();                                                     \
+    u32 _lane = m3ImmU32();                                                  \
+    i32 _dst = immediate(i32);                                               \
+    if (M3_UNLIKELY((u64)_addr + (SIZE) > _mem->length))                     \
+      d_outOfBoundsMemOp(_addr, SIZE);                                       \
+    u8 *_v = (u8 *)_sp + (u32)_sv * sizeof(m3slot_t);                        \
+    memcpy(_v + _lane * (SIZE), m3MemData(_mem) + _addr, (SIZE));             \
+    memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), _v, 16);                 \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdLaneStore(FN, SIZE)                                            \
+  {                                                                          \
+    i32 _sv = immediate(i32);                                                \
+    u32 _addr = slot(u32);                                                   \
+    _addr += m3ImmU32();                                                     \
+    u32 _lane = m3ImmU32();                                                  \
+    if (M3_UNLIKELY((u64)_addr + (SIZE) > _mem->length))                     \
+      d_outOfBoundsMemOp(_addr, SIZE);                                       \
+    const u8 *_v = (const u8 *)_sp + (u32)_sv * sizeof(m3slot_t);            \
+    memcpy(m3MemData(_mem) + _addr, _v + _lane * (SIZE), (SIZE));             \
+  }                                                                          \
+  nextOp();
+
+#define m3SimdReduce(FN, CTYPE)                                              \
+  {                                                                          \
+    i32 _sa = immediate(i32);                                                \
+    simde_v128_t _a; memcpy(&_a, (const u8 *)_sp + (u32)_sa * sizeof(m3slot_t), 16);                                      \
+    slot(u64) = (u64)(CTYPE)FN(_a);                                          \
+  }                                                                          \
+  nextOp();
+
+d_m3Op(CopySlot_128) {
+  u8 *dst = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  u8 *src = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  memcpy(dst, src, 16);
+  nextOp();
+}
+
+d_m3Op(PreserveCopySlot_128) {
+  u8 *dest = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  u8 *src = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  u8 *preserve = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  memcpy(preserve, dest, 16);
+  memcpy(dest, src, 16);
+  nextOp();
+}
+
+d_m3Op(Const128) {
+  i32 _dst = immediate(i32);
+  const u8 *p = (const u8 *)_pc;
+  _pc += 2;
+  memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), p, 16);
+  nextOp();
+}
+
+d_m3Op(SetSlot_rvalue32) {
+  u32 value = *(u32 *)_pc;
+  _pc++;
+  slot(u32) = value;
+  nextOp();
+}
+
+d_m3Op(SetSlot_rvalue64) {
+  u64 value = *(u64 *)_pc;
+  _pc += (M3_SIZEOF_PTR == 4) ? 2 : 1;
+  i32 dst = immediate(i32);
+  *(u64 *)(_sp + dst) = value;
+  nextOp();
+}
+
+d_m3Op(SetSlot_rvalue128) {
+  i32 _dst = immediate(i32);
+  const u8 *p = (const u8 *)_pc;
+  _pc += 2;
+  memcpy((u8 *)_sp + (u32)_dst * sizeof(m3slot_t), p, 16);
+  nextOp();
+}
+
+d_m3Op(PreserveSetSlot_rvalue32) {
+  u32 *stack = slot_ptr(u32);
+  u32 *preserve = slot_ptr(u32);
+  *preserve = *stack;
+  *stack = m3ImmU32();
+  nextOp();
+}
+
+d_m3Op(PreserveSetSlot_rvalue64) {
+  u64 *stack = slot_ptr(u64);
+  u64 *preserve = slot_ptr(u64);
+  *preserve = *stack;
+  *stack = *(u64 *)_pc;
+  _pc += (M3_SIZEOF_PTR == 4) ? 2 : 1;
+  nextOp();
+}
+
+d_m3Op(PreserveSetSlot_rvalue128) {
+  u8 *stack = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  u8 *preserve = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  const u8 *p = (const u8 *)_pc;
+  _pc += 2;
+  memcpy(preserve, stack, 16);
+  memcpy(stack, p, 16);
+  nextOp();
+}
+
+d_m3Op(SetGlobal_rvalue64) {
+  u64 *global = *(u64 **)_pc;
+  _pc++;
+  u64 value = *(u64 *)_pc;
+  _pc += (M3_SIZEOF_PTR == 4) ? 2 : 1;
+  *global = value;
+  nextOp();
+}
+
+d_m3Op(SetGlobal_rvalue128) {
+  u8 *global = (u8 *)immediate(void *);
+  const u8 *p = (const u8 *)_pc;
+  _pc += 2;
+  memcpy(global, p, 16);
+  nextOp();
+}
+
+d_m3Op(SetRegister_from64) {
+  _r0 = *(u64 *)_pc;
+  _pc += (M3_SIZEOF_PTR == 4) ? 2 : 1;
+  nextOp();
+}
+
+d_m3Op(RefNull) { slot(u64) = 0; nextOp(); }
+
+d_m3Op(RefIsNull) {
+  u64 ref = slot(u64);
+  _r0 = (ref == 0) ? 1 : 0;
+  nextOp();
+}
+
+d_m3Op(RefFunc) {
+  IM3Function function = immediate(IM3Function);
+  slot(u64) = (u64)(uintptr_t)function;
+  nextOp();
+}
+
+d_m3Op(RefIsNull_rvalue) {
+  u64 ref = *(u64 *)_pc;
+  _pc += (M3_SIZEOF_PTR == 4) ? 2 : 1;
+  slot(u64) = (ref == 0) ? 1 : 0;
+  nextOp();
+}
+
+d_m3Op(TblGet) {
+  IM3Module module = immediate(IM3Module);
+  u32 tableIdx = immediate(u32);
+  u32 index = slot(u32);
+  i32 dst = immediate(i32);
+  M3TableInfo *ti = tableIdx == 0 ? &module->tableInfo
+                    : (tableIdx < module->numTables ? &module->extraTableInfo[tableIdx - 1] : NULL);
+  IM3Function *elems = tableIdx == 0 ? module->tableElems
+                       : (tableIdx < module->numTables ? module->extraTableElems[tableIdx - 1] : NULL);
+  m3ref_t ref = 0;
+  if (M3_LIKELY(ti && elems && index < ti->curSize))
+    ref = (m3ref_t)(uintptr_t)elems[index];
+  else
+    newTrap(m3Err_trapTableIndexOutOfRange);
+  *(m3ref_t *)((u8 *)_sp + (u32)dst * sizeof(m3slot_t)) = ref;
+  nextOp();
+}
+
+d_m3Op(TblSet) {
+  IM3Module module = immediate(IM3Module);
+  u32 tableIdx = immediate(u32);
+  m3ref_t ref = slot(u64);
+  u32 index = slot(u32);
+  M3TableInfo *ti = tableIdx == 0 ? &module->tableInfo
+                    : (tableIdx < module->numTables ? &module->extraTableInfo[tableIdx - 1] : NULL);
+  IM3Function *elems = tableIdx == 0 ? module->tableElems
+                       : (tableIdx < module->numTables ? module->extraTableElems[tableIdx - 1] : NULL);
+  if (M3_UNLIKELY(!ti || !elems || index >= ti->curSize))
+    newTrap(m3Err_trapTableIndexOutOfRange);
+  elems[index] = (IM3Function)(uintptr_t)ref;
+  nextOp();
+}
+
+d_m3Op(TblInit) {
+  IM3Module module = immediate(IM3Module);
+  u32 tableIdx = immediate(u32);
+  u32 elemIdx = immediate(u32);
+  u32 n = slot(u32);
+  u32 s = slot(u32);
+  u32 d = slot(u32);
+  if (M3_UNLIKELY(tableIdx != 0 || elemIdx >= module->numPassiveElems ||
+                  (u64)s + n > module->passiveElemCounts[elemIdx] ||
+                  (u64)d + n > module->tableInfo.curSize)) {
+    newTrap(m3Err_trapTableIndexOutOfRange);
+  }
+  for (u32 k = 0; k < n; ++k)
+    module->tableElems[d + k] = module->passiveElems[elemIdx][s + k];
+  nextOp();
+}
+
+d_m3Op(ElemDrop) {
+  IM3Module module = immediate(IM3Module);
+  u32 elemIdx = immediate(u32);
+  if (elemIdx < module->numPassiveElems) {
+    m3_Free(module->passiveElems[elemIdx]);
+    module->passiveElems[elemIdx] = NULL;
+    module->passiveElemCounts[elemIdx] = 0;
+  }
+  nextOp();
+}
+
+d_m3Op(SelectSlot_64) {
+  u32 cond = slot(u32);
+  u64 b = slot(u64);
+  u64 a = slot(u64);
+  slot(u64) = cond ? a : b;
+  nextOp();
+}
+
+d_m3Op(SelectSlot_128) {
+  u32 cond = slot(u32);
+  u8 *b = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  u8 *a = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  u8 *dst = (u8 *)_sp + (u32)immediate(i32) * sizeof(m3slot_t);
+  memcpy(dst, cond ? a : b, 16);
+  nextOp();
+}
+
+d_m3Op(TblGrow) {
+  IM3Module module = immediate(IM3Module);
+  u32 delta = slot(u32);
+  u64 initRef = slot(u64);
+  IM3Table table = module->table;
+  u32 oldSize = module->tableInfo.curSize;
+  u32 newSize = oldSize + delta;
+  if (M3_UNLIKELY(newSize > module->tableInfo.maxSize || newSize < oldSize)) {
+    _r0 = (m3reg_t)-1;
+    nextOp();
+  }
+  IM3Function *newElems = (IM3Function *)m3_ReallocArray(
+      IM3Function, module->tableElems, newSize, oldSize);
+  if (M3_UNLIKELY(not newElems)) {
+    _r0 = (m3reg_t)-1;
+    nextOp();
+  }
+  module->tableElems = newElems;
+  if (table) {
+    table->funcs = newElems;
+    table->info.curSize = newSize;
+  }
+  module->tableInfo.curSize = newSize;
+  IM3Function fillFunc = (IM3Function)(uintptr_t)initRef;
+  for (u32 i = oldSize; i < newSize; ++i) newElems[i] = fillFunc;
+  _r0 = oldSize;
+  nextOp();
+}
+
+d_m3Op(TblFill) {
+  IM3Module module = immediate(IM3Module);
+  u32 n = slot(u32);
+  u64 ref = slot(u64);
+  u32 i = slot(u32);
+  if (M3_UNLIKELY((u64)i + n > module->tableInfo.curSize)) {
+    newTrap(m3Err_trapTableIndexOutOfRange);
+  }
+  IM3Function fn = (IM3Function)(uintptr_t)ref;
+  for (u32 k = 0; k < n; ++k) module->tableElems[i + k] = fn;
+  nextOp();
+}
+
+d_m3Op(TblCopy) {
+  IM3Module module = immediate(IM3Module);
+  u32 dstIdx = immediate(u32);
+  u32 srcIdx = immediate(u32);
+  u32 n = slot(u32);
+  u32 s = slot(u32);
+  u32 d = slot(u32);
+  M3TableInfo *dti = dstIdx == 0 ? &module->tableInfo
+                     : (dstIdx < module->numTables ? &module->extraTableInfo[dstIdx - 1] : NULL);
+  M3TableInfo *sti = srcIdx == 0 ? &module->tableInfo
+                     : (srcIdx < module->numTables ? &module->extraTableInfo[srcIdx - 1] : NULL);
+  IM3Function *de = dstIdx == 0 ? module->tableElems
+                    : (dstIdx < module->numTables ? module->extraTableElems[dstIdx - 1] : NULL);
+  IM3Function *se = srcIdx == 0 ? module->tableElems
+                    : (srcIdx < module->numTables ? module->extraTableElems[srcIdx - 1] : NULL);
+  if (M3_UNLIKELY(!dti || !sti || !de || !se ||
+                  (u64)s + n > sti->curSize || (u64)d + n > dti->curSize)) {
+    newTrap(m3Err_trapTableIndexOutOfRange);
+  }
+  memmove(de + d, se + s, n * sizeof(IM3Function));
+  nextOp();
+}
+
+#include "m3_simd.h"
 
 d_m3EndExternC
 

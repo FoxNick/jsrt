@@ -39,10 +39,14 @@ void m3_FreeModule(IM3Module i_module) {
     // If a table is detached or no table exported/imported
     // at all, table elements array is released here.
     m3_Free(i_module->tableElems);
+    for (u32 t = 1; t < i_module->numTables; ++t) m3_Free(i_module->extraTableElems[t - 1]);
   }
   // Always release tableImportInfo & tableName.
   m3_Free(i_module->tableImportInfo);
   m3_Free(i_module->tableInfo.tableName);
+
+  for (u32 i = 0; i < i_module->numPassiveElems; ++i)
+    m3_Free(i_module->passiveElems[i]);
 
   // <Primjs end>
   for (u32 i = 0; i < i_module->numGlobals; ++i) {

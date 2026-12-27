@@ -78,9 +78,27 @@ typedef enum M3ValueType {
   c_m3Type_i64 = 2,
   c_m3Type_f32 = 3,
   c_m3Type_f64 = 4,
+  // Reference and vector types. These map onto the wasm binary valtypes
+  // 0x70 (funcref), 0x6F (externref) and 0x7B (v128). All three occupy two
+  // 32-bit slots in the 32-bit slot model, exactly like i64/f64.
+  c_m3Type_funcref = 5,
+  c_m3Type_externref = 6,
+  c_m3Type_v128 = 7,
 
   c_m3Type_unknown
 } M3ValueType;
+
+// Number of distinct value types above (i.e. the size of any array indexed by
+// M3ValueType, such as retFuncTypes).
+#define c_m3Type_count ((int)c_m3Type_unknown)
+
+// A reference value is represented as an opaque 64-bit word. funcref values
+// hold an IM3Function pointer; externref values hold an opaque host handle.
+typedef uint64_t m3ref_t;
+
+// v128 occupies four 32-bit slots (16 bytes), always 16-byte aligned in the
+// execution stack.
+typedef uint8_t m3v128_t[16];
 
 typedef enum M3TableElemType {
   kFuncRef = 0x70,
@@ -94,6 +112,8 @@ typedef struct M3TaggedValue {
     uint64_t i64;
     float f32;
     double f64;
+    m3ref_t ref;
+    m3v128_t v128;
   } value;
 } M3TaggedValue, *IM3TaggedValue;
 

@@ -385,6 +385,7 @@ add_library(wasm3 STATIC ${WASM3_LIB_FILES})
 target_include_directories(wasm3 PUBLIC deps/wasm3)
 # wasm3 needs this define for proper platform detection
 target_compile_definitions(wasm3 PRIVATE _GNU_SOURCE)
+target_compile_options(wasm3 PRIVATE -fno-strict-aliasing)
 message(STATUS "wasm3 static library configured")
 
 # build ada (WHATWG URL reference implementation, vendored singleheader at

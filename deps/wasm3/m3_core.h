@@ -193,9 +193,11 @@ typedef struct M3CodePageHeader {
 #define d_externalKind_memory 2
 #define d_externalKind_global 3
 
-static const char *const c_waTypes[] = {"nil", "i32", "i64",
-                                        "f32", "f64", "unknown"};
-static const char *const c_waCompactTypes[] = {"_", "i", "I", "f", "F", "?"};
+static const char *const c_waTypes[] = {"nil",   "i32",  "i64",  "f32",
+                                        "f64",   "funcref", "externref",
+                                        "v128",  "unknown"};
+static const char *const c_waCompactTypes[] = {"_", "i", "I", "f",
+                                               "F", "r", "r", "V", "?"};
 
 #if d_m3VerboseErrorMessages
 
@@ -309,11 +311,16 @@ static inline void *m3_Realloc(ccstr_t name, void *i_ptr, size_t i_newSize,
 #define m3_Malloc(NAME, SIZE) m3_Malloc_Impl(SIZE)
 #define m3_Realloc(NAME, PTR, NEW, OLD) m3_Realloc_Impl(PTR, NEW, OLD)
 #define m3_AllocStruct(STRUCT) (STRUCT *)m3_Malloc_Impl(sizeof(STRUCT))
-#define m3_AllocArray(STRUCT, NUM) \
-  (STRUCT *)m3_Malloc_Impl(sizeof(STRUCT) * (NUM))
-#define m3_ReallocArray(STRUCT, PTR, NEW, OLD)                     \
-  (STRUCT *)m3_Realloc_Impl((void *)(PTR), sizeof(STRUCT) * (NEW), \
-                            sizeof(STRUCT) * (OLD))
+static inline void *m3_AllocArrayImpl(size_t i_num, size_t i_size) {
+  if (i_size && i_num > SIZE_MAX / i_size) return NULL;
+  return m3_Malloc_Impl(i_size * i_num);
+}
+#define m3_AllocArray(STRUCT, NUM)   (STRUCT *)m3_AllocArrayImpl((NUM), sizeof(STRUCT))
+static inline void *m3_ReallocArrayImpl(void *i_ptr, size_t i_new, size_t i_old, size_t i_size) {
+  if (i_size && i_new > SIZE_MAX / i_size) return NULL;
+  return m3_Realloc_Impl(i_ptr, i_size * i_new, i_size * i_old);
+}
+#define m3_ReallocArray(STRUCT, PTR, NEW, OLD)   (STRUCT *)m3_ReallocArrayImpl((void *)(PTR), (NEW), (OLD), sizeof(STRUCT))
 #define m3_Free(P)             \
   do {                         \
     m3_Free_Impl((void *)(P)); \
@@ -322,11 +329,30 @@ static inline void *m3_Realloc(ccstr_t name, void *i_ptr, size_t i_newSize,
 #endif
 
 M3Result NormalizeType(u8 *o_type, i8 i_convolutedWasmType);
+M3Result NormalizeTypeByte(u8 *o_type, u8 i_wasmType);
 
 bool IsIntType(u8 i_wasmType);
 bool IsFpType(u8 i_wasmType);
 bool Is64BitType(u8 i_m3Type);
 u32 SizeOfType(u8 i_m3Type);
+u32 NumSlotsOfType(u8 i_m3Type);
+
+// True for reference types (funcref / externref), which are represented as
+// opaque 64-bit words and never live in a register.
+static inline bool IsRefType(u8 i_m3Type) {
+  return (i_m3Type == c_m3Type_funcref || i_m3Type == c_m3Type_externref);
+}
+
+// True for v128, which is always kept in slots: it spans four 32-bit slots and
+// cannot be held by either of the two scalar registers.
+static inline bool IsV128Type(u8 i_m3Type) {
+  return (i_m3Type == c_m3Type_v128);
+}
+
+// Types that must never be placed in _r0/_fp0.
+static inline bool IsRegisterlessType(u8 i_m3Type) {
+  return IsRefType(i_m3Type) || IsV128Type(i_m3Type);
+}
 
 M3Result Read_u64(u64 *o_value, bytes_t *io_bytes, cbytes_t i_end);
 M3Result Read_u32(u32 *o_value, bytes_t *io_bytes, cbytes_t i_end);

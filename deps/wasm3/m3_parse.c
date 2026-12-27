@@ -50,8 +50,9 @@ _catch:
   return result;
 }
 
-M3Result ParseSection_Type(IM3Module io_module, bytes_t i_bytes,
+M3Result ParseSection_Type(IM3Module io_module, bytes_t* io_bytes,
                            cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   IM3FuncType ftype = NULL;
 
   _try {
@@ -84,10 +85,9 @@ M3Result ParseSection_Type(IM3Module io_module, bytes_t i_bytes,
         u8 argTypes[numArgs + 1];  // make ubsan happy
 #endif
         for (u32 a = 0; a < numArgs; ++a) {
-          i8 wasmType;
-          u8 argType;
-          _(ReadLEB_i7(&wasmType, &i_bytes, i_end));
-          _(NormalizeType(&argType, wasmType));
+          u8 wasmType, argType;
+          _(Read_u8(&wasmType, &i_bytes, i_end));
+          _(NormalizeTypeByte(&argType, wasmType));
 
           argTypes[a] = argType;
         }
@@ -102,10 +102,9 @@ M3Result ParseSection_Type(IM3Module io_module, bytes_t i_bytes,
         ftype->numRets = numRets;
 
         for (u32 r = 0; r < numRets; ++r) {
-          i8 wasmType;
-          u8 retType;
-          _(ReadLEB_i7(&wasmType, &i_bytes, i_end));
-          _(NormalizeType(&retType, wasmType));
+          u8 wasmType, retType;
+          _(Read_u8(&wasmType, &i_bytes, i_end));
+          _(NormalizeTypeByte(&retType, wasmType));
 
           ftype->types[r] = retType;
         }
@@ -125,13 +124,16 @@ _catch:
     // FIX: M3FuncTypes in the table are leaked
     m3_Free(io_module->funcTypes);
     io_module->numFuncTypes = 0;
-  }
+  } else if (i_bytes != i_end)
+    result = m3Err_wasmSectionUnderrun;
 
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Function(IM3Module io_module, bytes_t i_bytes,
+M3Result ParseSection_Function(IM3Module io_module, bytes_t* io_bytes,
                                cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   u32 numFunctions;
@@ -151,11 +153,13 @@ M3Result ParseSection_Function(IM3Module io_module, bytes_t i_bytes,
   }
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Import(IM3Module io_module, bytes_t i_bytes,
+M3Result ParseSection_Import(IM3Module io_module, bytes_t* io_bytes,
                              cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   M3ImportInfo import = {NULL, NULL}, clearImport = {NULL, NULL};
@@ -205,11 +209,11 @@ M3Result ParseSection_Import(IM3Module io_module, bytes_t i_bytes,
       } break;
 
       case d_externalKind_global: {
-        i8 waType;
+        u8 waType;
         u8 type, isMutable;
 
-        _(ReadLEB_i7(&waType, &i_bytes, i_end));
-        _(NormalizeType(&type, waType));
+        _(Read_u8(&waType, &i_bytes, i_end));
+        _(NormalizeTypeByte(&type, waType));
         _(ReadLEB_u7(&isMutable, &i_bytes, i_end));
         m3log(parse, "     global: %s mutable=%d", c_waTypes[type],
               (u32)isMutable);
@@ -232,11 +236,13 @@ _catch:
 
   FreeImportInfo(&import);
 
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Export(IM3Module io_module, bytes_t i_bytes,
+M3Result ParseSection_Export(IM3Module io_module, bytes_t* io_bytes,
                              cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
   const char* utf8 = NULL;
 
@@ -288,7 +294,7 @@ M3Result ParseSection_Export(IM3Module io_module, bytes_t i_bytes,
     // support table export
     else if (exportKind == d_externalKind_table) {
       // only support one table per module in mvp
-      _throwif(m3Err_wasmMalformed, index != 0);
+      _throwif(m3Err_wasmMalformed, index >= io_module->numTables);
       io_module->tableInfo.tableName = utf8;
       utf8 = NULL;  // ownership transferred to tableInfo.tableName
     } else if (exportKind == d_externalKind_memory) {
@@ -312,11 +318,13 @@ M3Result ParseSection_Export(IM3Module io_module, bytes_t i_bytes,
 
 _catch:
   m3_Free(utf8);
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Start(IM3Module io_module, bytes_t i_bytes,
+M3Result ParseSection_Start(IM3Module io_module, bytes_t* io_bytes,
                             cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   u32 startFuncIndex;
@@ -329,6 +337,7 @@ M3Result ParseSection_Start(IM3Module io_module, bytes_t i_bytes,
     result = "start function index out of bounds";
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
@@ -356,8 +365,9 @@ M3Result Parse_InitExpr(M3Module* io_module, bytes_t* io_bytes,
   return result;
 }
 
-M3Result ParseSection_Element(IM3Module io_module, bytes_t i_bytes,
+M3Result ParseSection_Element(IM3Module io_module, bytes_t* io_bytes,
                               cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   u32 numSegments;
@@ -370,13 +380,18 @@ M3Result ParseSection_Element(IM3Module io_module, bytes_t i_bytes,
   io_module->elementSection = i_bytes;
   io_module->elementSectionEnd = i_end;
   io_module->numElementSegments = numSegments;
+  /* Element segment bodies are decoded lazily in InitElements(); consume the
+   * whole declared section here so the section framing stays strict. */
+  i_bytes = i_end;
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Code(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Code(M3Module* io_module, bytes_t* io_bytes,
                            cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result;
 
   u32 numFunctions;
@@ -386,6 +401,7 @@ M3Result ParseSection_Code(M3Module* io_module, bytes_t i_bytes,
   if (numFunctions != io_module->numFunctions - io_module->numFuncImports) {
     _throw("mismatched function count in code section");
   }
+  _throwif(m3Err_wasmMalformed, numFunctions == 0 && i_bytes != i_end);
 
   for (u32 f = 0; f < numFunctions; ++f) {
     const u8* start = i_bytes;
@@ -437,11 +453,13 @@ _catch:
 
   if (not result and i_bytes != i_end) result = m3Err_wasmSectionUnderrun;
 
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Data(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Data(M3Module* io_module, bytes_t* io_bytes,
                            cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   u32 numDataSegments;
@@ -476,27 +494,31 @@ M3Result ParseSection_Data(M3Module* io_module, bytes_t i_bytes,
 
 _catch:
 
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Table(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Table(M3Module* io_module, bytes_t* io_bytes,
                             cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   u32 numTables;
   _(ReadLEB_u32(&numTables, &i_bytes, i_end));
-  m3log(parse, "** Memory [%d]", numMemories);
-
-  _throwif(m3Err_tooManyTableSections, numTables != 1);
-
-  ParseType_Table(&io_module->tableInfo, &i_bytes, i_end);
+  _throwif(m3Err_tooManyTableSections, numTables < 1 || numTables > 4);
+  io_module->numTables = numTables;
+  _(ParseType_Table(&io_module->tableInfo, &i_bytes, i_end));
+  for (u32 t = 1; t < numTables; ++t)
+    _(ParseType_Table(&io_module->extraTableInfo[t - 1], &i_bytes, i_end));
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Memory(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Memory(M3Module* io_module, bytes_t* io_bytes,
                              cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   // TODO: MVP; assert no memory imported
@@ -510,11 +532,13 @@ M3Result ParseSection_Memory(M3Module* io_module, bytes_t i_bytes,
   ParseType_Memory(&io_module->memoryInfo, &i_bytes, i_end);
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Global(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Global(M3Module* io_module, bytes_t* io_bytes,
                              cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result = m3Err_none;
 
   u32 numGlobals;
@@ -524,11 +548,11 @@ M3Result ParseSection_Global(M3Module* io_module, bytes_t i_bytes,
   _throwif("too many globals", numGlobals > d_m3MaxSaneGlobalsCount);
 
   for (u32 i = 0; i < numGlobals; ++i) {
-    i8 waType;
+    u8 waType;
     u8 type, isMutable;
 
-    _(ReadLEB_i7(&waType, &i_bytes, i_end));
-    _(NormalizeType(&type, waType));
+    _(Read_u8(&waType, &i_bytes, i_end));
+    _(NormalizeTypeByte(&type, waType));
     _(ReadLEB_u7(&isMutable, &i_bytes, i_end));
     m3log(parse, "    global: [%d] %s mutable: %d", i, c_waTypes[type],
           (u32)isMutable);
@@ -545,11 +569,13 @@ M3Result ParseSection_Global(M3Module* io_module, bytes_t i_bytes,
   }
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Name(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Name(M3Module* io_module, bytes_t* io_bytes,
                            cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result;
 
   cstr_t name;
@@ -593,18 +619,20 @@ M3Result ParseSection_Name(M3Module* io_module, bytes_t i_bytes,
   }
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
-M3Result ParseSection_Custom(M3Module* io_module, bytes_t i_bytes,
+M3Result ParseSection_Custom(M3Module* io_module, bytes_t* io_bytes,
                              cbytes_t i_end) {
+  bytes_t i_bytes = *io_bytes;
   M3Result result;
 
   cstr_t name;
   _(Read_utf8(&name, &i_bytes, i_end));
   m3log(parse, "** Custom: '%s'", name);
   if (strcmp(name, "name") == 0) {
-    _(ParseSection_Name(io_module, i_bytes, i_end));
+    _(ParseSection_Name(io_module, &i_bytes, i_end));
   } else if (io_module->environment->customSectionHandler) {
     _(io_module->environment->customSectionHandler(io_module, name, i_bytes,
                                                    i_end));
@@ -613,6 +641,7 @@ M3Result ParseSection_Custom(M3Module* io_module, bytes_t i_bytes,
   m3_Free(name);
 
 _catch:
+  *io_bytes = i_bytes;
   return result;
 }
 
@@ -620,7 +649,7 @@ M3Result ParseModuleSection(M3Module* o_module, u8 i_sectionType,
                             bytes_t i_bytes, u32 i_numBytes) {
   M3Result result = m3Err_none;
 
-  typedef M3Result (*M3Parser)(M3Module*, bytes_t, cbytes_t);
+  typedef M3Result (*M3Parser)(M3Module*, bytes_t*, cbytes_t);
 
   static M3Parser s_parsers[] = {
       ParseSection_Custom,    // 0
@@ -644,7 +673,9 @@ M3Result ParseModuleSection(M3Module* o_module, u8 i_sectionType,
 
   if (parser) {
     cbytes_t end = i_bytes + i_numBytes;
-    result = parser(o_module, i_bytes, end);
+    result = parser(o_module, &i_bytes, end);
+    /* Every known section parser must consume its declared payload. */
+    if (not result && i_sectionType != 0 && i_bytes != end) result = m3Err_wasmSectionUnderrun;
   } else {
     m3log(parse, " skipped section type: %d", (u32)i_sectionType);
   }

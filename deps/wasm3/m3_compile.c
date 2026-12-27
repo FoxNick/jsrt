@@ -26,19 +26,19 @@ static M3_NOINLINE M3Result EnsureCodePageNumLines(IM3Compilation o,
 
   i_numLines += 2;  // room for Bridge
 
-  if (NumFreeLines(o->page) < i_numLines) {
+  if (!o->page || NumFreeLines(o->page) < i_numLines) {
     IM3CodePage page = AcquireCodePageWithCapacity(o->runtime, i_numLines);
 
     if (page) {
-      m3log(emit, "bridging new code page from: %d %p (free slots: %d) to: %d",
-            o->page->info.sequence, GetPC(o), NumFreeLines(o->page),
-            page->info.sequence);
-      d_m3Assert(NumFreeLines(o->page) >= 2);
-
-      EmitWord(o->page, op_Branch);
-      EmitWord(o->page, GetPagePC(page));
-
-      ReleaseCodePage(o->runtime, o->page);
+      if (o->page) {
+        m3log(emit, "bridging new code page from: %d %p (free slots: %d) to: %d",
+              o->page->info.sequence, GetPC(o), NumFreeLines(o->page),
+              page->info.sequence);
+        d_m3Assert(NumFreeLines(o->page) >= 2);
+        EmitWord(o->page, op_Branch);
+        EmitWord(o->page, GetPagePC(page));
+        ReleaseCodePage(o->runtime, o->page);
+      }
 
       o->page = page;
     } else
@@ -150,7 +150,11 @@ static const IM3Operation c_fpSelectOps[2][2][3] = {
 
 // all args & returns are 64-bit aligned, so use 2 slots for a
 // d_m3Use32BitSlots=1 build
-static const u16 c_ioSlotCount = sizeof(u64) / sizeof(m3slot_t);
+static inline u16 GetTypeNumSlots(u8 i_type);
+
+static inline u16 GetIOSlotCount(u8 i_type) {
+  return IsV128Type(i_type) ? 4 : 2;
+}
 
 static M3Result AcquireCompilationCodePage(IM3Compilation o,
                                            IM3CodePage *o_codePage) {
@@ -187,18 +191,20 @@ static inline void ReleaseCompilationCodePage(IM3Compilation o) {
 }
 
 static inline u16 GetTypeNumSlots(u8 i_type) {
-#if d_m3Use32BitSlots
-  return Is64BitType(i_type) ? 2 : 1;
-#else
-  return 1;
-#endif
+  return (u16)NumSlotsOfType(i_type);
+}
+
+// v128 values are 16-byte aligned; 64-bit values are 8-byte aligned.
+static inline u16 GetTypeSlotAlign(u8 i_type) {
+  u16 num = GetTypeNumSlots(i_type);
+  return num >= 4 ? 4 : num;
 }
 
 static inline void AlignSlotToType(u16 *io_slot, u8 i_type) {
-  // align 64-bit words to even slots (if d_m3Use32BitSlots)
-  u16 numSlots = GetTypeNumSlots(i_type);
+  // align 64-bit words to even slots and v128 to 16-byte boundaries
+  u16 align = GetTypeSlotAlign(i_type);
 
-  u16 mask = numSlots - 1;
+  u16 mask = align - 1;
   *io_slot = (*io_slot + mask) & ~mask;
 }
 
@@ -345,10 +351,14 @@ static M3Result AllocateSlotsWithinRange(IM3Compilation o, u16 *o_slot,
 
   AlignSlotToType(&i_startSlot, i_type);
 
-  // search for 1 or 2 consecutive slots in the execution stack
+  // search for numSlots consecutive free slots in the execution stack
   u16 i = i_startSlot;
   while (i + searchOffset < i_endSlot) {
-    if (o->m3Slots[i] == 0 and o->m3Slots[i + searchOffset] == 0) {
+    bool free = true;
+    for (u16 k = 0; k < numSlots; ++k) {
+      if (o->m3Slots[i + k] != 0) { free = false; break; }
+    }
+    if (free) {
       MarkSlotsAllocated(o, i, numSlots);
 
       *o_slot = i;
@@ -356,8 +366,8 @@ static M3Result AllocateSlotsWithinRange(IM3Compilation o, u16 *o_slot,
       break;
     }
 
-    // keep 2-slot allocations even-aligned
-    i += numSlots;
+    // keep multi-slot allocations aligned to their slot width
+    i += GetTypeSlotAlign(i_type);
   }
 
   return result;
@@ -404,6 +414,7 @@ static inline void DeallocateSlot(IM3Compilation o, i16 i_slot, u8 i_type) {
 }
 
 static inline bool IsRegisterTypeAllocated(IM3Compilation o, u8 i_type) {
+  if (IsRegisterlessType(i_type)) return false;
   return IsRegisterAllocated(o, IsFpType(i_type));
 }
 
@@ -534,6 +545,7 @@ static M3Result Push(IM3Compilation o, u8 i_type, u16 i_slot) {
 static inline M3Result PushRegister(IM3Compilation o, u8 i_type) {
   M3Result result = m3Err_none;
   d_m3Assert((u16)d_m3Reg0SlotAlias > (u16)d_m3MaxFunctionSlots);
+  d_m3Assert(not IsRegisterlessType(i_type));
   u16 slot = IsFpType(i_type) ? d_m3Fp0SlotAlias : d_m3Reg0SlotAlias;
   d_m3Assert(i_type or IsStackPolymorphic(o));
 
@@ -586,8 +598,8 @@ static M3Result _PushAllocatedSlotAndEmit(IM3Compilation o, u8 i_type,
 
   _(AllocateSlots(o, &slot, i_type));
   _(Push(o, i_type, slot));
-
   if (i_doEmit) EmitSlotOffset(o, slot);
+
 
   //    printf ("push: %d\n", (u32) slot);
 
@@ -632,7 +644,9 @@ static M3Result PushConst(IM3Compilation o, u64 i_word, u8 i_type) {
         }
       }
     }
-  } else if (numRequiredSlots == 1) {
+  } else if (false) {  // 1-slot constant reuse disabled: v128 constants occupy
+                       // 4 slots whose trailing slots are not represented in
+                       // the constant table, so reuse could alias them.
     for (u16 i = 0; i < numUsedConstSlots; ++i) {
       u16 slot = o->slotFirstConstIndex + i;
 
@@ -764,7 +778,8 @@ static M3Result CopyStackIndexToSlot(IM3Compilation o, u16 i_destSlot,
   if (inRegister) {
     op = c_setSetOps[type];
   } else
-    op = Is64BitType(type) ? op_CopySlot_64 : op_CopySlot_32;
+    op = IsV128Type(type) ? op_CopySlot_128
+         : Is64BitType(type) ? op_CopySlot_64 : op_CopySlot_32;
 
   _(EmitOp(o, op));
   EmitSlotOffset(o, i_destSlot);
@@ -810,7 +825,8 @@ static M3Result PreservedCopyTopSlot(IM3Compilation o, u16 i_destSlot,
   if (IsStackTopInRegister(o)) {
     op = c_preserveSetSlot[type];
   } else
-    op = Is64BitType(type) ? op_PreserveCopySlot_64 : op_PreserveCopySlot_32;
+    op = IsV128Type(type) ? op_PreserveCopySlot_128
+         : Is64BitType(type) ? op_PreserveCopySlot_64 : op_PreserveCopySlot_32;
 
   _(EmitOp(o, op));
   EmitSlotOffset(o, i_destSlot);
@@ -826,7 +842,7 @@ _catch:
 static M3Result CopyStackTopToRegister(IM3Compilation o, bool i_updateStack) {
   M3Result result = m3Err_none;
 
-  if (IsStackTopInSlot(o)) {
+  if (IsStackTopInSlot(o) and not IsRegisterlessType(GetStackTopType(o))) {
     u8 type = GetStackTopType(o);
 
     _(PreserveRegisterIfOccupied(o, type));
@@ -923,14 +939,22 @@ static M3Result CopyStackSlotsR(IM3Compilation o, u16 i_targetSlotStackIndex,
         u16 otherSlot1 = GetSlotForStackIndex(o, checkIndex);
         u16 otherSlot2 = GetExtraSlotForStackIndex(o, checkIndex);
 
-        if (targetSlot == otherSlot1 or targetSlot == otherSlot2 or
-            targetSlot + extraSlot == otherSlot1) {
+        u16 otherNumSlots = GetTypeNumSlots(GetStackTypeFromBottom(o, checkIndex));
+        bool collision = false;
+        for (u16 k = 0; k < numSlots; ++k) {
+          for (u16 m = 0; m < otherNumSlots; ++m) {
+            if (targetSlot + k == otherSlot1 + m) { collision = true; break; }
+          }
+          if (collision) break;
+        }
+
+        if (collision) {
           _throwif(m3Err_functionStackOverflow,
-                   i_tempSlot >= d_m3MaxFunctionSlots);
+                   i_tempSlot + otherNumSlots > d_m3MaxFunctionSlots);
 
           _(CopyStackIndexToSlot(o, i_tempSlot, checkIndex));
           o->wasmStack[checkIndex] = i_tempSlot;
-          i_tempSlot += GetTypeNumSlots(c_m3Type_i64);
+          i_tempSlot += GetTypeSlotAlign(GetStackTypeFromBottom(o, checkIndex));
           TouchSlot(o, i_tempSlot - 1);
 
           // restore this on the way back down
@@ -997,7 +1021,7 @@ static M3Result ResolveBlockResults(IM3Compilation o,
     // TODO: tempslot affects maxStackSlots, so can grow unnecess each time.
     u16 tempSlot = o->maxStackSlots;  // GetMaxUsedSlotPlusOne (o); doesn't work
                                       // cause can collide with slotRecords
-    AlignSlotToType(&tempSlot, c_m3Type_i64);
+    AlignSlotToType(&tempSlot, GetStackTopType(o));
 
     _(CopyStackSlotsR(o, slotRecords, endIndex - numValues, endIndex,
                       tempSlot));
@@ -1024,8 +1048,12 @@ static M3Result ReturnValues(IM3Compilation o,
                                                  : (blockHeight != numReturns));
 
   if (numReturns) {
-    // return slots like args are 64-bit aligned
-    u16 returnSlot = numReturns * c_ioSlotCount;
+    // return slots start at slot 0 (matching CompileFunction)
+    u16 returnSlot = 0;
+    for (u16 r = 0; r < numReturns; ++r) {
+      u8 rt = GetFuncTypeResultType(i_functionBlock->type, r);
+      returnSlot += GetIOSlotCount(rt);
+    }
     u16 stackTop = GetStackTopIndex(o);
 
     for (u16 i = 0; i < numReturns; ++i) {
@@ -1041,7 +1069,9 @@ static M3Result ReturnValues(IM3Compilation o,
       _throwif(m3Err_typeMismatch, returnType != stackType);
 
       if (not IsStackPolymorphic(o)) {
-        returnSlot -= c_ioSlotCount;
+        u16 width = GetIOSlotCount(returnType);
+        AlignSlotToType(&returnSlot, returnType);
+        returnSlot -= width;
         _(CopyStackIndexToSlot(o, returnSlot, stackTop--));
       }
     }
@@ -1121,9 +1151,16 @@ _catch:
 
 static M3Result Compile_ExtendedOpcode(IM3Compilation o, m3opcode_t i_opcode) {
   _try {
-    u8 opcode;
-    _(Read_u8(&opcode, &o->wasm, o->wasmEnd));
-    m3log(compile, d_indent " (FC: %" PRIi32 ")", get_indention_string(o),
+    u32 opcode;
+    if (i_opcode == 0xFD) {
+      _(ReadLEB_u32(&opcode, &o->wasm, o->wasmEnd));
+      _throwif(m3Err_unknownOpcode, opcode > 0xFF);
+    } else {
+      u8 byte;
+      _(Read_u8(&byte, &o->wasm, o->wasmEnd));
+      opcode = byte;
+    }
+    m3log(compile, d_indent " (EXT: %" PRIi32 ")", get_indention_string(o),
           opcode);
 
     i_opcode = (i_opcode << 8) | opcode;
@@ -1249,10 +1286,12 @@ _catch:
 static M3Result Compile_GetGlobal(IM3Compilation o, M3Global *i_global) {
   M3Result result;
 
-  IM3Operation op =
-      Is64BitType(i_global->type) ? op_GetGlobal_s64 : op_GetGlobal_s32;
+  IM3Operation op = IsV128Type(i_global->type) ? op_GetGlobal_s128
+                    : Is64BitType(i_global->type) ? op_GetGlobal_s64
+                                                   : op_GetGlobal_s32;
   _(EmitOp(o, op));
-  EmitPointer(o, &i_global->intValue);
+  EmitPointer(o, IsV128Type(i_global->type) ? (void *)i_global->v128Value
+                                            : (void *)&i_global->intValue);
   _(PushAllocatedSlotAndEmit(o, i_global->type));
 
 _catch:
@@ -1266,13 +1305,16 @@ static M3Result Compile_SetGlobal(IM3Compilation o, M3Global *i_global) {
     IM3Operation op;
     u8 type = GetStackTopType(o);
 
-    if (IsStackTopInRegister(o)) {
+    if (IsV128Type(type)) {
+      op = op_SetGlobal_s128;
+    } else if (IsStackTopInRegister(o)) {
       op = c_setGlobalOps[type];
     } else
       op = Is64BitType(type) ? op_SetGlobal_s64 : op_SetGlobal_s32;
 
     _(EmitOp(o, op));
-    EmitPointer(o, &i_global->intValue);
+    EmitPointer(o, IsV128Type(type) ? (void *)i_global->v128Value
+                                    : (void *)&i_global->intValue);
 
     if (IsStackTopInSlot(o)) EmitSlotOffset(o, GetStackTopSlotNumber(o));
 
@@ -1535,21 +1577,33 @@ static M3Result CompileCallArgsAndReturn(IM3Compilation o, u16 *o_stackOffset,
     u16 numArgs = GetFuncTypeNumParams(i_type);
     u16 numRets = GetFuncTypeNumResults(i_type);
 
-    u16 argTop = topSlot + (numArgs + numRets) * c_ioSlotCount;
+    u16 ioSlots = 0;
+    for (u16 i = 0; i < numArgs; ++i)
+      ioSlots += GetIOSlotCount(GetFuncTypeParamType(i_type, i));
+    for (u16 i = 0; i < numRets; ++i)
+      ioSlots += GetIOSlotCount(GetFuncTypeResultType(i_type, i));
+
+
+    u16 argTop = topSlot + ioSlots;
 
     while (numArgs--) {
-      _(CopyStackTopToSlot(o, argTop -= c_ioSlotCount));
+      u8 type = GetFuncTypeParamType(i_type, numArgs);
+      u16 width = GetIOSlotCount(type);
+      AlignSlotToType(&argTop, type);
+      argTop -= width;
+      _(CopyStackTopToSlot(o, argTop));
       _(Pop(o));
     }
 
     u16 i = 0;
     while (numRets--) {
       u8 type = GetFuncTypeResultType(i_type, i++);
+      AlignSlotToType(&topSlot, type);
 
       _(Push(o, type, topSlot));
       MarkSlotsAllocatedByType(o, topSlot, type);
 
-      topSlot += c_ioSlotCount;
+      topSlot += GetIOSlotCount(type);
     }
   }
 _catch:
@@ -1690,8 +1744,11 @@ static M3Result ReadBlockType(IM3Compilation o, IM3FuncType *o_blockType) {
   _(ReadLebSigned(&type, 33, &o->wasm, o->wasmEnd));
 
   if (type < 0) {
+    // A negative s33 block type is a signed 7-bit valtype: its low 7 bits are
+    // the raw wasm value type byte (e.g. -1 -> 0x7F i32, -64 -> 0x40 empty,
+    // -17 -> 0x6F externref, -5 -> 0x7B v128).
     u8 valueType;
-    _(NormalizeType(&valueType, type));
+    _(NormalizeTypeByte(&valueType, (u8)(type & 0x7F)));
     m3log(compile, d_indent " (type: %s)", get_indention_string(o),
           c_waTypes[valueType]);
     *o_blockType = o->module->environment->retFuncTypes[valueType];
@@ -2102,6 +2159,213 @@ M3Result CompileRawFunction(IM3Module io_module, IM3Function io_function,
 #define d_convertOpList(OP) \
   { op_##OP##_r_r, op_##OP##_r_s, op_##OP##_s_r, op_##OP##_s_s }
 
+// Emit a copy of the top `count` stack values into slots (spilling registers).
+static M3Result SpillTopToSlots(IM3Compilation o, u16 count) {
+  M3Result result = m3Err_none;
+  for (u16 i = 0; i < count; ++i) {
+    i16 idx = GetStackTopIndex(o) - i;
+    if (idx < 0) _throw(m3Err_functionStackUnderrun);
+    if (IsStackIndexInRegister(o, idx)) {
+      u8 type = GetStackTypeFromBottom(o, (u16)idx);
+      u8 regType = IsFpType(type) ? c_m3Type_f64 : c_m3Type_i64;
+      _(PreserveRegisterIfOccupied(o, regType));
+    }
+  }
+_catch:
+  return result;
+}
+
+static M3Result Compile_RefNull(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u8 typeByte, type;
+  _(Read_u8(&typeByte, &o->wasm, o->wasmEnd));
+  _(NormalizeTypeByte(&type, typeByte));
+  _throwif(m3Err_wasmMalformed, not IsRefType(type));
+  _(PreserveRegisters(o));
+  u16 slot;
+  _(AllocateSlots(o, &slot, type));
+  _(EmitOp(o, op_RefNull));
+  EmitSlotOffset(o, slot);
+  _(Push(o, type, slot));
+_catch:
+  return result;
+}
+
+static M3Result Compile_RefIsNull(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  _(SpillTopToSlots(o, 1));
+  _(EmitOp(o, op_RefIsNull));
+  EmitSlotOffset(o, GetStackTopSlotNumber(o));
+  _(Pop(o));
+  _(PushRegister(o, c_m3Type_i32));
+_catch:
+  return result;
+}
+
+static M3Result Compile_RefFunc(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 funcIndex;
+  _(ReadLEB_u32(&funcIndex, &o->wasm, o->wasmEnd));
+  _throwif(m3Err_wasmMalformed, funcIndex >= o->module->numFunctions);
+  _(PreserveRegisters(o));
+  u16 slot;
+  _(AllocateSlots(o, &slot, c_m3Type_funcref));
+  _(EmitOp(o, op_RefFunc));
+  EmitPointer(o, &o->module->functions[funcIndex]);
+  EmitSlotOffset(o, slot);
+  _(Push(o, c_m3Type_funcref, slot));
+_catch:
+  return result;
+}
+
+static M3Result Compile_SelectT(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 numTypes;
+  _(ReadLEB_u32(&numTypes, &o->wasm, o->wasmEnd));
+  _throwif(m3Err_wasmMalformed, numTypes != 1);
+  u8 typeByte, type;
+  _(Read_u8(&typeByte, &o->wasm, o->wasmEnd));
+  _(NormalizeTypeByte(&type, typeByte));
+  _(SpillTopToSlots(o, 3));
+  u16 condSlot = GetStackTopSlotNumber(o); _(Pop(o));
+  u16 slotB = GetStackTopSlotNumber(o); _(Pop(o));
+  u16 slotA = GetStackTopSlotNumber(o); _(Pop(o));
+  u16 dstSlot;
+  _(AllocateSlots(o, &dstSlot, type));
+  _(EmitOp(o, IsV128Type(type) ? op_SelectSlot_128 : op_SelectSlot_64));
+  EmitSlotOffset(o, condSlot);
+  EmitSlotOffset(o, slotB);
+  EmitSlotOffset(o, slotA);
+  EmitSlotOffset(o, dstSlot);
+  _(Push(o, type, dstSlot));
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableGet(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 tableIndex;
+  _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+
+  _(SpillTopToSlots(o, 1));
+  _(EmitOp(o, op_TblGet));
+  EmitPointer(o, o->module);
+  EmitConstant32(o, tableIndex);
+  EmitSlotOffset(o, GetStackTopSlotNumber(o));
+  _(Pop(o));
+  _(PushAllocatedSlotAndEmit(o, o->module->tableInfo.elemTy == kExternRef
+                              ? c_m3Type_externref : c_m3Type_funcref));
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableSet(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 tableIndex;
+  _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+
+  _(SpillTopToSlots(o, 2));
+  _(EmitOp(o, op_TblSet));
+  EmitPointer(o, o->module);
+  EmitConstant32(o, tableIndex);
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableSize(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 tableIndex;
+  _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+
+  _(PreserveRegisterIfOccupied(o, c_m3Type_i32));
+  _(EmitOp(o, op_TblSize));
+  EmitPointer(o, o->module);
+  _(PushRegister(o, c_m3Type_i32));
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableGrow(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 tableIndex;
+  _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+
+  _(SpillTopToSlots(o, 2));
+  _(EmitOp(o, op_TblGrow));
+  EmitPointer(o, o->module);
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // delta
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // init ref
+  _(PushRegister(o, c_m3Type_i32));
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableFill(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 tableIndex;
+  _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+
+  _(SpillTopToSlots(o, 3));
+  _(EmitOp(o, op_TblFill));
+  EmitPointer(o, o->module);
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // n
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // val
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // i
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableCopy(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 dstIdx, srcIdx;
+  _(ReadLEB_u32(&dstIdx, &o->wasm, o->wasmEnd));
+  _(ReadLEB_u32(&srcIdx, &o->wasm, o->wasmEnd));
+  _(SpillTopToSlots(o, 3));
+  _(EmitOp(o, op_TblCopy));
+  EmitPointer(o, o->module);
+  EmitConstant32(o, dstIdx);
+  EmitConstant32(o, srcIdx);
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // n
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // s
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // d
+_catch:
+  return result;
+}
+
+static M3Result Compile_TableInit(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 tableIdx, elemIdx;
+  _(ReadLEB_u32(&tableIdx, &o->wasm, o->wasmEnd));
+  _(ReadLEB_u32(&elemIdx, &o->wasm, o->wasmEnd));
+
+  _(SpillTopToSlots(o, 3));
+  _(EmitOp(o, op_TblInit));
+  EmitPointer(o, o->module);
+
+
+  EmitConstant32(o, tableIdx);
+  EmitConstant32(o, elemIdx);
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // n
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // s
+  EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // d
+_catch:
+  return result;
+}
+
+static M3Result Compile_ElemDrop(IM3Compilation o, m3opcode_t i_opcode) {
+  M3Result result = m3Err_none;
+  u32 elemIdx;
+  _(ReadLEB_u32(&elemIdx, &o->wasm, o->wasmEnd));
+  _(EmitOp(o, op_ElemDrop));
+  EmitPointer(o, o->module);
+
+  EmitConstant32(o, elemIdx);
+_catch:
+  return result;
+}
+
 const M3OpInfo c_operations[] = {
     M3OP("unreachable", 0, none, d_logOp(Unreachable),
          Compile_Unreachable),                                   // 0x00
@@ -2142,10 +2406,10 @@ const M3OpInfo c_operations[] = {
     M3OP("drop", -1, none, d_emptyOpList, Compile_Drop),     // 0x1a
     M3OP("select", -2, any, d_emptyOpList, Compile_Select),  // 0x1b
 
+    M3OP("select_t", -3, any, d_emptyOpList, Compile_SelectT),  // 0x1c
     M3OP_RESERVED,
     M3OP_RESERVED,
-    M3OP_RESERVED,
-    M3OP_RESERVED,  // 0x1c...0x1f
+    M3OP_RESERVED,  // 0x1d...0x1f
 
     M3OP("local.get", 1, any, d_emptyOpList, Compile_GetLocal),        // 0x20
     M3OP("local.set", 1, none, d_emptyOpList, Compile_SetLocal),       // 0x21
@@ -2153,9 +2417,9 @@ const M3OpInfo c_operations[] = {
     M3OP("global.get", 1, none, d_emptyOpList, Compile_GetSetGlobal),  // 0x23
     M3OP("global.set", 1, none, d_emptyOpList, Compile_GetSetGlobal),  // 0x24
 
-    M3OP_RESERVED,
-    M3OP_RESERVED,
-    M3OP_RESERVED,  // 0x25...0x27
+    M3OP("table.get", -1, any, d_emptyOpList, Compile_TableGet),  // 0x25
+    M3OP("table.set", -2, none, d_emptyOpList, Compile_TableSet),  // 0x26
+    M3OP_RESERVED,  // 0x27
 
     M3OP("i32.load", 0, i_32, d_unaryOpList(i32, Load_i32),
          Compile_Load_Store),  // 0x28
@@ -2425,6 +2689,10 @@ const M3OpInfo c_operations[] = {
     M3OP("i64.extend32_s", 0, i_64, d_unaryOpList(i64, Extend32_s),
          NULL),  // 0xc4
 
+    [0xd0] = M3OP("ref.null", 1, any, d_emptyOpList, Compile_RefNull),
+    [0xd1] = M3OP("ref.is_null", 0, i_32, d_emptyOpList, Compile_RefIsNull),
+    [0xd2] = M3OP("ref.func", 1, any, d_emptyOpList, Compile_RefFunc),
+
 #ifdef DEBUG  // for codepage logging. the order doesn't matter:
 #define d_m3DebugOp(OP) M3OP(#OP, 0, none, {op_##OP})
 
@@ -2501,6 +2769,8 @@ const M3OpInfo c_operations[] = {
 #if d_m3CascadedOpcodes
     [c_waOp_extended] = M3OP("0xFC", 0, c_m3Type_unknown, d_emptyOpList,
                              Compile_ExtendedOpcode),
+    [0xFD] = M3OP("0xFD", 0, c_m3Type_unknown, d_emptyOpList,
+                  Compile_ExtendedOpcode),
 #endif
 
 #ifdef DEBUG
@@ -2534,16 +2804,18 @@ const M3OpInfo c_operationsFC[] = {
     M3OP("memory.fill", 0, none, d_emptyOpList,
          Compile_Memory_CopyFill),  // 0x0b
 
-    M3OP_RESERVED,
-    M3OP_RESERVED,
-    M3OP_RESERVED,
-    M3OP_RESERVED,  // 0x0c...0x0f
-    M3OP("table.size", 0, i_32, d_emptyOpList, Compile_Table_Size),  // 0x10
-
+    M3OP("table.init", -3, none, d_emptyOpList, Compile_TableInit),  // 0x0c
+    M3OP("elem.drop", 0, none, d_emptyOpList, Compile_ElemDrop),  // 0x0d
+    M3OP("table.copy", -3, none, d_emptyOpList, Compile_TableCopy),  // 0x0e
+    M3OP("table.grow", -2, i_32, d_emptyOpList, Compile_TableGrow),  // 0x0f
+    M3OP("table.size", 0, i_32, d_emptyOpList, Compile_TableSize),  // 0x10
+    M3OP("table.fill", -3, none, d_emptyOpList, Compile_TableFill),  // 0x11
 #ifdef DEBUG
     M3OP("termination", 0, c_m3Type_unknown)  // for find_operation_info
 #endif
 };
+
+#include "m3_simd_compile.h"
 
 IM3OpInfo GetOpInfo(m3opcode_t opcode) {
   switch (opcode >> 8) {
@@ -2557,6 +2829,11 @@ IM3OpInfo GetOpInfo(m3opcode_t opcode) {
       if (M3_LIKELY(opcode < M3_COUNT_OF(c_operationsFC))) {
         return &c_operationsFC[opcode];
       }
+      break;
+    case 0xFD:
+      opcode &= 0xFF;
+      if (M3_LIKELY(opcode < M3_COUNT_OF(c_operationsFD)))
+        return &c_operationsFD[opcode];
       break;
   }
   return NULL;
@@ -2590,6 +2867,9 @@ M3Result CompileBlockStatements(IM3Compilation o) {
         case c_waOp_f32_const:
         case c_waOp_f64_const:
         case c_waOp_getGlobal:
+        case 0xd0:  // ref.null
+        case 0xd2:  // ref.func
+        case 0xfd:  // v128.const
         case c_waOp_end:
           break;
         default:
@@ -2761,12 +3041,11 @@ static M3Result CompileLocals(IM3Compilation o) {
 
   for (u32 l = 0; l < numLocalBlocks; ++l) {
     u32 varCount;
-    i8 waType;
-    u8 localType;
+    u8 waType, localType;
 
     _(ReadLEB_u32(&varCount, &o->wasm, o->wasmEnd));
-    _(ReadLEB_i7(&waType, &o->wasm, o->wasmEnd));
-    _(NormalizeType(&localType, waType));
+    _(Read_u8(&waType, &o->wasm, o->wasmEnd));
+    _(NormalizeTypeByte(&localType, waType));
     numLocals += varCount;
     m3log(compile, "pushing locals. count: %d; type: %s", varCount,
           c_waTypes[localType]);
@@ -2848,7 +3127,11 @@ M3Result CompileFunction(IM3Function io_function) {
 
     pc_t pc = GetPagePC(o->page);
 
-    u16 numRetSlots = GetFunctionNumReturns(o->function) * c_ioSlotCount;
+    u16 numRetSlots = 0;
+    for (u16 i = 0; i < GetFunctionNumReturns(o->function); ++i)
+      numRetSlots += GetIOSlotCount(GetFunctionReturnType(o->function, i));
+
+    d_m3Assert(numRetSlots <= d_m3MaxFunctionSlots);
 
     for (u16 i = 0; i < numRetSlots; ++i) MarkSlotAllocated(o, i);
 
@@ -2857,13 +3140,17 @@ M3Result CompileFunction(IM3Function io_function) {
     u16 numArgs = GetFunctionNumArgs(o->function);
 
     // push the arg types to the type stack
+    u16 argCursor = numRetSlots;
     for (u16 i = 0; i < numArgs; ++i) {
       u8 type = GetFunctionArgType(o->function, i);
+      AlignSlotToType(&argCursor, type);
       _(PushAllocatedSlot(o, type));
-
-      // prevent allocator fill-in
-      o->slotFirstDynamicIndex += c_ioSlotCount;
+      // fix the slot recorded by PushAllocatedSlot to argCursor
+      o->wasmStack[o->stackIndex - 1] = argCursor;
+      for (u16 k = 0; k < GetIOSlotCount(type); ++k) MarkSlotAllocated(o, argCursor + k);
+      argCursor += GetIOSlotCount(type);
     }
+    o->slotFirstDynamicIndex = argCursor;
 
     o->slotMaxAllocatedIndexPlusOne = o->function->numRetAndArgSlots =
         o->slotFirstLocalIndex = o->slotFirstDynamicIndex;

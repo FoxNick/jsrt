@@ -23,7 +23,7 @@ IM3Environment m3_NewEnvironment() {
   if (env) {
     _try {
       // create FuncTypes for all simple block return ValueTypes
-      for (u8 t = c_m3Type_none; t <= c_m3Type_f64; t++) {
+      for (u8 t = c_m3Type_none; t < c_m3Type_count; t++) {
         IM3FuncType ftype;
         _(AllocFuncType(&ftype, 1));
 
@@ -33,7 +33,7 @@ IM3Environment m3_NewEnvironment() {
 
         Environment_AddFuncType(env, &ftype);
 
-        d_m3Assert(t < 5);
+        d_m3Assert(t < c_m3Type_count);
         env->retFuncTypes[t] = ftype;
       }
     }
@@ -162,16 +162,21 @@ IM3Runtime m3_NewRuntime(IM3Environment i_environment, u32 i_stackSizeInBytes,
     runtime->environment = i_environment;
     runtime->userdata = i_userdata;
 
-    runtime->stack =
-        m3_Malloc("Wasm Stack",
-                  i_stackSizeInBytes +
-                      4 * sizeof(m3slot_t));  // TODO: more precise stack checks
-
-    if (runtime->stack) {
+    // SIMD v128 values require 16-byte aligned slots. malloc() only guarantees
+    // 8-byte alignment on some platforms, so over-allocate and align the base.
+    u32 stackBytes = i_stackSizeInBytes + 4 * sizeof(m3slot_t);
+    u8 *rawStack = (u8 *)m3_Malloc("Wasm Stack", stackBytes + 16);
+    if (rawStack) {
+      u8 *aligned = (u8 *)(((uintptr_t)rawStack + 15) & ~(uintptr_t)15);
+      runtime->stack = aligned;
+      runtime->stackAllocBase = rawStack;
       runtime->numStackSlots = i_stackSizeInBytes / sizeof(m3slot_t);
       m3log(runtime, "new stack: %p", runtime->stack);
-    } else
+    } else {
+      runtime->stack = NULL;
+      runtime->stackAllocBase = NULL;
       m3_Free(runtime);
+    }
   }
 
   return runtime;
@@ -210,7 +215,10 @@ void Runtime_Release(IM3Runtime i_runtime) {
   Environment_ReleaseCodePages(i_runtime->environment, i_runtime->pagesOpen);
   Environment_ReleaseCodePages(i_runtime->environment, i_runtime->pagesFull);
 
-  m3_Free(i_runtime->stack);
+  void *_stackBase = i_runtime->stackAllocBase ? i_runtime->stackAllocBase : i_runtime->stack;
+  m3_Free_Impl(_stackBase);
+  i_runtime->stack = NULL;
+  i_runtime->stackAllocBase = NULL;
 }
 
 void m3_FreeRuntime(IM3Runtime i_runtime) {
@@ -273,11 +281,7 @@ M3Result EvaluateExpression(IM3Module i_module, void *o_expressed, u8 i_type,
 
       if (r == 0) {
         m3log(runtime, "expression result: %s", SPrintValue(stack, i_type));
-        if (SizeOfType(i_type) == sizeof(u32)) {
-          *(u32 *)o_expressed = *((u32 *)stack);
-        } else {
-          *(u64 *)o_expressed = *((u64 *)stack);
-        }
+        memcpy(o_expressed, stack, SizeOfType(i_type));
       }
     }
 
@@ -317,11 +321,14 @@ M3Result InitTable(IM3Runtime io_runtime, IM3Module i_module) {
   M3Result result = m3Err_none;
 
   if (not i_module->tableImportInfo) {
-    // FIXME: support externref.
     i_module->tableElems =
         m3_AllocArray(IM3Function, i_module->tableInfo.curSize);
-    if (i_module->tableElems == NULL) {
-      result = m3Err_mallocFailed;
+    if (i_module->tableElems == NULL) result = m3Err_mallocFailed;
+    for (u32 t = 1; t < i_module->numTables && not result; ++t) {
+      M3TableInfo *ti = &i_module->extraTableInfo[t - 1];
+      i_module->extraTableElems[t - 1] =
+          m3_AllocArray(IM3Function, ti->curSize ? ti->curSize : 1);
+      if (i_module->extraTableElems[t - 1] == NULL) result = m3Err_mallocFailed;
     }
   } else {
     if (not i_module->table) {
@@ -423,7 +430,10 @@ M3Result InitGlobals(IM3Module io_module) {
 
         if (g->initExpr) {
           bytes_t start = g->initExpr;
-          result = EvaluateExpression(io_module, &g->intValue, g->type, &start,
+          result = EvaluateExpression(io_module,
+                                          IsV128Type(g->type) ? (void *)g->v128Value
+                                                              : (void *)&g->intValue,
+                                          g->type, &start,
                                       g->initExpr + g->initExprSize);
 
           if (not result) {
@@ -476,25 +486,51 @@ M3Result InitElements(IM3Module io_module) {
 
   bytes_t bytes = io_module->elementSection;
   cbytes_t end = io_module->elementSectionEnd;
+  io_module->numPassiveElems = 0;
 
   for (u32 i = 0; i < io_module->numElementSegments; ++i) {
-    u32 index;
-    _(ReadLEB_u32(&index, &bytes, end));
+    u32 flags;
+    _(ReadLEB_u32(&flags, &bytes, end));
 
-    if (index == 0) {
-      i32 offset;
+    i32 offset = 0;
+    u32 tableIndex = 0;
+    bool isPassive = (flags & 1) != 0;
+    bool hasTableIdx = (flags == 2 || flags == 6);
+    bool isDeclarative = (flags & 3) == 3;
+    bool hasElemKind = (flags & 1) != 0 || flags == 2 || flags == 6;
+
+    if (hasTableIdx) {
+      _(ReadLEB_u32(&tableIndex, &bytes, end));
+      _throwif("only one table is supported yet", tableIndex != 0);
+    }
+    if (flags == 0 || flags == 2 || flags == 4 || flags == 6) {
       _(EvaluateExpression(io_module, &offset, c_m3Type_i32, &bytes, end));
       _throwif("table underflow", offset < 0);
+    }
+    if (hasElemKind) {
+      u8 elemKind;
+      _(Read_u8(&elemKind, &bytes, end));
+      _throwif("unsupported element kind", elemKind != 0);
+    }
 
-      u32 numElements;
-      _(ReadLEB_u32(&numElements, &bytes, end));
+    u32 numElements;
+    _(ReadLEB_u32(&numElements, &bytes, end));
 
-      size_t endElement = (size_t)numElements + offset;
+    u32 segIdx = io_module->numPassiveElems;
+    if (isPassive && segIdx >= 64) {
+      /* Passive segments beyond the fixed inline table are ignored. */
+      continue;
+    }
+    if (isPassive && !isDeclarative) {
+      io_module->passiveElems[segIdx] = (IM3Function *)m3_AllocArray(IM3Function, numElements ? numElements : 1);
+      _throwifnull(io_module->passiveElems[segIdx]);
+      io_module->passiveElemCounts[segIdx] = numElements;
+      io_module->numPassiveElems++;
+    }
 
+    size_t endElement = (size_t)numElements + (size_t)offset;
+    if ((flags & 1) == 0) {
       _throwif("table overflow", endElement > io_module->tableInfo.maxSize);
-
-      // is there any requirement that elements must be in increasing sequence?
-      // make sure the table isn't shrunk.
       if (endElement > io_module->tableInfo.curSize) {
         io_module->tableElems =
             m3_ReallocArray(IM3Function, io_module->tableElems, endElement,
@@ -502,19 +538,22 @@ M3Result InitElements(IM3Module io_module) {
         io_module->tableInfo.curSize = (u32)endElement;
       }
       _throwifnull(io_module->tableElems);
+    }
 
-      for (u32 e = 0; e < numElements; ++e) {
-        u32 functionIndex;
-        _(ReadLEB_u32(&functionIndex, &bytes, end));
+    for (u32 e = 0; e < numElements; ++e) {
+      u32 funcIndex;
+      _(ReadLEB_u32(&funcIndex, &bytes, end));
+      IM3Function function = NULL;
+      if ((flags & 1) == 0 || (isPassive && !isDeclarative)) {
         _throwif("function index out of range",
-                 functionIndex >= io_module->numFunctions);
-        IM3Function function = &io_module->functions[functionIndex];
-        d_m3Assert(
-            function);  // printf ("table: %s\n", m3_GetFunctionName(function));
-        io_module->tableElems[e + offset] = function;
+                 funcIndex >= io_module->numFunctions);
+        function = &io_module->functions[funcIndex];
       }
-    } else
-      _throw("element table index must be zero for MVP");
+      if ((flags & 1) == 0)
+        io_module->tableElems[e + offset] = function;
+      else if (isPassive && !isDeclarative)
+        io_module->passiveElems[segIdx][e] = function;
+    }
   }
 
 _catch:
@@ -670,6 +709,13 @@ M3Result m3_GetGlobal(IM3Global i_global, IM3TaggedValue o_value) {
       o_value->value.f64 = i_global->f64Value;
       break;
 #endif
+    case c_m3Type_funcref:
+    case c_m3Type_externref:
+      o_value->value.ref = (m3ref_t)i_global->intValue;
+      break;
+    case c_m3Type_v128:
+      memcpy(o_value->value.v128, i_global->v128Value, 16);
+      break;
     default:
       return m3Err_invalidTypeId;
   }
@@ -699,6 +745,13 @@ M3Result m3_SetGlobal(IM3Global i_global, const IM3TaggedValue i_value) {
       i_global->f64Value = i_value->value.f64;
       break;
 #endif
+    case c_m3Type_funcref:
+    case c_m3Type_externref:
+      i_global->intValue = (i64)i_value->value.ref;
+      break;
+    case c_m3Type_v128:
+      memcpy(i_global->v128Value, i_value->value.v128, 16);
+      break;
     default:
       return m3Err_invalidTypeId;
   }
