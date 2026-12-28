@@ -354,6 +354,20 @@ JSValue js_socket_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSVal
   // Drop any queued writes
   js_net_connection_clear_pending_writes(conn);
 
+  // Emit 'close' once while socket_obj is still valid (user-initiated destroy)
+  js_net_emit_close_once(conn);
+
+  // Stop and close the timeout timer so it cannot delay process exit
+  if (conn->timeout_timer_initialized && conn->timeout_timer) {
+    uv_timer_stop(conn->timeout_timer);
+    if (!uv_is_closing((uv_handle_t*)conn->timeout_timer)) {
+      conn->close_count++;
+      conn->timeout_timer->data = conn;
+      uv_close((uv_handle_t*)conn->timeout_timer, socket_timeout_timer_close_callback);
+    }
+    conn->timeout_enabled = false;
+  }
+
   // Close the underlying handle if still active
   if (!uv_is_closing((uv_handle_t*)&conn->handle)) {
     if (conn->close_count == 0) {
@@ -362,16 +376,7 @@ JSValue js_socket_destroy(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     conn->handle.data = conn;
     uv_close((uv_handle_t*)&conn->handle, socket_close_callback);
   }
-
-  // Emit 'close' event immediately (user-initiated destroy)
-  JSValue emit = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
-  if (JS_IsFunction(ctx, emit)) {
-    JSValue args[] = {JS_NewString(ctx, "close"), JS_NewBool(ctx, conn->had_error)};
-    JS_Call(ctx, emit, conn->socket_obj, 2, args);
-    JS_FreeValue(ctx, args[0]);
-    JS_FreeValue(ctx, args[1]);
-  }
-  JS_FreeValue(ctx, emit);
+  jsrt_net_remove_active_socket_ref(ctx, conn);
 
   return JS_UNDEFINED;
 }

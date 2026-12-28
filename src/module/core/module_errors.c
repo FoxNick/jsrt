@@ -74,6 +74,62 @@ JSValue jsrt_module_throw_error(JSContext* ctx, JSRT_ModuleError error_code, con
  * @param error_code The error code
  * @return String describing the error category
  */
+/**
+ * Node-style string code for a jsrt module error code.
+ *
+ * Node exposes module resolution / loading failures through a string `code`
+ * property ("MODULE_NOT_FOUND", "ERR_UNKNOWN_FILE_EXTENSION", ...). The jsrt
+ * internal enum is numeric, so this mapping bridges the two.
+ */
+const char* jsrt_module_error_to_node_code(JSRT_ModuleError error_code) {
+  switch (error_code) {
+    case JSRT_MODULE_NOT_FOUND:
+      return "MODULE_NOT_FOUND";
+    case JSRT_MODULE_INVALID_SPECIFIER:
+      return "ERR_INVALID_MODULE_SPECIFIER";
+    case JSRT_MODULE_AMBIGUOUS_SPECIFIER:
+      return "ERR_AMBIGUOUS_MODULE_SPECIFIER";
+    case JSRT_MODULE_PACKAGE_JSON_INVALID:
+      return "ERR_INVALID_PACKAGE_CONFIG";
+    case JSRT_MODULE_EXPORTS_NOT_FOUND:
+      return "ERR_PACKAGE_PATH_NOT_EXPORTED";
+    case JSRT_MODULE_LOAD_FAILED:
+      return "ERR_MODULE_LOAD_FAILED";
+    case JSRT_MODULE_PARSE_ERROR:
+    case JSRT_MODULE_COMPILE_ERROR:
+      return "ERR_MODULE_COMPILE_FAILED";
+    case JSRT_MODULE_TYPE_UNSUPPORTED:
+      return "ERR_UNKNOWN_FILE_EXTENSION";
+    default:
+      return NULL;
+  }
+}
+
+/**
+ * Throw a Node-compatible module error (string `code`).
+ */
+JSValue jsrt_module_throw_node_error(JSContext* ctx, const char* node_code, const char* message) {
+  if (!ctx) {
+    return JS_EXCEPTION;
+  }
+
+  JSValue error = JS_NewError(ctx);
+  if (JS_IsException(error)) {
+    return JS_EXCEPTION;
+  }
+
+  if (message) {
+    JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, message),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+  }
+  if (node_code) {
+    JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, node_code),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+  }
+
+  return JS_Throw(ctx, error);
+}
+
 const char* jsrt_module_get_error_category(JSRT_ModuleError error_code) {
   if (jsrt_module_error_is_resolution(error_code)) {
     return "MODULE_RESOLUTION";

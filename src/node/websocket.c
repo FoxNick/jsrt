@@ -693,7 +693,13 @@ static JSValue ws_constructor(JSContext* ctx, JSValueConst new_target, int argc,
   memcpy(host,p,hlen); host[hlen]=0;
   const char* path=slash?slash:"/";
   int port=tls?443:80;
-  char* colon=strrchr(host,':');
+  char* colon=NULL;
+  if (host[0]=='['){
+    char* bracket_end=strchr(host,']');
+    if (bracket_end && bracket_end[1]==':') colon=bracket_end+1;
+  } else {
+    colon=strrchr(host,':');
+  }
   if (colon){ port=atoi(colon+1); *colon=0; }
 
   JSRT_Runtime* rt=(JSRT_Runtime*)JS_GetContextOpaque(ctx);

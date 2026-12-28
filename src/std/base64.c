@@ -39,14 +39,48 @@ static JSValue JSRT_btoa(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     return JS_ThrowTypeError(ctx, "btoa requires 1 argument");
   }
 
-  // Use the unified helper to extract bytes from String/TypedArray/DataView/
-  // ArrayBuffer/fallback. This is consistent with Node.js
-  // Buffer.from(data).toString("base64") and replaces the previous
-  // charCodeAt-based Latin1 extraction, which was slow and rejected
-  // non-Latin1 strings with a TypeError.
+  /*
+   * WHATWG's btoa() encodes a *byte string*: every code point must fit in
+   * one byte (<= 0xFF) and is taken as that byte's value.
+   *
+   * Extracting the UTF-8 bytes of the string (the previous behaviour) made
+   * btoa('\u00e9') return "w6k=" (the UTF-8 bytes C3 A9) instead of the
+   * Latin-1 byte "6Q==", and it silently accepted code points that cannot be
+   * represented in a byte string at all (e.g. an emoji).
+   */
   jsrt_bytes_t bytes;
-  if (jsrt_to_bytes(ctx, &bytes, argv[0]) != 0 || bytes.start == NULL) {
-    return JS_EXCEPTION;
+  bool bytes_owned = false;
+  if (JS_IsString(argv[0])) {
+    // Latin-1 extraction: one byte per UTF-16 code unit.
+    size_t len = 0;
+    const uint16_t* str = JS_ToCStringLenUTF16(ctx, &len, argv[0]);
+    if (!str) {
+      return JS_EXCEPTION;
+    }
+    uint8_t* buf = malloc(len > 0 ? len : 1);
+    if (!buf) {
+      JS_FreeCString(ctx, (const char*)str);
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    for (size_t i = 0; i < len; i++) {
+      uint16_t cu = str[i];
+      if (cu > 0xFF) {
+        free(buf);
+        JS_FreeCString(ctx, (const char*)str);
+        return JS_ThrowDOMException(ctx, "InvalidCharacterError",
+                                   "The string to be encoded contains characters outside of the Latin1 range");
+      }
+      buf[i] = (uint8_t)cu;
+    }
+    JS_FreeCString(ctx, (const char*)str);
+    bytes.start = buf;
+    bytes.length = len;
+    bytes_owned = true;
+  } else {
+    // TypedArray / DataView / ArrayBuffer: raw bytes.
+    if (jsrt_to_bytes(ctx, &bytes, argv[0]) != 0 || bytes.start == NULL) {
+      return JS_EXCEPTION;
+    }
   }
 
   size_t byte_len = bytes.length;
@@ -55,7 +89,11 @@ static JSValue JSRT_btoa(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   size_t output_len = 4 * ((byte_len + 2) / 3);
   char* output = malloc(output_len + 1);
   if (!output) {
-    jsrt_bytes_free(ctx, &bytes);
+    if (bytes_owned) {
+      free((void*)bytes.start);
+    } else {
+      jsrt_bytes_free(ctx, &bytes);
+    }
     return JS_ThrowOutOfMemory(ctx);
   }
 
@@ -74,7 +112,11 @@ static JSValue JSRT_btoa(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   }
 
   output[output_len] = '\0';
-  jsrt_bytes_free(ctx, &bytes);
+  if (bytes_owned) {
+    free((void*)bytes.start);
+  } else {
+    jsrt_bytes_free(ctx, &bytes);
+  }
 
   JSValue result = JS_NewString(ctx, output);
   free(output);

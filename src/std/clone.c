@@ -327,6 +327,56 @@ static JSValue JSRT_CloneTypedArray(JSContext* ctx, JSValue value, JSRT_CloneMap
   return cloned;
 }
 
+/*
+ * Clone a DataView.
+ *
+ * The structured clone algorithm keeps the DataView type and its view window
+ * over the cloned buffer. Without an explicit branch a DataView fell through
+ * to the plain-object path, so structuredClone(dv) returned a bare {} - the
+ * buffer, the byte offset, the length and every byte were lost.
+ */
+static JSValue JSRT_CloneDataView(JSContext* ctx, JSValue value, JSRT_CloneMap* map) {
+  size_t byte_offset = 0;
+  size_t byte_length = 0;
+  JSValue buffer = JS_GetDataViewBuffer(ctx, value, &byte_offset, &byte_length, NULL);
+  if (JS_IsException(buffer)) {
+    return JS_EXCEPTION;
+  }
+
+  size_t buffer_size = 0;
+  uint8_t* buffer_data = JS_GetArrayBuffer(ctx, &buffer_size, buffer);
+  if (!buffer_data) {
+    JS_FreeValue(ctx, buffer);
+    return JS_EXCEPTION;
+  }
+
+  // Copy the viewed window into a fresh buffer and build a DataView over it.
+  JSValue new_buffer =
+      JS_NewArrayBufferCopy(ctx, buffer_data + byte_offset, byte_length);
+  JS_FreeValue(ctx, buffer);
+  if (JS_IsException(new_buffer)) {
+    return JS_EXCEPTION;
+  }
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue ctor = JS_GetPropertyStr(ctx, global, "DataView");
+  JS_FreeValue(ctx, global);
+  if (JS_IsException(ctor)) {
+    JS_FreeValue(ctx, new_buffer);
+    return JS_EXCEPTION;
+  }
+
+  JSValue cloned = JS_CallConstructor(ctx, ctor, 1, &new_buffer);
+  JS_FreeValue(ctx, ctor);
+  JS_FreeValue(ctx, new_buffer);
+  if (JS_IsException(cloned)) {
+    return JS_EXCEPTION;
+  }
+
+  JSRT_CloneMapSet(map, ctx, value, cloned);
+  return cloned;
+}
+
 // Clone an ArrayBuffer. `data`/`size` are the raw bytes already obtained from
 // JS_GetArrayBuffer.
 static JSValue JSRT_CloneArrayBuffer(JSContext* ctx, JSValue value, JSRT_CloneMap* map,
@@ -952,7 +1002,13 @@ static JSValue JSRT_CloneValueInternal(JSContext* ctx, JSValue value, JSRT_Clone
         JSRT_ClearPendingException(ctx);
       }
 
-      // 4. ArrayBuffer — guard with JS_IsArrayBuffer (matches SAB too), avoiding
+      // 4. DataView — must be handled before the plain-object fallback,
+      //    otherwise the clone loses its type and contents entirely.
+      if (JS_IsDataView(value)) {
+        return JSRT_CloneDataView(ctx, value, map);
+      }
+
+      // 5. ArrayBuffer — guard with JS_IsArrayBuffer (matches SAB too), avoiding
       //    the wrong-type TypeError that JS_GetArrayBuffer raises otherwise.
       if (JS_IsArrayBuffer(value)) {
         size_t size = 0;

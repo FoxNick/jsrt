@@ -96,7 +96,11 @@ static JSValue load_jsrt_module(JSContext* ctx, const char* module_name) {
 #endif
   }
 
-  return jsrt_module_throw_error(ctx, JSRT_MODULE_NOT_FOUND, "Unknown jsrt module: %s", module_name);
+  {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "Cannot find module 'jsrt:%s'", module_name);
+    return jsrt_module_throw_node_error(ctx, "MODULE_NOT_FOUND", buf);
+  }
 }
 
 /**
@@ -108,7 +112,11 @@ static JSValue load_node_module(JSContext* ctx, const char* module_name) {
 
   // Check if it's a valid Node.js module
   if (!JSRT_IsNodeModule(module_name)) {
-    return jsrt_module_throw_error(ctx, JSRT_MODULE_NOT_FOUND, "Unknown node module: %s", module_name);
+    {
+      char buf[512];
+      snprintf(buf, sizeof(buf), "Cannot find module 'node:%s'", module_name);
+      return jsrt_module_throw_node_error(ctx, "MODULE_NOT_FOUND", buf);
+    }
   }
 
   // Load via the node module system

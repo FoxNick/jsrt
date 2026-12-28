@@ -233,15 +233,19 @@ static JSValue JSRT_BlobText(JSContext* ctx, JSValueConst this_val, int argc, JS
     return JS_EXCEPTION;
   }
 
-  // Create text content
-  char* text = malloc(blob->size + 1);
+  /*
+   * Create text content.
+   *
+   * JS_NewString() stops at the first NUL byte, so a blob containing
+   * 0x00 was truncated ("A\0B" came back as "A"). JS_NewStringLen() takes
+   * an explicit length and keeps every byte.
+   */
+  JSValue result;
   if (blob->data && blob->size > 0) {
-    memcpy(text, blob->data, blob->size);
+    result = JS_NewStringLen(ctx, (const char*)blob->data, blob->size);
+  } else {
+    result = JS_NewString(ctx, "");
   }
-  text[blob->size] = '\0';
-
-  JSValue result = JS_NewString(ctx, text);
-  free(text);
 
   // Return a Promise that resolves with the text (per File API standard)
   JSValue resolving_funcs[2];

@@ -7,6 +7,66 @@
 // TLS hooks installed by the https module (all NULL = plain TCP).
 JSNetTLSHooks g_net_tls_hooks = {0};
 
+// Emit 'close' at most once for a connection, while socket_obj is still valid.
+void js_net_emit_close_once(JSNetConnection* conn) {
+  if (!conn || conn->close_emitted || !conn->ctx ||
+      JS_IsUndefined(conn->socket_obj) || JS_IsNull(conn->socket_obj)) {
+    return;
+  }
+  conn->close_emitted = true;
+  JSContext* ctx = conn->ctx;
+  JSValue emit = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
+  if (JS_IsFunction(ctx, emit)) {
+    JSValue args[] = {JS_NewString(ctx, "close"), JS_NewBool(ctx, conn->had_error)};
+    JSValue r = JS_Call(ctx, emit, conn->socket_obj, 2, args);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
+  }
+  JS_FreeValue(ctx, emit);
+}
+
+// Unified destroy path for connection failures: clear active ref, mark destroyed,
+// release all handles (including the timeout timer) and emit 'close' exactly once.
+void js_net_destroy_on_error(JSNetConnection* conn, int had_error) {
+  if (!conn || conn->destroyed) {
+    return;
+  }
+  JSContext* ctx = conn->ctx;
+  conn->destroyed = true;
+  conn->connected = false;
+  conn->connecting = false;
+  conn->end_after_connect = false;
+  if (had_error) {
+    conn->had_error = true;
+  }
+  js_net_connection_clear_pending_writes(conn);
+  if (ctx) {
+    jsrt_net_remove_active_socket_ref(ctx, conn);
+  }
+
+  // Emit while socket_obj is still held and before the last handle closes.
+  js_net_emit_close_once(conn);
+
+  if (conn->timeout_timer_initialized && conn->timeout_timer) {
+    uv_timer_stop(conn->timeout_timer);
+    if (!uv_is_closing((uv_handle_t*)conn->timeout_timer)) {
+      conn->close_count++;
+      conn->timeout_timer->data = conn;
+      uv_close((uv_handle_t*)conn->timeout_timer, socket_timeout_timer_close_callback);
+    }
+    conn->timeout_enabled = false;
+  }
+
+  if (!uv_is_closing((uv_handle_t*)&conn->handle)) {
+    if (conn->close_count == 0) {
+      conn->close_count = 1;
+    }
+    conn->handle.data = conn;
+    uv_close((uv_handle_t*)&conn->handle, socket_close_callback);
+  }
+}
+
 // DNS resolution callback - called after uv_getaddrinfo completes
 void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
   JSNetConnection* conn = (JSNetConnection*)req->data;
@@ -30,11 +90,7 @@ void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
       res = fb;
       status = 0;
     } else {
-      // DNS lookup failed - emit error event
-      conn->connecting = false;
-      conn->had_error = true;
-      js_net_connection_clear_pending_writes(conn);
-
+      // DNS lookup failed - emit 'error' then destroy (emits 'close' once)
       if (!JS_IsUndefined(conn->socket_obj)) {
         JSValue error = JS_NewError(ctx);
         JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, uv_strerror(status)),
@@ -49,13 +105,15 @@ void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
         JSValue argv[] = {JS_NewString(ctx, "error"), error};
         JSValue emit_func = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
         if (JS_IsFunction(ctx, emit_func)) {
-          JS_Call(ctx, emit_func, conn->socket_obj, 2, argv);
+          JSValue r = JS_Call(ctx, emit_func, conn->socket_obj, 2, argv);
+          JS_FreeValue(ctx, r);
         }
         JS_FreeValue(ctx, emit_func);
         JS_FreeValue(ctx, argv[0]);
         JS_FreeValue(ctx, argv[1]);
       }
 
+      js_net_destroy_on_error(conn, 1);
       if (res) {
         uv_freeaddrinfo(res);
       }
@@ -90,25 +148,25 @@ void on_getaddrinfo(uv_getaddrinfo_t* req, int status, struct addrinfo* res) {
     int result = uv_tcp_connect(&conn->connect_req, &conn->handle, (struct sockaddr*)&addr_storage, on_connect);
 
     if (result < 0) {
-      // Connection failed - emit error
-      conn->connecting = false;
-      conn->had_error = true;
-      js_net_connection_clear_pending_writes(conn);
-
+      // Connection failed - emit 'error' then destroy (emits 'close' once)
       if (!JS_IsUndefined(conn->socket_obj)) {
         JSValue error = JS_NewError(ctx);
         JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, uv_strerror(result)),
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, uv_err_name(result)),
                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 
         JSValue argv[] = {JS_NewString(ctx, "error"), error};
         JSValue emit_func = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
         if (JS_IsFunction(ctx, emit_func)) {
-          JS_Call(ctx, emit_func, conn->socket_obj, 2, argv);
+          JSValue r = JS_Call(ctx, emit_func, conn->socket_obj, 2, argv);
+          JS_FreeValue(ctx, r);
         }
         JS_FreeValue(ctx, emit_func);
         JS_FreeValue(ctx, argv[0]);
         JS_FreeValue(ctx, argv[1]);
       }
+      js_net_destroy_on_error(conn, 1);
     }
   } else {
     // Free result if we didn't use it
@@ -203,18 +261,22 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
       JS_FreeValue(ctx, emit);
     }
 
-    // Emit 'close' event before closing handle (while socket_obj is still valid)
+    // Emit 'close' once, then close all handles (user handlers may call destroy())
     JSRT_Debug("on_socket_read: emitting close event");
-    JSValue emit_close = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
-    if (JS_IsFunction(ctx, emit_close)) {
-      JSValue args[] = {JS_NewString(ctx, "close"), JS_NewBool(ctx, conn->had_error)};
-      JS_Call(ctx, emit_close, conn->socket_obj, 2, args);
-      JS_FreeValue(ctx, args[0]);
-      JS_FreeValue(ctx, args[1]);
+    js_net_emit_close_once(conn);
+    conn->destroyed = true;
+    conn->connecting = false;
+    conn->connected = false;
+    jsrt_net_remove_active_socket_ref(ctx, conn);
+    if (conn->timeout_timer_initialized && conn->timeout_timer) {
+      uv_timer_stop(conn->timeout_timer);
+      if (!uv_is_closing((uv_handle_t*)conn->timeout_timer)) {
+        conn->close_count++;
+        conn->timeout_timer->data = conn;
+        uv_close((uv_handle_t*)conn->timeout_timer, socket_timeout_timer_close_callback);
+      }
+      conn->timeout_enabled = false;
     }
-    JS_FreeValue(ctx, emit_close);
-
-    // Close the connection - only if not already closing
     if (!uv_is_closing((uv_handle_t*)stream)) {
       if (conn->close_count == 0) {
         conn->close_count = 1;  // Only set if not already set by finalizer
@@ -222,7 +284,6 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
       conn->handle.data = conn;
       uv_close((uv_handle_t*)stream, socket_close_callback);
     }
-    conn->connected = false;
   } else if (nread > 0) {
     // Increment bytes read counter
     conn->bytes_read += nread;
@@ -519,12 +580,7 @@ void on_connect(uv_connect_t* req, int status) {
       conn->end_after_connect = false;
     }
   } else {
-    conn->connecting = false;
-    conn->had_error = true;
-    conn->end_after_connect = false;
-    js_net_connection_clear_pending_writes(conn);
-
-    // Emit 'error' event
+    // Emit 'error' event, then destroy (closes handles and emits 'close' once)
     JSValue emit = JS_GetPropertyStr(ctx, conn->socket_obj, "emit");
     if (JS_IsFunction(ctx, emit)) {
       JSValue error = JS_NewError(ctx);
@@ -532,11 +588,13 @@ void on_connect(uv_connect_t* req, int status) {
       JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, uv_err_name(status)));
 
       JSValue args[] = {JS_NewString(ctx, "error"), error};
-      JS_Call(ctx, emit, conn->socket_obj, 2, args);
+      JSValue r = JS_Call(ctx, emit, conn->socket_obj, 2, args);
+      JS_FreeValue(ctx, r);
       JS_FreeValue(ctx, args[0]);
       JS_FreeValue(ctx, args[1]);
     }
     JS_FreeValue(ctx, emit);
+    js_net_destroy_on_error(conn, 1);
   }
 
   // Clear callback flag

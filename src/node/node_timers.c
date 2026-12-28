@@ -4,6 +4,8 @@
 #include "../util/debug.h"
 #include "../util/jsutils.h"
 #include "node_modules.h"
+#include "process/process.h"
+#include "../util/js_std_dump_error_value.h"
 
 // Node.js immediate timer implementation
 // setImmediate schedules a callback to be invoked in the next iteration of the event loop
@@ -14,10 +16,10 @@ typedef struct {
   JSValue* args;
   int argc;
   uint64_t immediate_id;
-  uv_check_t check_handle;
+  uv_prepare_t prepare_handle;
   bool is_cleared;
   // AsyncLocalStorage snapshot captured at creation (capsid ALS-ISO-01 host
-  // bridge: setImmediate fires from a uv_check with a direct JS_Call).
+  // bridge: setImmediate fires from a uv_prepare with a direct JS_Call).
   JSValue als_snapshot;
 } NodeImmediate;
 
@@ -29,6 +31,8 @@ static __thread uint64_t next_immediate_id = 1;
 static __thread NodeImmediate** immediates = NULL;
 static __thread size_t immediate_count = 0;
 static __thread size_t immediate_capacity = 0;
+
+
 
 // Add immediate to tracking array. Returns 0 on success, -1 on OOM.
 static int add_immediate(NodeImmediate* immediate) {
@@ -45,6 +49,8 @@ static int add_immediate(NodeImmediate* immediate) {
   immediates[immediate_count++] = immediate;
   return 0;
 }
+
+static void jsrt_immediate_run(NodeImmediate* immediate);
 
 // Remove immediate from tracking array in O(1) via swap-with-last.
 // The old code only NULLed the slot, so count never decreased and the array
@@ -76,7 +82,7 @@ static void immediate_release(NodeImmediate* immediate) {
 }
 
 // uv_close is ASYNC: libuv still touches the handle memory after close() returns
-// until this callback fires. The check_handle is embedded in NodeImmediate, so
+// until this callback fires. The prepare_handle is embedded in NodeImmediate, so
 // the whole struct must only be freed here, never inline after uv_close(NULL).
 static void immediate_close_callback(uv_handle_t* handle) {
   NodeImmediate* immediate = (NodeImmediate*)handle->data;
@@ -85,9 +91,22 @@ static void immediate_close_callback(uv_handle_t* handle) {
   }
 }
 
-// UV check callback - executes the immediate callback
-static void immediate_check_callback(uv_check_t* check) {
-  NodeImmediate* immediate = (NodeImmediate*)check->data;
+// UV prepare callback - marks the immediate as ready to run.
+//
+// libuv's check phase runs *after* the poll phase. On this platform (Android
+// under PRoot) uv__io_poll() blocks inside uv_run(UV_RUN_ONCE), so the check
+// phase is never reached and a pending setImmediate callback simply never
+// ran (verified with a standalone libuv program: a lone uv_check handle
+// never fires, while uv_prepare always does).
+//
+// The prepare phase therefore runs the immediate callbacks. It sits before
+// the poll phase of the current loop turn, i.e. before the next timers
+// phase, so a setImmediate always wins over a setTimeout(fn, 0) scheduled in
+// the same turn - which is Node's ordering (Node clamps the timeout to 1ms
+// so it lands in a later timers phase, while the immediate runs in the check
+// phase of the current turn).
+static void immediate_prepare_callback(uv_prepare_t* prepare) {
+  NodeImmediate* immediate = (NodeImmediate*)prepare->data;
 
   if (immediate->is_cleared) {
     // clearImmediate already stopped the handle and scheduled uv_close;
@@ -96,6 +115,32 @@ static void immediate_check_callback(uv_check_t* check) {
   }
   immediate->is_cleared = true;  // mark consumed to prevent any re-entry
 
+  /*
+   * Run the callback right here in the prepare phase.
+   *
+   * The prepare phase runs before the poll phase of the current loop turn,
+   * i.e. before the next timers phase, so a setImmediate always wins over a
+   * setTimeout(fn, 0) that was scheduled in the same turn - which is Node's
+   * ordering (Node clamps the timeout to 1ms so it lands in a later timers
+   * phase, while the immediate runs in the check phase of the current turn).
+   *
+   * The handle is stopped before running the callback so a re-entrant
+   * clearImmediate() cannot touch a handle that is already consumed.
+   */
+  uv_prepare_stop(prepare);
+  jsrt_immediate_run(immediate);
+}
+
+/*
+ * Run one immediate callback.
+ *
+ * Node semantics: an exception thrown in an immediate callback is an
+ * uncaught exception. Route it through process 'uncaughtException' so
+ * listeners can handle it; otherwise defer the print-and-exit path.
+ * Swallowing it here (the previous behaviour) made the error vanish
+ * completely - no event, no stack trace, zero exit code.
+ */
+static void jsrt_immediate_run(NodeImmediate* immediate) {
   JSContext* ctx = immediate->ctx;
 
   // Run the callback under the snapshot captured at creation
@@ -108,16 +153,30 @@ static void immediate_check_callback(uv_check_t* check) {
   JS_FreeValue(ctx, als_restored);
 
   if (JS_IsException(result)) {
-    JSRT_Debug("setImmediate callback threw an exception");
+    JSValue e = JS_GetException(ctx);
+    bool handled = jsrt_process_emit_uncaught_exception(ctx, e);
+    if (!handled) {
+      JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+      if (jsrt_rt) {
+        JSRT_RuntimeAddExceptionValue(jsrt_rt, e);
+      } else {
+        js_std_dump_error_value(ctx, e);
+        JS_FreeValue(ctx, e);
+      }
+    } else {
+      JS_FreeValue(ctx, e);
+    }
   }
 
   JS_FreeValue(ctx, result);
 
-  // Stop and close the check handle. Free the struct only from the close
-  // callback -- freeing here would be a use-after-free of the libuv handle.
-  uv_check_stop(check);
+  // The immediate has run: release the libuv handle. Free the struct only
+  // from the close callback -- freeing here would be a use-after-free of the
+  // libuv handle.
   remove_immediate(immediate->immediate_id);
-  uv_close((uv_handle_t*)check, immediate_close_callback);
+  if (!uv_is_closing((uv_handle_t*)&immediate->prepare_handle)) {
+    uv_close((uv_handle_t*)&immediate->prepare_handle, immediate_close_callback);
+  }
 }
 
 // setImmediate(callback[, ...args])
@@ -160,19 +219,19 @@ static JSValue js_set_immediate(JSContext* ctx, JSValueConst this_val, int argc,
   JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(rt);
   uv_loop_t* loop = jsrt_rt->uv_loop;
 
-  // Initialize UV check handle
-  uv_check_init(loop, &immediate->check_handle);
-  immediate->check_handle.data = immediate;
+  // Initialize UV prepare handle
+  uv_prepare_init(loop, &immediate->prepare_handle);
+  immediate->prepare_handle.data = immediate;
 
-  // Track the immediate before starting the handle so the check callback
-  // always finds it (and can remove it) even on a synchronous loop turn.
+  // Track the immediate before starting the handle so the callback always
+  // finds it (and can remove it) even on a synchronous loop turn.
   if (add_immediate(immediate) < 0) {
-    uv_close((uv_handle_t*)&immediate->check_handle, immediate_close_callback);
+    uv_close((uv_handle_t*)&immediate->prepare_handle, immediate_close_callback);
     return JS_ThrowOutOfMemory(ctx);
   }
 
-  // Start the check - this will execute in the next loop iteration
-  uv_check_start(&immediate->check_handle, immediate_check_callback);
+  // Start the handle - this will execute in the next loop iteration
+  uv_prepare_start(&immediate->prepare_handle, immediate_prepare_callback);
 
   // Return the immediate ID (as number for simplicity)
   return JS_NewInt64(ctx, immediate->immediate_id);
@@ -197,11 +256,11 @@ static JSValue js_clear_immediate(JSContext* ctx, JSValueConst this_val, int arg
         break;  // already consumed or cleared
       }
       immediate->is_cleared = true;
-      uv_check_stop(&immediate->check_handle);
+      uv_prepare_stop(&immediate->prepare_handle);
       // Remove from tracking now; free the struct + JS refs in the close
       // callback (uv_close is async, the handle memory is still in use).
       remove_immediate(immediate_id);
-      uv_close((uv_handle_t*)&immediate->check_handle, immediate_close_callback);
+      uv_close((uv_handle_t*)&immediate->prepare_handle, immediate_close_callback);
       break;
     }
   }
@@ -378,7 +437,10 @@ void JSRT_AddNodeTimerGlobals(JSContext* ctx) {
 JSValue JSRT_InitNodeTimers(JSContext* ctx) {
   JSValue timers = JS_NewObject(ctx);
 
-  // Immediate timers
+  // Immediate timers.
+  // Use the very same function objects that are registered as globals so that
+  // require('timers').clearImmediate() can cancel a global setImmediate()
+  // (they used to be two separate implementations with separate id spaces).
   JS_SetPropertyStr(ctx, timers, "setImmediate", JS_NewCFunction(ctx, js_set_immediate, "setImmediate", 1));
   JS_SetPropertyStr(ctx, timers, "clearImmediate", JS_NewCFunction(ctx, js_clear_immediate, "clearImmediate", 1));
 

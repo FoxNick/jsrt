@@ -38,10 +38,19 @@ JSValue jsrt_load_json_module(JSContext* ctx, JSRT_ModuleLoader* loader, const c
 
   if (JS_IsException(json_obj)) {
     MODULE_DEBUG_ERROR("Failed to parse JSON file: %s", resolved_path);
-    // Get the exception for better error message
-    JSValue exception = JS_GetException(ctx);
-    JS_FreeValue(ctx, json_obj);
-    return exception;
+    /*
+     * Propagate the parse error.
+     *
+     * JS_GetException() *takes* the pending exception out of the context, so
+     * returning it here handed the SyntaxError back as if it were the module's
+     * exports: require() resolved with an Error object instead of throwing,
+     * and the bogus value was then cached, so every later require() of the
+     * same file returned the same non-throwing "exports".
+     *
+     * JS_ParseJSON leaves the exception pending in the context, so simply
+     * returning JS_EXCEPTION propagates it to the caller.
+     */
+    return JS_EXCEPTION;
   }
 
   MODULE_DEBUG_LOADER("JSON parsed successfully");

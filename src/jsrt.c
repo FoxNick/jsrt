@@ -432,6 +432,11 @@ int JSRT_CmdRunFile(const char* filename, bool compact_node, bool compile_cache_
   JSRT_Dbg("runtime run...");
   JSRT_RuntimeRun(rt);
   JSRT_Dbg("runtime run done");
+  /* Propagate process.exitCode to the OS exit status (Node behaviour). */
+  if (ret == 0) {
+    int code = JSRT_RuntimeGetExitCode(rt);
+    if (code != 0) ret = code;
+  }
 
 end:
   if (used_runtime_eval) {
@@ -519,6 +524,11 @@ int JSRT_CmdRunStdin(bool compact_node, bool compile_cache_allowed, bool module_
   }
 
   JSRT_RuntimeRun(rt);
+  /* Propagate process.exitCode to the OS exit status (Node behaviour). */
+  if (ret == 0) {
+    int code = JSRT_RuntimeGetExitCode(rt);
+    if (code != 0) ret = code;
+  }
 
 end:
   if (code)
@@ -557,6 +567,11 @@ int JSRT_CmdRunEval(const char* code, int argc, char** argv) {
   }
 
   JSRT_RuntimeRun(rt);
+  /* Propagate process.exitCode to the OS exit status (Node behaviour). */
+  if (ret == 0) {
+    int code = JSRT_RuntimeGetExitCode(rt);
+    if (code != 0) ret = code;
+  }
 
 end:
   JSRT_EvalResultFree(&res2);
@@ -695,6 +710,11 @@ int JSRT_CmdRunEmbeddedBytecode(const char* executable_path, int argc, char** ar
   JS_FreeValue(rt->ctx, result);
 
   JSRT_RuntimeRun(rt);
+  /* Propagate process.exitCode to the OS exit status (Node behaviour). */
+  if (ret == 0) {
+    int code = JSRT_RuntimeGetExitCode(rt);
+    if (code != 0) ret = code;
+  }
 
 end:
   if (res.error) {

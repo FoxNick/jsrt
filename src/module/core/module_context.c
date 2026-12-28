@@ -32,6 +32,8 @@ JSRT_ModuleLoader* jsrt_module_loader_create(JSContext* ctx) {
   // Initialize structure
   memset(loader, 0, sizeof(JSRT_ModuleLoader));
   loader->ctx = ctx;
+  // memset(0) is not necessarily JS_UNDEFINED, so set it explicitly.
+  loader->require_cache_obj = JS_UNDEFINED;
 
   // Create cache (will be implemented in Task 1.2)
   loader->cache = jsrt_module_cache_create(ctx, 1000);  // Default capacity: 1000
@@ -97,6 +99,12 @@ void jsrt_module_loader_free(JSRT_ModuleLoader* loader) {
   if (loader->cache) {
     jsrt_module_cache_free(loader->cache);
     loader->cache = NULL;
+  }
+
+  // Release the shared require.cache object
+  if (ctx && !JS_IsUndefined(loader->require_cache_obj)) {
+    JS_FreeValue(ctx, loader->require_cache_obj);
+    loader->require_cache_obj = JS_UNDEFINED;
   }
 
   // Free resolver (Phase 2)

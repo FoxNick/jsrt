@@ -126,21 +126,31 @@ static int parse_url_components(JSContext* ctx, const char* url_str, char** host
     *port = 80;
   }
 
-  // Extract host and optional port
+  // Extract host and optional port. Authority may be an IPv6 literal in
+  // brackets ([::1]:8080); only a ':' after ']' is a port separator.
   const char* path_start = strchr(p, '/');
-  const char* port_start = strchr(p, ':');
+  const char* authority_end = path_start ? path_start : p + strlen(p);
+  const char* port_search_start = p;
+  if (port_search_start < authority_end && *port_search_start == '[') {
+    const char* bracket_end = memchr(port_search_start + 1, ']', (size_t)(authority_end - port_search_start - 1));
+    if (bracket_end) {
+      port_search_start = bracket_end + 1;
+    }
+  }
+  const char* port_start = NULL;
+  if (port_search_start < authority_end) {
+    port_start = memchr(port_search_start, ':', (size_t)(authority_end - port_search_start));
+  }
 
   // Determine host length
   size_t host_len;
-  if (port_start && (!path_start || port_start < path_start)) {
+  if (port_start && port_start < authority_end) {
     // Port specified
     host_len = port_start - p;
     port_start++;  // Skip ':'
     *port = atoi(port_start);
-  } else if (path_start) {
-    host_len = path_start - p;
   } else {
-    host_len = strlen(p);
+    host_len = (size_t)(authority_end - p);
   }
 
   *host = malloc(host_len + 1);

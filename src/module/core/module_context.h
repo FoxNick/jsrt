@@ -49,6 +49,15 @@ typedef struct JSRT_ModuleLoader {
 
   JSRT_ModuleRequestType current_request_type;
 
+  /*
+   * The shared require.cache object (per loader / per runtime).
+   *
+   * Node exposes the loaded-module map on every require function and all of
+   * them share one object. Held here so that every require function created
+   * for this loader gets the same one.
+   */
+  JSValue require_cache_obj;
+
   // Configuration
   int enable_cache;         // Whether caching is enabled (default: 1)
   int enable_http_imports;  // Whether HTTP(S) imports are allowed (default: 0)

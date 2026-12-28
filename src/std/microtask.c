@@ -7,19 +7,22 @@
 #include "../util/debug.h"
 
 // Microtask callback wrapper function
+//
+// The callback is passed as the first argument. JS_EnqueueJob internally
+// js_dup()s the arguments, and JS_ExecutePendingJob calls JS_FreeValue() on
+// each argv[i] after execution, so argv[0] must never be freed here.
+//
+// The call result is returned verbatim. When the callback throws, QuickJS
+// keeps the pending exception in the context and JS_ExecutePendingJob()
+// returns -1, which lets JSRT_RuntimeRunTicket() route the error through
+// process 'uncaughtException' (Node semantics).
+//
+// Swallowing the exception here (the previous behaviour) made a throwing
+// queueMicrotask callback completely silent: no uncaughtException event, no
+// stack trace, and a zero exit code.
 static JSValue microtask_job_func(JSContext* ctx, int argc, JSValueConst* argv) {
-  // 回调作为第一个参数传入。JS_EnqueueJob 内部已 js_dup 参数，且
-  // JS_ExecutePendingJob 在执行后会对每个 argv[i] 调用 JS_FreeValue，
-  // 因此这里绝不能再 Free argv[0]（否则 double-free）。
   if (argc > 0 && JS_IsFunction(ctx, argv[0])) {
-    JSValue result = JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
-    if (JS_IsException(result)) {
-      // 消费异常，避免未处理的 rejection 状态泄漏（microtask 不应向外抛）
-      JSValue exc = JS_GetException(ctx);
-      JS_FreeValue(ctx, exc);
-      JSRT_Debug("Microtask threw an exception");
-    }
-    JS_FreeValue(ctx, result);
+    return JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
   }
   return JS_UNDEFINED;
 }

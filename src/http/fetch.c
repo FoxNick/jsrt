@@ -425,10 +425,13 @@ static JSValue fetch_make_abort_error(JSContext* ctx, JSValueConst signal) {
  * Returns a newly referenced JSValue; ownership transfers to the caller,
  * which hands it to fetch_settle_reject (the helper frees it).
  */
-static JSValue fetch_make_network_error(JSContext* ctx, const char* detail) {
+static JSValue fetch_make_network_error(JSContext* ctx, const char* detail, const char* code) {
   JSValue error = JS_NewTypeError(ctx, "fetch failed");
   JSValue cause = JS_NewError(ctx);
   JS_SetPropertyStr(ctx, cause, "message", JS_NewString(ctx, detail ? detail : "network error"));
+  if (code) {
+    JS_SetPropertyStr(ctx, cause, "code", JS_NewString(ctx, code));
+  }
   JS_SetPropertyStr(ctx, error, "cause", cause);
   return error;
 }
@@ -712,17 +715,17 @@ static void on_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
             fetch_settle_resolve(ctx, response_obj);
           }
         } else {
-          JSValue error = fetch_make_network_error(ctx->rt->ctx, "Incomplete HTTP response");
+          JSValue error = fetch_make_network_error(ctx->rt->ctx, "Incomplete HTTP response", "ECONNRESET");
           fetch_settle_reject(ctx, error);
         }
       } else {
-        JSValue error = fetch_make_network_error(ctx->rt->ctx, "No HTTP response received");
+        JSValue error = fetch_make_network_error(ctx->rt->ctx, "No HTTP response received", "ECONNRESET");
         fetch_settle_reject(ctx, error);
       }
     } else {
       char error_msg[256];
       snprintf(error_msg, sizeof(error_msg), "Read error: %s", uv_strerror(nread));
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(nread));
       fetch_settle_reject(ctx, error);
     }
 
@@ -736,7 +739,7 @@ static void on_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
     jsrt_http_error_t result = jsrt_http_parser_execute(ctx->parser, buf->base, nread);
 
     if (result != JSRT_HTTP_OK && result != JSRT_HTTP_ERROR_INCOMPLETE) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "HTTP parsing error");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "HTTP parsing error", "ECONNRESET");
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
     } else if (ctx->parser->current_message && ctx->parser->current_message->complete) {
@@ -767,7 +770,7 @@ static void on_write(uv_write_t* req, int status) {
     if (ctx && ctx->rt && ctx->rt->ctx) {
       char error_msg[256];
       snprintf(error_msg, sizeof(error_msg), "Write failed: %s", uv_strerror(status));
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(status));
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
     }
@@ -992,7 +995,7 @@ static void https_done_cb(uv_work_t* req, int status) {
   } else {
     JSValue error = fetch_make_network_error(
         ctx->rt->ctx,
-        ctx->work_read_total > 0 ? "SSL HTTP parsing error" : "SSL read failed or timeout");
+        ctx->work_read_total > 0 ? "SSL HTTP parsing error" : "SSL read failed or timeout", ctx->work_read_total > 0 ? "ECONNRESET" : "ETIMEDOUT");
     fetch_settle_reject(ctx, error);
   }
 
@@ -1011,7 +1014,7 @@ static void on_connect(uv_connect_t* req, int status) {
   if (status != 0) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "Connection failed: %s", uv_strerror(status));
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(status));
     fetch_settle_reject(ctx, error);
     fetch_context_safe_close(ctx);
     return;
@@ -1022,7 +1025,7 @@ static void on_connect(uv_connect_t* req, int status) {
     // Initialize SSL global functions (loads BoringSSL dynamically).
     // Done on the main thread because dlopen may not be thread-safe.
     if (!jsrt_ssl_global_init()) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "SSL/TLS functions not available");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "SSL/TLS functions not available", NULL);
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
       return;
@@ -1031,7 +1034,7 @@ static void on_connect(uv_connect_t* req, int status) {
     // Create SSL client on the main thread (SSL_CTX is shared & mutex-guarded)
     ctx->ssl_client = jsrt_ssl_client_new();
     if (!ctx->ssl_client) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to create SSL client");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to create SSL client", NULL);
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
       return;
@@ -1041,13 +1044,13 @@ static void on_connect(uv_connect_t* req, int status) {
     int fd;
     int ret_fd = uv_fileno((uv_handle_t*)&ctx->tcp_handle, (uv_os_fd_t*)&fd);
     if (ret_fd != 0) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to get socket descriptor");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to get socket descriptor", NULL);
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
       return;
     }
     if (jsrt_ssl_client_setup(ctx->ssl_client, fd, ctx->host) != 0) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to setup SSL client");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to setup SSL client", NULL);
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
       return;
@@ -1057,7 +1060,7 @@ static void on_connect(uv_connect_t* req, int status) {
     ctx->request_buffer =
         build_http_request(ctx->method, ctx->path, ctx->host, ctx->port, ctx->body, ctx->body_len, ctx->headers);
     if (!ctx->request_buffer) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to build HTTP request");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to build HTTP request", NULL);
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
       return;
@@ -1073,7 +1076,7 @@ static void on_connect(uv_connect_t* req, int status) {
     ctx->work_started = 1;
     int qr = uv_queue_work(ctx->rt->uv_loop, &ctx->work_req, https_work_cb, https_done_cb);
     if (qr != 0) {
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to queue HTTPS work");
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to queue HTTPS work", NULL);
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
     }
@@ -1087,7 +1090,7 @@ static void on_connect(uv_connect_t* req, int status) {
   if (ret != 0) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "Read start failed: %s", uv_strerror(ret));
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(ret));
     fetch_settle_reject(ctx, error);
     fetch_context_safe_close(ctx);
     return;
@@ -1096,7 +1099,7 @@ static void on_connect(uv_connect_t* req, int status) {
   ctx->request_buffer =
       build_http_request(ctx->method, ctx->path, ctx->host, ctx->port, ctx->body, ctx->body_len, ctx->headers);
   if (!ctx->request_buffer) {
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to build HTTP request");
+    JSValue error = fetch_make_network_error(ctx->rt->ctx, "Failed to build HTTP request", NULL);
     fetch_settle_reject(ctx, error);
     fetch_context_safe_close(ctx);
     return;
@@ -1109,7 +1112,7 @@ static void on_connect(uv_connect_t* req, int status) {
   if (ret != 0) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "Write failed: %s", uv_strerror(ret));
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(ret));
     fetch_settle_reject(ctx, error);
     fetch_context_safe_close(ctx);
   }
@@ -1150,7 +1153,7 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
     } else {
       char error_msg[256];
       snprintf(error_msg, sizeof(error_msg), "DNS resolution failed: %s", uv_strerror(status));
-      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+      JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, "ENOTFOUND");
       fetch_settle_reject(ctx, error);
       fetch_context_safe_close(ctx);
       if (res)
@@ -1163,7 +1166,7 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
   if (ret != 0) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "TCP initialization failed: %s", uv_strerror(ret));
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(ret));
     fetch_settle_reject(ctx, error);
     fetch_context_safe_close(ctx);
     if (res)
@@ -1196,7 +1199,7 @@ static void on_resolve(uv_getaddrinfo_t* req, int status, struct addrinfo* res) 
   if (ret != 0) {
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "TCP connect failed: %s", uv_strerror(ret));
-    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg);
+    JSValue error = fetch_make_network_error(ctx->rt->ctx, error_msg, uv_err_name(ret));
     fetch_settle_reject(ctx, error);
     fetch_context_safe_close(ctx);
   }
@@ -2682,7 +2685,7 @@ static void fetch_start_internal(JSContext* ctx, const char* url, const char* me
         }
         char error_msg[256];
         snprintf(error_msg, sizeof(error_msg), "TCP connect failed: %s", uv_strerror(cret));
-        JSValue error = fetch_make_network_error(ctx, error_msg);
+        JSValue error = fetch_make_network_error(ctx, error_msg, uv_err_name(cret));
         fetch_settle_reject(fetch_ctx, error);
         fetch_context_safe_close(fetch_ctx);
         return;
@@ -2698,7 +2701,7 @@ static void fetch_start_internal(JSContext* ctx, const char* url, const char* me
     fetch_ctx->dns_pending = 0;  /* uv_getaddrinfo failed synchronously; no callback will fire */
     char error_msg[256];
     snprintf(error_msg, sizeof(error_msg), "DNS resolution start failed: %s", uv_strerror(ret));
-    JSValue error = fetch_make_network_error(ctx, error_msg);
+    JSValue error = fetch_make_network_error(ctx, error_msg, uv_err_name(ret));
     fetch_settle_reject(fetch_ctx, error);
     fetch_context_safe_close(fetch_ctx);
   }

@@ -18,6 +18,61 @@
 #include "../util/module_debug.h"
 #include "../util/module_errors.h"
 
+/*
+ * Per-loader cache of already-evaluated ES modules.
+ *
+ * Without it every require()/import of the same file re-compiled and
+ * re-evaluated the module: the module body ran again on each load, and two
+ * loads of the same file produced two different namespaces (so live bindings
+ * were broken as well).
+ *
+ * Keyed by the resolved absolute path. The JSModuleDef* is owned by
+ * QuickJS's module table and stays valid for the runtime's lifetime.
+ */
+typedef struct JSRT_EsmModuleEntry {
+  char* path;
+  JSModuleDef* module;
+  /* The CommonJS-interop wrapper handed to require() callers. Kept so that
+   * two requires of the same file return the very same object. */
+  JSValue wrapper;
+  struct JSRT_EsmModuleEntry* next;
+} JSRT_EsmModuleEntry;
+
+static JSRT_EsmModuleEntry* jsrt_esm_modules = NULL;
+
+static JSRT_EsmModuleEntry* jsrt_esm_module_find(const char* path) {
+  for (JSRT_EsmModuleEntry* e = jsrt_esm_modules; e; e = e->next) {
+    if (strcmp(e->path, path) == 0) {
+      return e;
+    }
+  }
+  return NULL;
+}
+
+static JSModuleDef* jsrt_esm_module_lookup(const char* path) {
+  JSRT_EsmModuleEntry* e = jsrt_esm_module_find(path);
+  return e ? e->module : NULL;
+}
+
+static void jsrt_esm_module_store(const char* path, JSModuleDef* module) {
+  if (jsrt_esm_module_find(path)) {
+    return;
+  }
+  JSRT_EsmModuleEntry* e = (JSRT_EsmModuleEntry*)malloc(sizeof(JSRT_EsmModuleEntry));
+  if (!e) {
+    return;
+  }
+  e->path = strdup(path);
+  if (!e->path) {
+    free(e);
+    return;
+  }
+  e->module = module;
+  e->wrapper = JS_UNDEFINED;
+  e->next = jsrt_esm_modules;
+  jsrt_esm_modules = e;
+}
+
 #ifdef _WIN32
 #include <direct.h>  // For _getcwd
 #include <windows.h>
@@ -160,8 +215,12 @@ JSValue jsrt_create_import_meta_resolve(JSContext* ctx, JSRT_ModuleLoader* loade
     return JS_EXCEPTION;
   }
 
-  // Create function with data
+  // Create function with data.
+  // JS_NewCFunctionData duplicates every data[i], so the caller's
+  // references have to be released afterwards.
   JSValue resolve_func = JS_NewCFunctionData(ctx, js_import_meta_resolve, 1, 0, 2, func_data);
+  JS_FreeValue(ctx, func_data[0]);
+  JS_FreeValue(ctx, func_data[1]);
 
   return resolve_func;
 }
@@ -193,14 +252,21 @@ int jsrt_setup_import_meta(JSContext* ctx, JSModuleDef* module, JSRT_ModuleLoade
   JS_SetPropertyStr(ctx, meta_obj, "url", JS_NewString(ctx, url));
   free(url);
 
-  // TODO: Set import.meta.resolve function
-  // Temporarily skip this to avoid potential issues with function data conversion
-  // JSValue resolve_func = jsrt_create_import_meta_resolve(ctx, loader, resolved_path);
-  // if (JS_IsException(resolve_func)) {
-  //   JS_FreeValue(ctx, meta_obj);
-  //   return -1;
-  // }
-  // JS_SetPropertyStr(ctx, meta_obj, "resolve", resolve_func);
+  /*
+   * import.meta.resolve(specifier)
+   *
+   * The function was implemented but never installed (it was commented out
+   * "to avoid potential issues with function data conversion"), so
+   * import.meta.resolve was undefined in every ES module.
+   */
+  {
+    JSValue resolve_func = jsrt_create_import_meta_resolve(ctx, loader, resolved_path);
+    if (JS_IsException(resolve_func)) {
+      JS_FreeValue(ctx, meta_obj);
+      return -1;
+    }
+    JS_SetPropertyStr(ctx, meta_obj, "resolve", resolve_func);
+  }
 
   JS_FreeValue(ctx, meta_obj);
 
@@ -583,6 +649,18 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
 
   MODULE_DEBUG_LOADER("=== Loading ES module: %s ===", resolved_path);
 
+  /*
+   * Already evaluated? Return the cached module definition so the file is
+   * not compiled and evaluated a second time.
+   */
+  {
+    JSModuleDef* cached = jsrt_esm_module_lookup(resolved_path);
+    if (cached) {
+      MODULE_DEBUG_LOADER("ES module cache HIT: %s", resolved_path);
+      return cached;
+    }
+  }
+
   // Check compile cache before loading content
   JSRT_Runtime* runtime = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
   JSRT_CompileCacheConfig* compile_cache = runtime ? runtime->compile_cache : NULL;
@@ -888,12 +966,35 @@ JSModuleDef* jsrt_load_esm_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
     MODULE_DEBUG_LOADER("Successfully loaded ES module: %s", resolved_path);
   }
 
+  if (module) {
+    jsrt_esm_module_store(resolved_path, module);
+  }
   return module;
 }
 
 /**
  * Get exports from ES module with CommonJS interoperability wrapper
  */
+JSValue jsrt_get_esm_exports_cached(JSContext* ctx, JSModuleDef* module, const char* resolved_path) {
+  if (!ctx || !module || !resolved_path) {
+    return JS_EXCEPTION;
+  }
+
+  JSRT_EsmModuleEntry* entry = jsrt_esm_module_find(resolved_path);
+  if (entry && !JS_IsUndefined(entry->wrapper)) {
+    return JS_DupValue(ctx, entry->wrapper);
+  }
+
+  JSValue wrapper = jsrt_get_esm_exports(ctx, module);
+  if (JS_IsException(wrapper)) {
+    return wrapper;
+  }
+  if (entry) {
+    entry->wrapper = JS_DupValue(ctx, wrapper);
+  }
+  return wrapper;
+}
+
 JSValue jsrt_get_esm_exports(JSContext* ctx, JSModuleDef* module) {
   if (!ctx || !module) {
     return JS_EXCEPTION;
@@ -907,7 +1008,22 @@ JSValue jsrt_get_esm_exports(JSContext* ctx, JSModuleDef* module) {
     return JS_EXCEPTION;
   }
 
-  JSValue exports_wrapper = JS_NewObject(ctx);
+  /*
+   * The namespace object *is* the live view of the module's exports: reading
+   * `ns.n` evaluates the module's variable at that moment.
+   *
+   * Copying the properties into a plain object (the previous behaviour)
+   * froze the values, so `m.inc(); m.n` still showed the old number, and
+   * every load produced a different object identity.
+   *
+   * A module namespace is an exotic object that cannot carry the extra
+   * "default" convenience property the CommonJS interop wants, so the
+   * wrapper is created *with the namespace as its prototype*: reads of the
+   * exported names go through the prototype chain and stay live, while the
+   * wrapper itself can hold "default" and the named exports of a default
+   * object.
+   */
+  JSValue exports_wrapper = JS_NewObjectProto(ctx, ns);
   if (JS_IsException(exports_wrapper)) {
     JS_FreeValue(ctx, ns);
     return JS_EXCEPTION;
@@ -922,21 +1038,12 @@ JSValue jsrt_get_esm_exports(JSContext* ctx, JSModuleDef* module) {
     goto fail;
   }
 
-  for (uint32_t i = 0; i < prop_count; i++) {
-    JSValue prop_value = JS_GetProperty(ctx, ns, props[i].atom);
-    if (JS_IsException(prop_value)) {
-      goto fail;
-    }
-
-    if (!JS_IsUndefined(prop_value)) {
-      if (JS_SetProperty(ctx, exports_wrapper, props[i].atom, JS_DupValue(ctx, prop_value)) < 0) {
-        JS_FreeValue(ctx, prop_value);
-        goto fail;
-      }
-    }
-
-    JS_FreeValue(ctx, prop_value);
-  }
+  /*
+   * The named exports are reachable through the prototype (the namespace),
+   * which keeps them live. They are deliberately NOT copied onto the
+   * wrapper: a copy would freeze the value at load time and break the
+   * live-binding semantics.
+   */
 
   for (uint32_t i = 0; i < prop_count; i++) {
     JS_FreeAtom(ctx, props[i].atom);

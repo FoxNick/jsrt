@@ -95,7 +95,14 @@ JSValue jsrt_load_module(JSRT_ModuleLoader* loader, const char* specifier, const
   JSRT_ResolvedPath* resolved = jsrt_resolve_path(loader->ctx, specifier, base_path, is_esm_request);
   if (!resolved) {
     loader->loads_failed++;
-    return jsrt_module_throw_error(loader->ctx, JSRT_MODULE_NOT_FOUND, "Cannot find module '%s'", specifier);
+    /* Node reports this with a string code and a "Cannot find module"
+     * message; keep that shape so application code checking
+     * err.code === 'MODULE_NOT_FOUND' keeps working. */
+    {
+      char buf[1024];
+      snprintf(buf, sizeof(buf), "Cannot find module '%s'", specifier);
+      return jsrt_module_throw_node_error(loader->ctx, "MODULE_NOT_FOUND", buf);
+    }
   }
 
   MODULE_DEBUG_LOADER("Resolved to: %s (protocol: %s)", resolved->resolved_path,
@@ -128,8 +135,10 @@ JSValue jsrt_load_module(JSRT_ModuleLoader* loader, const char* specifier, const
 
   // Step 3: Check cache with resolved path
   if (loader->enable_cache && loader->cache) {
-    JSValue cached = jsrt_module_cache_get(loader->cache, resolved->resolved_path);
-    if (!JS_IsUndefined(cached)) {
+    /* The presence of the entry decides the hit, not the value: a module
+     * with `module.exports = undefined` is cached with an undefined value. */
+    if (jsrt_module_cache_has(loader->cache, resolved->resolved_path)) {
+      JSValue cached = jsrt_module_cache_get(loader->cache, resolved->resolved_path);
       MODULE_DEBUG_LOADER("Cache HIT for: %s", resolved->resolved_path);
       loader->cache_hits++;
       loader->loads_success++;
@@ -166,7 +175,7 @@ JSValue jsrt_load_module(JSRT_ModuleLoader* loader, const char* specifier, const
             jsrt_load_esm_module(loader->ctx, loader, resolved->resolved_path, specifier, true);
         if (esm_module) {
           // Get exports from the module
-          result = jsrt_get_esm_exports(loader->ctx, esm_module);
+          result = jsrt_get_esm_exports_cached(loader->ctx, esm_module, resolved->resolved_path);
         } else {
           result = JS_EXCEPTION;
         }

@@ -33,6 +33,12 @@ typedef struct {
   size_t exception_values_length;
   size_t exception_values_capacity;
 
+  /*
+   * Exit code of the process. Set when the 'exit' event is emitted, so the
+   * CLI can propagate process.exitCode to the OS exit status (Node does).
+   */
+  int exit_code;
+
   uv_loop_t* uv_loop;
   // process.ref()/unref() keep-alive handle, per-runtime (was a global singleton
   // idle handle that busy-spun the loop and broke multi-runtime/worker safety).
@@ -87,6 +93,9 @@ typedef struct {
 JSRT_Runtime* JSRT_RuntimeNew();
 
 void JSRT_RuntimeFree(JSRT_Runtime* rt);
+
+/* Exit code reported by the 'exit' event (0 when never set). */
+int JSRT_RuntimeGetExitCode(JSRT_Runtime* rt);
 
 typedef struct {
   JSRT_Runtime* rt;

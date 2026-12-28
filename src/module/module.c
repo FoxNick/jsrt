@@ -1094,6 +1094,27 @@ JSModuleDef* JSRT_StdModuleLoader(JSContext* ctx, const char* module_name, void*
 
     JS_SetPropertyStr(ctx, meta_obj, "url", JS_NewString(ctx, url));
     free(url);
+
+    /*
+     * import.meta.resolve(specifier)
+     *
+     * The standard ESM surface includes it; only import.meta.url was
+     * provided here, so import.meta.resolve was undefined in every module
+     * loaded through this path (which is the one the CLI entry point uses).
+     */
+    {
+      JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
+      JSRT_ModuleLoader* loader = rt ? rt->module_loader : NULL;
+      if (loader) {
+        JSValue resolve_func = jsrt_create_import_meta_resolve(ctx, loader, module_name);
+        if (!JS_IsException(resolve_func)) {
+          JS_SetPropertyStr(ctx, meta_obj, "resolve", resolve_func);
+        } else {
+          JS_FreeValue(ctx, resolve_func);
+        }
+      }
+    }
+
     JS_FreeValue(ctx, meta_obj);
   }
 

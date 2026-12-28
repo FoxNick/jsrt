@@ -7,6 +7,7 @@
 
 // Forward declaration from quickjs-libc
 void js_std_dump_error(JSContext* ctx);
+void js_std_dump_error_value(JSContext* ctx, JSValueConst exc);
 
 /* Reentrant-cleanup guard: process.exit() emitted from inside an exit listener
  * (or a uv signal callback firing during emit) can call jsrt_process_cleanup_events()
@@ -303,9 +304,13 @@ bool jsrt_process_emit_uncaught_exception(JSContext* ctx, JSValue error) {
   bool handled = emit_event(ctx, "uncaughtException", 1, &error);
 
   if (!handled) {
-    // Default behavior: print stack trace
+    // Default behavior: print stack trace.
+    // `error` is the already-retrieved exception value; the engine's
+    // exception slot is empty at this point, so print the value directly
+    // instead of js_std_dump_error(ctx) (which would re-read the slot and
+    // print "[uninitialized]").
     fprintf(stderr, "Uncaught exception:\n");
-    js_std_dump_error(ctx);
+    js_std_dump_error_value(ctx, error);
   }
 
   return handled;

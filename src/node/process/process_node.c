@@ -103,7 +103,9 @@ void jsrt_process_execute_next_tick(JSContext* ctx) {
     // Node semantics: a throw in process.nextTick is an uncaught exception.
     JSValue e = JS_GetException(ctx);
     bool handled = jsrt_process_emit_uncaught_exception(ctx, e);
-    if (!handled) js_std_dump_error(ctx);
+    /* 异常已被 JS_GetException 取走，必须用 value 变体打印，
+     * 否则 js_std_dump_error(ctx) 会二次取值得到 "[uninitialized]" 占位值。 */
+    if (!handled) js_std_dump_error_value(ctx, e);
     JS_FreeValue(ctx, e);
   }
   JS_FreeValue(ctx, result);

@@ -20,6 +20,9 @@
 #include "module/protocols/file_handler.h"
 #include "module/protocols/data_handler.h"
 #include "module/protocols/protocol_registry.h"
+#include "node/process/process_node.h"
+#include "node/node_modules.h"
+#include "module/loaders/esm_loader.h"
 #include "node/module/compile_cache.h"
 #include "node/module/error_stack.h"
 #include "node/module/hooks.h"
@@ -752,9 +755,48 @@ JSRT_EvalResult JSRT_RuntimeEval(JSRT_Runtime* rt, const char* filename, const c
         snprintf(url, strlen(abs_path) + 8, "file://%s", abs_path);
         JS_SetPropertyStr(rt->ctx, meta_obj, "url", JS_NewString(rt->ctx, url));
         free(url);
-        free(abs_path);
       }
+
+      /*
+       * import.meta.resolve(specifier)
+       *
+       * The standard ESM surface includes it. Only import.meta.url was
+       * provided here, so import.meta.resolve was undefined in the entry
+       * module (the path the CLI and the runtime evaluator take).
+       */
+      {
+        JSRT_ModuleLoader* loader = rt->module_loader;
+        if (loader) {
+          /*
+           * The base for relative specifiers has to be the module's own
+           * directory, so an absolute path is required here: a relative
+           * filename would resolve "./x" against the current directory
+           * instead of against the module.
+           */
+          char* base = abs_path ? strdup(abs_path) : NULL;
+          if (!base) {
+            char cwd[4096];
+            if (getcwd(cwd, sizeof(cwd))) {
+              base = malloc(strlen(cwd) + strlen(filename) + 2);
+              if (base) {
+                snprintf(base, strlen(cwd) + strlen(filename) + 2, "%s/%s", cwd, filename);
+              }
+            }
+          }
+          if (base) {
+            JSValue resolve_func = jsrt_create_import_meta_resolve(rt->ctx, loader, base);
+            if (!JS_IsException(resolve_func)) {
+              JS_SetPropertyStr(rt->ctx, meta_obj, "resolve", resolve_func);
+            } else {
+              JS_FreeValue(rt->ctx, resolve_func);
+            }
+            free(base);
+          }
+        }
+      }
+
       JS_FreeValue(rt->ctx, meta_obj);
+      free(abs_path);
     }
 
     // Evaluate the compiled module
@@ -904,7 +946,30 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
     // No more work to do
     break;
   }
+
+  /*
+   * The event loop drained normally: emit 'exit' with the process exit code.
+   *
+   * Node always emits 'exit' when the process terminates, whatever the
+   * reason. jsrt only emitted it from process.exit() (an explicit call),
+   * so a script that simply ran to completion never saw its 'exit'
+   * listeners run - which breaks cleanup code, flushing and exit-code
+   * bookkeeping.
+   *
+   * The event is emitted here, at the end of JSRT_RuntimeRun(), so every
+   * entry point (file, stdin, eval, REPL) gets it.
+   */
+  {
+    int exit_code = jsrt_process_get_exit_code_internal(rt->ctx);
+    jsrt_process_emit_exit(rt->ctx, exit_code);
+    rt->exit_code = exit_code;
+  }
+
   return true;
+}
+
+int JSRT_RuntimeGetExitCode(JSRT_Runtime* rt) {
+  return rt ? rt->exit_code : 0;
 }
 
 bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
@@ -934,9 +999,9 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
     // default print-and-abort path.
     bool handled = jsrt_process_emit_uncaught_exception(err_ctx, e);
     if (!handled) {
-      char* s = JSRT_RuntimeGetExceptionString(rt, e);
-      fprintf(stderr, "%s\n", s);
-      free(s);
+      /* 异常已由 JS_GetException 取走，直接打印该值，
+       * 不能走会二次取值的路径。 */
+      js_std_dump_error_value(err_ctx, e);
     }
     JS_FreeValue(err_ctx, e);
     return false;

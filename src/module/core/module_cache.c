@@ -158,10 +158,14 @@ int jsrt_module_cache_put(JSRT_ModuleCache* cache, const char* key, JSValue expo
     return -1;
   }
 
-  if (JS_IsUndefined(exports)) {
-    MODULE_DEBUG_ERROR("Cannot cache undefined exports for: %s", key);
-    return -1;
-  }
+  /*
+   * `module.exports = undefined` is legal CommonJS, so an undefined export
+   * has to be cacheable. Otherwise such a module was re-evaluated on every
+   * require() and its side effects ran again.
+   *
+   * A cache *miss* is still distinguishable from a cached undefined value:
+   * jsrt_module_cache_has() reports the presence of the entry.
+   */
 
   MODULE_DEBUG_CACHE("Cache put: %s", key);
 

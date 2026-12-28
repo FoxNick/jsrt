@@ -187,9 +187,23 @@ static internal_url_t* parse_url_internal(const char* url) {
   if (fragment_start && fragment_start < authority_end)
     authority_end = fragment_start;
 
-  // Extract host and port
+  // Extract host and port. An IPv6 literal is enclosed in [...]; its colons
+  // are part of the address, so only a ':' after ']' separates the port.
   const char* host_start = authority_start;
-  const char* port_start = strchr(host_start, ':');
+  const char* port_search_start = host_start;
+  if (port_search_start < authority_end && *port_search_start == '[') {
+    const char* bracket_end = memchr(port_search_start + 1, ']', (size_t)(authority_end - port_search_start - 1));
+    if (bracket_end) {
+      port_search_start = bracket_end + 1;
+    }
+  }
+  const char* port_start = NULL;
+  if (port_search_start < authority_end) {
+    const char* found = memchr(port_search_start, ':', (size_t)(authority_end - port_search_start));
+    if (found) {
+      port_start = found;
+    }
+  }
 
   if (port_start && port_start < authority_end) {
     // Extract hostname

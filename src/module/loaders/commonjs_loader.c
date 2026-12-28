@@ -29,6 +29,9 @@ JSRT_ReadFileResult jsrt_hook_result_to_file_result(JSRTHookLoadResult* hook_res
 #include "../util/module_debug.h"
 #include "../util/module_errors.h"
 
+/* The shared require.cache object for this loader (defined below). */
+static JSValue jsrt_commonjs_require_cache(JSContext* ctx, JSRT_ModuleLoader* loader);
+
 // Loading stack for circular dependency detection
 #define MAX_LOADING_DEPTH 100
 
@@ -295,13 +298,18 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
 
   MODULE_DEBUG_LOADER("=== Loading CommonJS module: %s ===", resolved_path);
 
-  // Check cache first
-  if (loader->enable_cache && loader->cache) {
+  /*
+   * Check cache first.
+   *
+   * The presence of the entry decides the hit, not the value: a module with
+   * `module.exports = undefined` is cached with an undefined value, and
+   * testing the value would make it look like a miss - so the module body
+   * ran again on every require().
+   */
+  if (loader->enable_cache && loader->cache && jsrt_module_cache_has(loader->cache, resolved_path)) {
     JSValue cached = jsrt_module_cache_get(loader->cache, resolved_path);
-    if (!JS_IsUndefined(cached)) {
-      MODULE_DEBUG_LOADER("Cache HIT for CommonJS module: %s", resolved_path);
-      return cached;
-    }
+    MODULE_DEBUG_LOADER("Cache HIT for CommonJS module: %s", resolved_path);
+    return cached;
   }
 
   // Check for circular dependency - return current module.exports (Node.js behavior)
@@ -363,9 +371,12 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
 
     if (file_result.error != JSRT_READ_FILE_OK) {
       jsrt_pop_loading_commonjs(loader);
-      return jsrt_module_throw_error(ctx, JSRT_MODULE_LOAD_FAILED, "Failed to load module '%s': %s",
-                                     specifier ? specifier : resolved_path,
-                                     JSRT_ReadFileErrorToString(file_result.error));
+      {
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "Cannot find module '%s'",
+                 specifier ? specifier : resolved_path);
+        return jsrt_module_throw_node_error(ctx, "MODULE_NOT_FOUND", buf);
+      }
     }
 
     MODULE_DEBUG_LOADER("Loaded content for %s (%zu bytes)", resolved_path, file_result.size);
@@ -618,6 +629,30 @@ JSValue jsrt_load_commonjs_module(JSContext* ctx, JSRT_ModuleLoader* loader, con
   // Mark module as loaded
   JS_SetPropertyStr(ctx, module, "loaded", JS_NewBool(ctx, true));
 
+  /*
+   * Mirror the entry into require.cache so that the map Node exposes
+   * reflects the modules that were actually loaded.
+   *
+   * Node's require.cache maps the resolved filename to the *module object*
+   * (which carries .exports, .id, .filename, .loaded), not to the exports
+   * value. Code such as fastify's getPluginName() reads `cache[key].exports`,
+   * so storing the exports value there breaks it with
+   * "cannot read property 'exports' of undefined".
+   *
+   * The module object is duplicated, so it stays alive after the local
+   * reference below is released.
+   */
+  {
+    JSValue cache_obj = jsrt_commonjs_require_cache(ctx, loader);
+    if (!JS_IsException(cache_obj)) {
+      /* JS_SetPropertyStr consumes the value, so a duplicate is passed. */
+      JS_SetPropertyStr(ctx, cache_obj, resolved_path, JS_DupValue(ctx, module));
+      JS_FreeValue(ctx, cache_obj);
+    } else {
+      JS_FreeValue(ctx, cache_obj);
+    }
+  }
+
   // Free temporary objects
   JS_FreeValue(ctx, module);
   JS_FreeValue(ctx, exports);
@@ -739,9 +774,24 @@ static JSValue js_commonjs_require(JSContext* ctx, JSValueConst this_val, int ar
  * require.resolve(request, [options]) - Resolve module path without loading it
  * Compatible with Node.js require.resolve behavior
  */
-static JSValue js_commonjs_require_resolve(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+static JSValue js_commonjs_require_resolve(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
+                                          int magic, JSValue* func_data) {
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "require.resolve() requires at least one argument");
+  }
+
+  /*
+   * The module path of the caller (func_data[0]).
+   *
+   * Relative specifiers must be resolved against the *calling module's*
+   * directory, not against the current working directory. Without it,
+   * require.resolve('./dep.js') inside a module in a subdirectory returned
+   * the unresolved relative string "./dep.js" instead of an absolute path.
+   */
+  const char* caller_path = NULL;
+  if (func_data && !JS_IsUndefined(func_data[0]) && !JS_IsException(func_data[0]) &&
+      JS_IsString(func_data[0])) {
+    caller_path = JS_ToCString(ctx, func_data[0]);
   }
 
   const char* request = JS_ToCString(ctx, argv[0]);
@@ -773,22 +823,80 @@ static JSValue js_commonjs_require_resolve(JSContext* ctx, JSValueConst this_val
     return JS_ThrowInternalError(ctx, "require.resolve: module loader not available");
   }
 
-  // Use path resolver to resolve the module path from current working directory
-  JSRT_ResolvedPath* resolved = jsrt_resolve_path(ctx, request, NULL, false);
+  /*
+   * Resolve the specifier.
+   *
+   * options.paths (require.resolve(request, { paths: [...] })) provides
+   * additional directories to search; Node tries them in order, before the
+   * normal resolution.
+   */
+  JSRT_ResolvedPath* resolved = NULL;
 
-  JS_FreeCString(ctx, request);
+  if (argc > 1 && JS_IsObject(argv[1])) {
+    JSValue paths = JS_GetPropertyStr(ctx, argv[1], "paths");
+    if (!JS_IsException(paths) && JS_IsArray(ctx, paths)) {
+      uint32_t len = 0;
+      JSValue len_val = JS_GetPropertyStr(ctx, paths, "length");
+      JS_ToUint32(ctx, &len, len_val);
+      JS_FreeValue(ctx, len_val);
+      for (uint32_t i = 0; i < len && !resolved; i++) {
+        JSValue dir = JS_GetPropertyUint32(ctx, paths, i);
+        const char* dir_str = JS_ToCString(ctx, dir);
+        if (dir_str) {
+          /* jsrt_resolve_path expects the base to be a directory. */
+          JSRT_ResolvedPath* r = jsrt_resolve_path(ctx, request, dir_str, false);
+          if (r) {
+            resolved = r;
+          }
+          JS_FreeCString(ctx, dir_str);
+        }
+        JS_FreeValue(ctx, dir);
+      }
+    }
+    JS_FreeValue(ctx, paths);
+  }
 
   if (!resolved) {
-    // Throw MODULE_NOT_FOUND error
-    JSValue error = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, error, "code", JS_NewString(ctx, "MODULE_NOT_FOUND"));
-    JS_SetPropertyStr(ctx, error, "message", JS_NewString(ctx, "Cannot find module"));
-    return JS_Throw(ctx, error);
+    resolved = jsrt_resolve_path(ctx, request, caller_path, false);
+  }
+
+  if (caller_path) {
+    JS_FreeCString(ctx, caller_path);
+  }
+
+  /*
+   * The resolver only computes a candidate path; it does not check that the
+   * file exists. Node's require.resolve() throws MODULE_NOT_FOUND for a
+   * missing module, so the existence is verified here.
+   */
+  if (resolved) {
+    bool exists = false;
+    if (resolved->resolved_path) {
+      FILE* f = fopen(resolved->resolved_path, "rb");
+      if (f) {
+        exists = true;
+        fclose(f);
+      }
+    }
+    if (!exists) {
+      jsrt_resolved_path_free(resolved);
+      resolved = NULL;
+    }
+  }
+
+  if (!resolved) {
+    /* Node throws MODULE_NOT_FOUND here; the previous code returned the
+     * unresolved request string instead. */
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "Cannot find module '%s'", request);
+    JS_FreeCString(ctx, request);
+    return jsrt_module_throw_node_error(ctx, "MODULE_NOT_FOUND", buf);
   }
 
   // Return resolved path
   JSValue result = JS_NewString(ctx, resolved->resolved_path);
   jsrt_resolved_path_free(resolved);
+  JS_FreeCString(ctx, request);
 
   return result;
 }
@@ -796,6 +904,26 @@ static JSValue js_commonjs_require_resolve(JSContext* ctx, JSValueConst this_val
 /**
  * Create require() function bound to module path
  */
+/*
+ * The shared require.cache object for this loader.
+ *
+ * Created on first use and kept on the loader, so every require function of
+ * the runtime sees the same map.
+ */
+JSValue jsrt_commonjs_require_cache(JSContext* ctx, JSRT_ModuleLoader* loader) {
+  if (!ctx || !loader) {
+    return JS_EXCEPTION;
+  }
+  if (JS_IsUndefined(loader->require_cache_obj)) {
+    JSValue obj = JS_NewObject(ctx);
+    if (JS_IsException(obj)) {
+      return obj;
+    }
+    loader->require_cache_obj = obj;
+  }
+  return JS_DupValue(ctx, loader->require_cache_obj);
+}
+
 JSValue jsrt_create_require_function(JSContext* ctx, JSRT_ModuleLoader* loader, const char* module_path) {
   if (!ctx || !loader || !module_path) {
     return JS_EXCEPTION;
@@ -832,15 +960,33 @@ JSValue jsrt_create_require_function(JSContext* ctx, JSRT_ModuleLoader* loader, 
 
   // Create a resolve function that calls Module._resolveFilename when available
   // We use a bound function to ensure we can access the Module constructor when needed
-  JSValue resolve_func = JS_NewCFunction(ctx, js_commonjs_require_resolve, "resolve", 2);
-  if (!JS_IsException(resolve_func)) {
-    JS_SetPropertyStr(ctx, require_func, "resolve", resolve_func);
-  } else {
-    JS_FreeValue(ctx, resolve_func);
+  /*
+   * require.resolve is created with the caller's module path as function
+   * data, so relative specifiers resolve against the calling module.
+   */
+  {
+    JSValue resolve_data[1];
+    resolve_data[0] = JS_NewString(ctx, module_path);
+    JSValue resolve_func = JS_NewCFunctionData(ctx, js_commonjs_require_resolve, 1, 0, 1, resolve_data);
+    JS_FreeValue(ctx, resolve_data[0]);
+    if (!JS_IsException(resolve_func)) {
+      JS_SetPropertyStr(ctx, require_func, "resolve", resolve_func);
+    } else {
+      JS_FreeValue(ctx, resolve_func);
+    }
   }
 
-  // Create empty cache and extensions objects for compatibility
-  JSValue cache_obj = JS_NewObject(ctx);
+  /*
+   * require.cache
+   *
+   * Node exposes the loaded-module map on every require function, and all
+   * of them share the same object. It used to be a fresh empty object per
+   * require function, so it never reflected anything.
+   *
+   * The object is stored on the loader (one per runtime) and the same
+   * reference is handed to every require function.
+   */
+  JSValue cache_obj = jsrt_commonjs_require_cache(ctx, loader);
   if (!JS_IsException(cache_obj)) {
     JS_SetPropertyStr(ctx, require_func, "cache", cache_obj);
   } else {

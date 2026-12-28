@@ -24,6 +24,7 @@
 #include <uv.h>
 
 #include "worker_threads.h"
+#include "process/process.h"
 #include "../runtime.h"
 #include "../util/debug.h"
 
@@ -921,6 +922,19 @@ static void worker_thread_entry(void* arg) {
       // No active handles; check once more then stop.
       if (uv_run(loop, UV_RUN_NOWAIT) == 0) break;
     }
+  }
+
+  /*
+   * Emit the worker's 'exit' event.
+   *
+   * Node emits 'exit' on the worker's own process object when the worker
+   * script finishes, so listeners registered inside the worker run. The
+   * worker runs its own loop (not JSRT_RuntimeRun), so the event has to be
+   * emitted here.
+   */
+  {
+    int code = atomic_load(&ws->exit_code);
+    jsrt_process_emit_exit(ctx, code);
   }
 
   uv_close((uv_handle_t*)&ws->worker_async, NULL);

@@ -117,6 +117,12 @@ JSValue jsrt_create_import_meta_resolve(JSContext* ctx, JSRT_ModuleLoader* loade
  */
 JSValue jsrt_get_esm_exports(JSContext* ctx, JSModuleDef* module);
 
+/*
+ * Same as jsrt_get_esm_exports(), but the wrapper is cached per module path
+ * so that two requires of the same file return the very same object.
+ */
+JSValue jsrt_get_esm_exports_cached(JSContext* ctx, JSModuleDef* module, const char* resolved_path);
+
 /**
  * QuickJS module normalize callback (bridge function)
  *

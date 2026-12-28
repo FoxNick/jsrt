@@ -245,6 +245,29 @@ static inline void jsrt_module_error_free(JSRT_ModuleErrorInfo* info) {
 JSValue jsrt_module_throw_error(JSContext* ctx, JSRT_ModuleError error_code, const char* message, ...);
 
 /**
+ * Throw a Node-compatible module error.
+ *
+ * Node reports module resolution failures with a *string* `code`
+ * ("MODULE_NOT_FOUND"), while jsrt's internal error enum is numeric. This
+ * helper throws an Error whose `code` is the Node string, so application code
+ * that checks `err.code === 'MODULE_NOT_FOUND'` keeps working.
+ *
+ * The numeric jsrt error code stays available as `jsrtCode` for internal
+ * diagnostics, and the numeric `category` is unchanged.
+ *
+ * @param ctx The JavaScript context
+ * @param node_code The Node-style string code (e.g. "MODULE_NOT_FOUND")
+ * @param message The error message
+ */
+JSValue jsrt_module_throw_node_error(JSContext* ctx, const char* node_code, const char* message);
+
+/**
+ * Node-style string code for a jsrt module error code, or NULL when the
+ * error has no Node equivalent.
+ */
+const char* jsrt_module_error_to_node_code(JSRT_ModuleError error_code);
+
+/**
  * Get error category as string
  * (Implemented in module_errors.c)
  */

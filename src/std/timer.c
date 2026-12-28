@@ -7,6 +7,7 @@
 #include "../util/jsutils.h"
 #include "../util/macro.h"
 #include "../node/process/process.h"
+#include "../node/node_modules.h"
 
 typedef struct JSRT_Timer {
   JSRT_Runtime* rt;
@@ -124,9 +125,20 @@ void JSRT_RuntimeSetupStdTimer(JSRT_Runtime* rt) {
   JS_SetPropertyStr(rt->ctx, rt->global, "clearTimeout", JS_NewCFunction(rt->ctx, jsrt_stop_timer, "clearTimeout", 1));
   JS_SetPropertyStr(rt->ctx, rt->global, "clearInterval",
                     JS_NewCFunction(rt->ctx, jsrt_stop_timer, "clearInterval", 1));
-  // setImmediate as global (same as setTimeout with 0ms delay)
-  JS_SetPropertyStr(rt->ctx, rt->global, "setImmediate", JS_NewCFunction(rt->ctx, jsrt_set_timeout, "setImmediate", 1));
-  JS_SetPropertyStr(rt->ctx, rt->global, "clearImmediate", JS_NewCFunction(rt->ctx, jsrt_stop_timer, "clearImmediate", 1));
+  /*
+   * setImmediate / clearImmediate are registered here by node_timers.c, which
+   * implements them on top of libuv's prepare phase.
+   *
+   * They used to be registered here as a plain 0ms uv_timer, which was wrong
+   * in two ways:
+   *   - the global setImmediate and require('timers').setImmediate were two
+   *     different implementations with separate id spaces, so
+   *     require('timers').clearImmediate(id) could not cancel a global
+   *     setImmediate (and clearTimeout could cancel an immediate);
+   *   - a 0ms timer fires in the timers phase, so setImmediate ran before
+   *     setTimeout(fn, 0) instead of after it like Node.
+   */
+  JSRT_AddNodeTimerGlobals(rt->ctx);
 }
 
 static JSValue jsrt_set_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -198,15 +210,29 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
 
   uv_timer_init(rt->uv_loop, &timer->uv_timer);
 
+  /*
+   * Node clamps a setTimeout delay of 0 (or any sub-millisecond value) to
+   * 1ms. libuv would otherwise arm the timer with a 0ms deadline, making it
+   * fire in the very next timers phase - i.e. before a setImmediate() that
+   * was scheduled in the same turn. Node runs the immediate first in that
+   * situation, so the 1ms floor is what keeps the ordering right.
+   *
+   * libuv's loop->time has millisecond granularity, so a 1ms deadline can
+   * still land inside the current timers phase. The deadline is therefore
+   * pushed to the next millisecond boundary, which puts the timer into the
+   * following timers phase - exactly where Node's 1ms timeout lands.
+   */
+  uint64_t timer_delay = timer->timeout > 0 ? timer->timeout : 1;
+
   // For intervals, ensure repeat interval is at least 1ms (0 means no repeat in libuv)
-  uint64_t repeat_interval = is_interval ? (timer->timeout > 0 ? timer->timeout : 1) : 0;
+  uint64_t repeat_interval = is_interval ? timer_delay : 0;
   // uv_timer_start bases the deadline on loop->time, which libuv only refreshes
   // at the start of uv_run(). Without an explicit update here, a timer created
   // after a long stretch of JS execution (or between loop iterations) can fire
   // almost immediately. Node's getLibuvNow() refreshes the cached time on every
   // read, so mirror that behaviour before computing the deadline.
   uv_update_time(rt->uv_loop);
-  int status = uv_timer_start(&timer->uv_timer, jsrt_on_timer_callback, timer->timeout, repeat_interval);
+  int status = uv_timer_start(&timer->uv_timer, jsrt_on_timer_callback, timer_delay, repeat_interval);
   if (status != 0) {
     // uv_timer_start failed: the handle was init'd but never started and was
     // never added to the id registry. Stop/close the handle and release the
@@ -299,16 +325,21 @@ void jsrt_on_timer_callback(uv_timer_t* uv_timer) {
   }
   JSRT_RuntimeFreeValue(timer->rt, ret);
 
-  // Drain any microtasks scheduled during the timer callback to ensure
-  // Promise reactions and nextTick handlers run before the event loop continues.
-  if (timer->rt) {
-    JSRuntime* qjs_runtime = JS_GetRuntime(timer->rt->ctx);
-    while (JS_IsJobPending(qjs_runtime)) {
-      if (!JSRT_RuntimeRunTicket(timer->rt)) {
-        break;
-      }
-    }
-  }
+  /*
+   * Microtasks scheduled by this callback are NOT drained here.
+   *
+   * Node performs one microtask checkpoint per loop turn, after the whole
+   * timers phase has run - not after each individual timer callback. Draining
+   * per callback interleaved promise reactions between sibling timers:
+   *
+   *   setTimeout(() => { log('T1'); Promise.resolve().then(() => log('M1')); }, 0);
+   *   setTimeout(() => log('T2'), 0);
+   *
+   * Node logs "T1 T2 M1"; draining per callback logs "T1 M1 T2".
+   *
+   * JSRT_RuntimeRun() drains the queue once per uv_run() turn, which is the
+   * Node-equivalent checkpoint.
+   */
 
   if (!timer->is_interval && !uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
     // One-shot timer has fired: remove it from the id registry before freeing

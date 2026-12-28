@@ -307,6 +307,52 @@ static JSValue JSRT_FormDataEntries(JSContext* ctx, JSValueConst this_val, int a
   return result;
 }
 
+/*
+ * FormData[Symbol.iterator]() - the iterable protocol.
+ *
+ * The result has to be an *iterator* (an object with a next() method), not a
+ * plain array: `for (const [k, v] of fd)` calls next() on what
+ * Symbol.iterator() returns, and an array has no next() method - the
+ * "not a function" TypeError that this replaces.
+ *
+ * The entries array is built first and then handed to Array.prototype's
+ * iterator, so the iteration order and the [name, value] pairs match
+ * FormData.prototype.entries().
+ */
+static JSValue JSRT_FormDataIterator(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSValue entries = JSRT_FormDataEntries(ctx, this_val, argc, argv);
+  if (JS_IsException(entries)) {
+    return JS_EXCEPTION;
+  }
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue array_ctor = JS_GetPropertyStr(ctx, global, "Array");
+  JS_FreeValue(ctx, global);
+  if (JS_IsException(array_ctor)) {
+    JS_FreeValue(ctx, entries);
+    return JS_EXCEPTION;
+  }
+
+  JSValue values_fn = JS_GetPropertyStr(ctx, array_ctor, "prototype");
+  JS_FreeValue(ctx, array_ctor);
+  if (JS_IsException(values_fn)) {
+    JS_FreeValue(ctx, entries);
+    return JS_EXCEPTION;
+  }
+
+  JSValue iter_fn = JS_GetPropertyStr(ctx, values_fn, "values");
+  JS_FreeValue(ctx, values_fn);
+  if (JS_IsException(iter_fn)) {
+    JS_FreeValue(ctx, entries);
+    return JS_EXCEPTION;
+  }
+
+  JSValue iterator = JS_Call(ctx, iter_fn, entries, 0, NULL);
+  JS_FreeValue(ctx, iter_fn);
+  JS_FreeValue(ctx, entries);
+  return iterator;
+}
+
 static JSValue JSRT_FormDataKeys(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSRT_FormData* formdata = JS_GetOpaque(this_val, JSRT_FormDataClassID);
   if (!formdata) {
@@ -361,8 +407,29 @@ void JSRT_RuntimeSetupStdFormData(JSRT_Runtime* rt) {
   JS_SetPropertyStr(ctx, formdata_proto, "entries", JS_NewCFunction(ctx, JSRT_FormDataEntries, "entries", 0));
   JS_SetPropertyStr(ctx, formdata_proto, "keys", JS_NewCFunction(ctx, JSRT_FormDataKeys, "keys", 0));
   JS_SetPropertyStr(ctx, formdata_proto, "values", JS_NewCFunction(ctx, JSRT_FormDataValues, "values", 0));
-  // Symbol.iterator aliases to entries() per spec
-  JS_SetPropertyStr(ctx, formdata_proto, "[Symbol.iterator]", JS_NewCFunction(ctx, JSRT_FormDataEntries, "[Symbol.iterator]", 0));
+  /*
+   * Symbol.iterator aliases to entries() per spec.
+   *
+   * Registering the literal string "[Symbol.iterator]" created an ordinary
+   * property with that name, so `for (const [k, v] of formData)` threw
+   * "object is not iterable". The well-known symbol has to be looked up on
+   * the global Symbol object and used as the property key.
+   */
+  {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue sym_ctor = JS_GetPropertyStr(ctx, global, "Symbol");
+    JS_FreeValue(ctx, global);
+    if (!JS_IsException(sym_ctor) && JS_IsObject(sym_ctor)) {
+      JSValue iterator_sym = JS_GetPropertyStr(ctx, sym_ctor, "iterator");
+      if (!JS_IsException(iterator_sym) && JS_IsSymbol(iterator_sym)) {
+        JS_DefinePropertyValue(ctx, formdata_proto, JS_ValueToAtom(ctx, iterator_sym),
+                               JS_NewCFunction(ctx, JSRT_FormDataIterator, "[Symbol.iterator]", 0),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+      }
+      JS_FreeValue(ctx, iterator_sym);
+    }
+    JS_FreeValue(ctx, sym_ctor);
+  }
 
   JS_SetClassProto(ctx, JSRT_FormDataClassID, formdata_proto);
 

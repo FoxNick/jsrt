@@ -24,5 +24,6 @@ void jsrt_process_node_cleanup(JSRuntime* rt);
 
 // External function declaration for error dumping
 extern void js_std_dump_error(JSContext* ctx);
+extern void js_std_dump_error_value(JSContext* ctx, JSValueConst exc);
 
 #endif  // JSRT_PROCESS_NODE_H

@@ -875,7 +875,13 @@ JSValue jsrt_http2_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVa
   const char* slash = strchr(p, '/'); size_t hlen = slash ? (size_t)(slash - p) : strlen(p);
   if (hlen >= sizeof(host)) hlen = sizeof(host) - 1;
   memcpy(host, p, hlen); host[hlen] = 0;
-  char* colon = strrchr(host, ':');
+  char* colon = NULL;
+  if (host[0] == '[') {
+    char* bracket_end = strchr(host, ']');
+    if (bracket_end && bracket_end[1] == ':') colon = bracket_end + 1;
+  } else {
+    colon = strrchr(host, ':');
+  }
   if (colon) { port = atoi(colon + 1); *colon = 0; }
   JS_FreeCString(ctx, url);
 

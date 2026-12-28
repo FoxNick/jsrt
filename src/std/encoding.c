@@ -862,100 +862,142 @@ static JSValue JSRT_TextEncoderEncodeInto(JSContext* ctx, JSValueConst this_val,
     return JS_EXCEPTION;
   }
 
-  // Get the string as CESU-8 bytes, same as encode() method
-  size_t str_len;
-  const char* str_data = JS_ToCStringLen2(ctx, &str_len, string_val, 1);  // cesu8=1
+  /*
+   * Read the string as UTF-16 code units.
+   *
+   * encodeInto used to work on CESU-8 bytes, where a surrogate pair is two
+   * separate 3-byte sequences. It replaced each of them with U+FFFD, so
+   * encodeInto('\u{1F600}') produced six replacement bytes and reported
+   * written=6, while encode() produced the correct four UTF-8 bytes. Working
+   * on UTF-16 code units lets the surrogate pair be recognised and encoded
+   * as one 4-byte sequence, exactly like encode() does.
+   */
+  size_t str_len = 0;
+  const uint16_t* str_data = JS_ToCStringLenUTF16(ctx, &str_len, string_val);
   if (!str_data) {
     JS_FreeValue(ctx, string_val);
     return JS_EXCEPTION;
   }
 
-  // Get destination Uint8Array
+  /*
+   * Get the destination Uint8Array.
+   *
+   * WHATWG requires the destination to be a Uint8Array (or Uint8ClampedArray)
+   * view; anything else is a TypeError. The check was missing, so
+   * encodeInto('ab', new Uint16Array(1)) silently wrote two UTF-8 bytes into
+   * a 16-bit-element view.
+   */
   JSValue destination = argv[1];
+  JSTypedArrayEnum dest_type = JS_GetTypedArrayType(destination);
+  if (dest_type != JS_TYPED_ARRAY_UINT8 && dest_type != JS_TYPED_ARRAY_UINT8C) {
+    JS_FreeCStringUTF16(ctx, str_data);
+    JS_FreeValue(ctx, string_val);
+    return JS_ThrowTypeError(ctx, "destination must be a Uint8Array");
+  }
+
   size_t byte_offset, dest_byte_length;
   JSValue array_buffer = JS_GetTypedArrayBuffer(ctx, destination, &byte_offset, &dest_byte_length, NULL);
   if (JS_IsException(array_buffer)) {
-    JS_FreeCString(ctx, str_data);
+    JS_FreeCStringUTF16(ctx, str_data);
     JS_FreeValue(ctx, string_val);
     return JS_ThrowTypeError(ctx, "destination must be a Uint8Array");
   }
 
   uint8_t* dest_buffer = JS_GetArrayBuffer(ctx, &dest_byte_length, array_buffer);
   if (!dest_buffer) {
-    JS_FreeCString(ctx, str_data);
+    JS_FreeCStringUTF16(ctx, str_data);
     JS_FreeValue(ctx, string_val);
     JS_FreeValue(ctx, array_buffer);
     return JS_EXCEPTION;
   }
 
-  // Apply the same surrogate processing as encode()
-  const uint8_t* input = (const uint8_t*)str_data;
-  size_t input_pos = 0;
+  /*
+   * Encode the UTF-16 input as UTF-8, stopping when the destination is
+   * full. `read` counts the UTF-16 code units consumed, `written` the UTF-8
+   * bytes produced - the WHATWG TextEncoder.encodeInto contract.
+   */
   size_t output_pos = 0;
   size_t code_units_read = 0;
+  size_t input_pos = 0;
 
-  while (input_pos < str_len && output_pos < dest_byte_length) {
-    if (input[input_pos] < 0x80) {
-      // ASCII - copy as-is
-      dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-      code_units_read++;
-    } else if ((input[input_pos] & 0xE0) == 0xC0) {
-      // 2-byte UTF-8 - copy as-is
-      if (input_pos + 1 < str_len && output_pos + 1 < dest_byte_length) {
-        dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-        dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-        code_units_read++;
-      } else {
-        break;
-      }
-    } else if ((input[input_pos] & 0xF0) == 0xE0) {
-      // 3-byte UTF-8 - check for surrogates
-      if (input_pos + 2 < str_len) {
-        uint32_t cp =
-            ((input[input_pos] & 0x0F) << 12) | ((input[input_pos + 1] & 0x3F) << 6) | (input[input_pos + 2] & 0x3F);
-        if (cp >= 0xD800 && cp <= 0xDFFF) {
-          // Surrogate - replace with U+FFFD (0xEF 0xBF 0xBD)
-          if (output_pos + 2 < dest_byte_length) {
-            dest_buffer[byte_offset + output_pos++] = 0xEF;
-            dest_buffer[byte_offset + output_pos++] = 0xBF;
-            dest_buffer[byte_offset + output_pos++] = 0xBD;
-            code_units_read++;
-          } else {
-            break;
-          }
-        } else {
-          // Regular character - copy as-is
-          if (output_pos + 2 < dest_byte_length) {
-            dest_buffer[byte_offset + output_pos++] = input[input_pos];
-            dest_buffer[byte_offset + output_pos++] = input[input_pos + 1];
-            dest_buffer[byte_offset + output_pos++] = input[input_pos + 2];
-            code_units_read++;
-          } else {
-            break;
-          }
+  while (input_pos < str_len) {
+    uint32_t cp = str_data[input_pos];
+
+    if (cp >= 0xD800 && cp <= 0xDBFF) {
+      /* High surrogate: pair it with a following low surrogate. */
+      if (input_pos + 1 < str_len && str_data[input_pos + 1] >= 0xDC00 &&
+          str_data[input_pos + 1] <= 0xDFFF) {
+        uint32_t low = str_data[input_pos + 1];
+        uint32_t code_point = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+        if (output_pos + 4 > dest_byte_length) {
+          break;
         }
-        input_pos += 3;
-      } else {
+        dest_buffer[byte_offset + output_pos++] = (uint8_t)(0xF0 | (code_point >> 18));
+        dest_buffer[byte_offset + output_pos++] = (uint8_t)(0x80 | ((code_point >> 12) & 0x3F));
+        dest_buffer[byte_offset + output_pos++] = (uint8_t)(0x80 | ((code_point >> 6) & 0x3F));
+        dest_buffer[byte_offset + output_pos++] = (uint8_t)(0x80 | (code_point & 0x3F));
+        input_pos += 2;
+        code_units_read += 2;
+        continue;
+      }
+      /* Lone high surrogate: U+FFFD. */
+      if (output_pos + 3 > dest_byte_length) {
         break;
       }
-    } else if ((input[input_pos] & 0xF8) == 0xF0) {
-      // 4-byte UTF-8 - copy as-is
-      if (input_pos + 3 < str_len && output_pos + 3 < dest_byte_length) {
-        dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-        dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-        dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-        dest_buffer[byte_offset + output_pos++] = input[input_pos++];
-        code_units_read += 2;  // 4-byte UTF-8 represents 2 UTF-16 code units
-      } else {
-        break;
-      }
-    } else {
-      // Invalid byte - skip
-      input_pos++;
+      dest_buffer[byte_offset + output_pos++] = 0xEF;
+      dest_buffer[byte_offset + output_pos++] = 0xBF;
+      dest_buffer[byte_offset + output_pos++] = 0xBD;
+      input_pos += 1;
+      code_units_read += 1;
+      continue;
     }
+
+    if (cp >= 0xDC00 && cp <= 0xDFFF) {
+      /* Lone low surrogate: U+FFFD. */
+      if (output_pos + 3 > dest_byte_length) {
+        break;
+      }
+      dest_buffer[byte_offset + output_pos++] = 0xEF;
+      dest_buffer[byte_offset + output_pos++] = 0xBF;
+      dest_buffer[byte_offset + output_pos++] = 0xBD;
+      input_pos += 1;
+      code_units_read += 1;
+      continue;
+    }
+
+    if (cp < 0x80) {
+      if (output_pos + 1 > dest_byte_length) {
+        break;
+      }
+      dest_buffer[byte_offset + output_pos++] = (uint8_t)cp;
+      input_pos += 1;
+      code_units_read += 1;
+      continue;
+    }
+
+    if (cp < 0x800) {
+      if (output_pos + 2 > dest_byte_length) {
+        break;
+      }
+      dest_buffer[byte_offset + output_pos++] = (uint8_t)(0xC0 | (cp >> 6));
+      dest_buffer[byte_offset + output_pos++] = (uint8_t)(0x80 | (cp & 0x3F));
+      input_pos += 1;
+      code_units_read += 1;
+      continue;
+    }
+
+    /* 3-byte UTF-8. */
+    if (output_pos + 3 > dest_byte_length) {
+      break;
+    }
+    dest_buffer[byte_offset + output_pos++] = (uint8_t)(0xE0 | (cp >> 12));
+    dest_buffer[byte_offset + output_pos++] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+    dest_buffer[byte_offset + output_pos++] = (uint8_t)(0x80 | (cp & 0x3F));
+    input_pos += 1;
+    code_units_read += 1;
   }
 
-  JS_FreeCString(ctx, str_data);
+  JS_FreeCStringUTF16(ctx, str_data);
   JS_FreeValue(ctx, string_val);
   JS_FreeValue(ctx, array_buffer);
 
@@ -1744,7 +1786,32 @@ static JSValue JSRT_TextDecoderDecode(JSContext* ctx, JSValueConst this_val, int
 
   // Handle different encodings
   JSValue result;
-  if (jsrt_is_multibyte_encoding(decoder->encoding)) {
+  if (strcmp(decoder->encoding, "replacement") == 0) {
+    /*
+     * The WHATWG "replacement" encoding maps every byte to U+FFFD.
+     *
+     * Without this branch it fell through to the UTF-8 decoder, so
+     * new TextDecoder('replacement').decode(new Uint8Array([65])) returned
+     * "A" instead of "\uFFFD".
+     */
+    if (decoder->fatal) {
+      return JS_ThrowTypeError(ctx, "The encoded data was not valid for encoding replacement");
+    }
+    size_t remaining_len = input_len - start_pos;
+    char* utf8_output = (char*)malloc(remaining_len * 3 + 1);
+    if (!utf8_output) {
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    size_t utf8_len = 0;
+    for (size_t i = 0; i < remaining_len; i++) {
+      utf8_output[utf8_len++] = (char)0xEF;
+      utf8_output[utf8_len++] = (char)0xBF;
+      utf8_output[utf8_len++] = (char)0xBD;
+    }
+    utf8_output[utf8_len] = '\0';
+    result = JS_NewStringLen(ctx, utf8_output, utf8_len);
+    free(utf8_output);
+  } else if (jsrt_is_multibyte_encoding(decoder->encoding)) {
     /* Multi-byte WHATWG decoders manage their own BOM, streaming and fatal
      * semantics (their lead bytes can be ASCII range in error-recovery). */
     result = JSRT_DecodeMultibyteChunk(ctx, decoder, input_data, input_len, stream);

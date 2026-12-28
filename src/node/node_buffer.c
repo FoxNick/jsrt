@@ -240,112 +240,97 @@ static int buffer_base64_char_value(char c) {
 // and ignores ASCII whitespace. `*out_len` receives the byte count.
 // Returns a malloc'd buffer (caller frees) or NULL on error.
 static uint8_t* buffer_base64_decode(const char* str, size_t* out_len) {
+  /*
+   * Forgiving base64 decode (WHATWG Infra / Node).
+   *
+   * Characters outside the base64 alphabet are *skipped*, not rejected:
+   * Buffer.from('SGVsbG8=!!!', 'base64') is Buffer.from('Hello') in Node.
+   * The previous implementation returned NULL for any stray character, so
+   * Buffer.from('a!b', 'base64') threw "Invalid base64 string" instead of
+   * decoding the characters it could understand.
+   *
+   * Only two conditions are an error:
+   *   - data after the padding ('=') - the padding must terminate the input;
+   *   - a trailing group with a single leftover 6-bit character, which
+   *     carries no whole byte.
+   */
   size_t n = strlen(str);
 
-  // Build a cleaned (whitespace-stripped) copy with room for added padding.
-  char* clean = (char*)malloc(n + 4 + 1);
-  if (!clean) return NULL;
-
-  size_t cl = 0;
-  int padding = 0;
+  // Collect the valid 6-bit characters, remembering where the padding starts.
+  uint8_t* vals = (uint8_t*)malloc(n + 1);
+  if (!vals) return NULL;
+  size_t vcount = 0;
   bool saw_pad = false;
   for (size_t i = 0; i < n; i++) {
     char c = str[i];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-      continue;
-    }
     if (c == '=') {
       saw_pad = true;
-      padding++;
-      clean[cl++] = c;
+      continue;
+    }
+    int v = buffer_base64_char_value(c);
+    if (v < 0) {
+      /*
+       * Not part of the alphabet: skip it (forgiving decode).
+       *
+       * After the padding has been seen, skipping also ends the input: the
+       * padding terminates the data, so trailing characters are ignored.
+       * This is what makes Buffer.from('SGVsbG8=!!!', 'base64') decode to
+       * 'Hello' instead of failing.
+       */
+      if (saw_pad) {
+        break;
+      }
       continue;
     }
     if (saw_pad) {
-      // Non-padding data after padding is invalid.
-      free(clean);
+      // Valid data after the padding is invalid.
+      free(vals);
       return NULL;
     }
-    if (buffer_base64_char_value(c) < 0) {
-      free(clean);
-      return NULL;
-    }
-    clean[cl++] = c;
+    vals[vcount++] = (uint8_t)v;
   }
 
-  // Add padding if missing so length is a multiple of 4.
-  if (padding == 0) {
-    while (cl % 4 != 0) {
-      clean[cl++] = '=';
-      padding++;
-    }
-  }
-  clean[cl] = '\0';
-
-  if (cl == 0) {
-    free(clean);
-    uint8_t* out = (uint8_t*)malloc(1);
-    if (out) {
-      out[0] = 0;
-      *out_len = 0;
-    }
-    return out;
-  }
-
-  if (cl % 4 != 0 || padding > 2) {
-    free(clean);
+  // A trailing group of a single character carries no complete byte.
+  if (vcount % 4 == 1) {
+    free(vals);
     return NULL;
   }
 
-  size_t num_groups = cl / 4;
-  size_t max_out = num_groups * 3;
-  uint8_t* out = (uint8_t*)malloc(max_out + 1);
+  size_t full_groups = vcount / 4;
+  size_t remainder = vcount % 4;
+  size_t out_len_expected = full_groups * 3 + (remainder >= 2 ? remainder - 1 : 0);
+
+  uint8_t* out = (uint8_t*)malloc(out_len_expected + 1);
   if (!out) {
-    free(clean);
+    free(vals);
     return NULL;
   }
 
   size_t out_idx = 0;
-  for (size_t i = 0; i < num_groups; i++) {
-    int v0 = buffer_base64_char_value(clean[i * 4]);
-    int v1 = buffer_base64_char_value(clean[i * 4 + 1]);
-    char c2 = clean[i * 4 + 2];
-    char c3 = clean[i * 4 + 3];
-    if (v0 < 0 || v1 < 0) {
-      free(out);
-      free(clean);
-      return NULL;
-    }
+  size_t i = 0;
+  for (size_t g = 0; g < full_groups; g++) {
+    int v0 = vals[i++];
+    int v1 = vals[i++];
+    int v2 = vals[i++];
+    int v3 = vals[i++];
     out[out_idx++] = (uint8_t)((v0 << 2) | ((v1 >> 4) & 0x3));
-    if (c2 != '=') {
-      int v2 = buffer_base64_char_value(c2);
-      if (v2 < 0) {
-        free(out);
-        free(clean);
-        return NULL;
-      }
-      out[out_idx++] = (uint8_t)(((v1 & 0xF) << 4) | ((v2 >> 2) & 0xF));
-      if (c3 != '=') {
-        int v3 = buffer_base64_char_value(c3);
-        if (v3 < 0) {
-          free(out);
-          free(clean);
-          return NULL;
-        }
-        out[out_idx++] = (uint8_t)(((v2 & 0x3) << 6) | (v3 & 0x3F));
-      } else {
-        // c3 must be '=' when c2 is not '=' but c3 is.
-      }
-    } else {
-      // c2 == '=', c3 must also be '='.
-      if (c3 != '=') {
-        free(out);
-        free(clean);
-        return NULL;
-      }
-    }
+    out[out_idx++] = (uint8_t)(((v1 & 0xF) << 4) | ((v2 >> 2) & 0xF));
+    out[out_idx++] = (uint8_t)(((v2 & 0x3) << 6) | (v3 & 0x3F));
+  }
+  if (remainder == 2) {
+    int v0 = vals[i++];
+    int v1 = vals[i++];
+    out[out_idx++] = (uint8_t)((v0 << 2) | ((v1 >> 4) & 0x3));
+  } else if (remainder == 3) {
+    int v0 = vals[i++];
+    int v1 = vals[i++];
+    int v2 = vals[i++];
+    out[out_idx++] = (uint8_t)((v0 << 2) | ((v1 >> 4) & 0x3));
+    out[out_idx++] = (uint8_t)(((v1 & 0xF) << 4) | ((v2 >> 2) & 0xF));
   }
 
-  free(clean);
+  free(vals);
+  out[out_idx] = 0;
   *out_len = out_idx;
   return out;
 }
@@ -1206,12 +1191,25 @@ static JSValue js_buffer_is_buffer(JSContext* ctx, JSValueConst this_val, int ar
 
 // Buffer BigInt read/write helpers (Node Buffer API). The engine DataView
 // BigInt getters return a Number on this backend, so assemble BigInts in C.
+/* Bounds-check helpers (defined further down in this file). */
+static JSValue js_buffer_oob_error(JSContext* ctx, bool too_small, int64_t off, size_t maxv);
+static JSValue js_buffer_rw_check(JSContext* ctx, size_t len, int64_t off, size_t need);
+
 static JSValue js_buffer_read_big(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, bool little, bool is_signed) {
   size_t len; uint8_t* data = get_buffer_data(ctx, this_val, &len);
   if (!data) return JS_ThrowTypeError(ctx, "readBig requires a Buffer");
   int64_t off = 0;
   if (argc > 0 && JS_ToInt64(ctx, &off, argv[0]) < 0) return JS_EXCEPTION;
-  if (off < 0 || (size_t)off + 8 > len) return JS_ThrowRangeError(ctx, "Attempt to access memory outside buffer bounds");
+  /*
+   * Bounds check.
+   *
+   * The previous test was `off < 0 || (size_t)off + 8 > len`. With a huge
+   * offset (e.g. 0x7FFFFFFFFFFFFFF8) the addition wraps around to 0, the
+   * check passed, and `data + off` pointed far outside the buffer - an
+   * out-of-bounds read of 8 bytes.
+   */
+  if (JS_IsException(js_buffer_rw_check(ctx, len, off, 8)))
+    return JS_EXCEPTION;
   uint64_t v = 0;
   const uint8_t* p = data + off;
   if (little) {
@@ -1236,7 +1234,9 @@ static JSValue js_buffer_write_big(JSContext* ctx, JSValueConst this_val, int ar
   uint64_t v = (uint64_t)sv;
   int64_t off = 0;
   if (JS_ToInt64(ctx, &off, argv[1]) < 0) return JS_EXCEPTION;
-  if (off < 0 || (size_t)off + 8 > len) return JS_ThrowRangeError(ctx, "Attempt to access memory outside buffer bounds");
+  /* See js_buffer_read_big: the plain addition could wrap around. */
+  if (JS_IsException(js_buffer_rw_check(ctx, len, off, 8)))
+    return JS_EXCEPTION;
   uint8_t* p = data + off;
   if (little) { for (int i = 0; i < 8; i++) { p[i] = (uint8_t)(v & 0xff); v >>= 8; } }
   else { for (int i = 7; i >= 0; i--) { p[i] = (uint8_t)(v & 0xff); v >>= 8; } }

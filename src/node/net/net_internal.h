@@ -74,6 +74,7 @@ typedef struct {
   size_t bytes_read;
   size_t bytes_written;
   bool had_error;        // Track error state for close event
+  bool close_emitted;    // Ensure 'close' is emitted exactly once
   char* encoding;        // Encoding for data events ('utf8', 'hex', 'base64', etc.)
   void* tls;             // Opaque TLS handle when this connection is TLS-wrapped
   bool tls_ready;        // TLS handshake completed
@@ -116,6 +117,10 @@ void on_socket_timeout(uv_timer_t* timer);
 void on_listen_callback_timer(uv_timer_t* timer);
 void on_socket_write_complete(uv_write_t* req, int status);
 void on_shutdown(uv_shutdown_t* req, int status);
+
+// Unified once-only close emission + handle teardown (from net_callbacks.c)
+void js_net_emit_close_once(JSNetConnection* conn);
+void js_net_destroy_on_error(JSNetConnection* conn, int had_error);
 
 // Timer cleanup helpers (from net_finalizers.c)
 void socket_timeout_timer_close_callback(uv_handle_t* handle);

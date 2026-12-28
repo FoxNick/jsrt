@@ -92,6 +92,9 @@ void socket_timeout_timer_close_callback(uv_handle_t* handle) {
     conn->timeout_timer_initialized = false;
 
     conn->close_count--;
+    if (conn->close_count > 0) {
+      return;  // socket_close_callback will defer the cleanup
+    }
     if (conn->close_count == 0) {
       // Defer freeing until after loop closes to avoid use-after-free in uv_walk
       add_deferred_cleanup(conn, conn->host, conn->encoding);
