@@ -107,6 +107,13 @@ function test_env_merge() {
 function test_env_empty() {
   console.log('\nTest: Empty environment');
 
+  if (process.platform === 'win32') {
+    // POSIX-only: Windows has no `env` command and libuv always injects
+    // required system variables (PATH, SYSTEMROOT, ...) into a child env.
+    console.log('  (skipped on Windows: POSIX env semantics)');
+    return;
+  }
+
   // Use 'env' command to list all environment variables
   // With empty env object, should have no output
   const child = child_process.spawn('env', [], {

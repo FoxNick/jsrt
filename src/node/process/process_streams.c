@@ -50,12 +50,7 @@ static bool jsrt_process_fd_is_tty(int fd) {
     return false;
   }
 
-  uv_handle_type handle_type = uv_guess_handle(fd);
-  if (handle_type == UV_TTY) {
-    return true;
-  }
-
-  return isatty(fd);
+  return uv_guess_handle(fd) == UV_TTY;
 }
 
 // Read data from file descriptor (for stdin)

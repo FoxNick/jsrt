@@ -190,16 +190,12 @@ JSValue js_tty_isatty(JSContext* ctx, JSValueConst this_val, int argc, JSValueCo
     return JS_ThrowRangeError(ctx, "file descriptor out of valid range [0, 1024]");
   }
 
-  // First use libuv's handle type detection for more reliable results
-  uv_handle_type handle_type = uv_guess_handle(fd);
-  if (handle_type == UV_TTY) {
-    JSRT_Debug("libuv detected TTY for fd %d", fd);
-    return JS_NewBool(ctx, true);
-  }
-
-  // Fallback to system isatty() for edge cases
-  bool is_tty = isatty(fd);
-  JSRT_Debug("system isatty(%d) = %s", fd, is_tty ? "true" : "false");
+  // uv_guess_handle is the single source of truth (isatty on POSIX,
+  // GetConsoleMode on Windows). A plain isatty() fallback reports true for
+  // MSYS pseudo terminals while the streams report false, which makes
+  // tty.isatty() disagree with process.stdin.isTTY and tty.ReadStream.isTTY.
+  bool is_tty = (uv_guess_handle(fd) == UV_TTY);
+  JSRT_Debug("tty.isatty(%d) = %s", fd, is_tty ? "true" : "false");
 
   return JS_NewBool(ctx, is_tty);
 }

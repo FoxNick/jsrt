@@ -42,6 +42,17 @@ static void alloc_buffer(uv_handle_t* handle, size_t suggested_size, uv_buf_t* b
 
 // Find the IPC socket fd (searches fds 3-20 for a socket)
 static int find_ipc_fd() {
+#ifdef _WIN32
+  // On Windows the channel handed to the child is a named pipe, not a socket,
+  // so the S_ISSOCK probe below never matches. Only fork() requests a 4th
+  // stdio slot ('ipc'), therefore a pipe on fd 3 means an IPC channel.
+  if (uv_guess_handle(3) == UV_NAMED_PIPE) {
+    JSRT_Debug("find_ipc_fd: found IPC named pipe at fd 3");
+    return 3;
+  }
+  JSRT_Debug("find_ipc_fd: no IPC pipe found on fd 3");
+  return -1;
+#else
   for (int fd = 3; fd < 20; fd++) {
     struct stat st;
     if (fstat(fd, &st) != 0) {
@@ -57,6 +68,7 @@ static int find_ipc_fd() {
 
   JSRT_Debug("find_ipc_fd: no socket found in fds 3-19");
   return -1;
+#endif
 }
 
 // Check if IPC channel exists

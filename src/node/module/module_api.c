@@ -1621,30 +1621,28 @@ JSValue jsrt_module_find_package_json(JSContext* ctx, JSValueConst this_val, int
 
   JSValue result;
   if (package_json_path) {
-    // Remove './' prefix if present for cleaner output
-    char* clean_path = package_json_path;
-    if (strstr(package_json_path, "/./") != NULL) {
-      // Replace "/./" with "/" in the path
-      size_t len = strlen(package_json_path);
-      char* temp = malloc(len + 1);
-      if (temp) {
-        char* src = (char*)package_json_path;
-        char* dst = temp;
-        while (*src) {
-          if (strncmp(src, "/./", 3) == 0) {
-            *dst++ = '/';
-            src += 3;
-          } else {
-            *dst++ = *src++;
-          }
-        }
-        *dst = '\0';
-        free(package_json_path);
-        clean_path = temp;
+    // Collapse redundant "." segments ("a/./b" -> "a/b", "a/." -> "a").
+    // Must be separator-agnostic: on Windows the resolved path is
+    // "C:\\dir\\.\\package.json".
+    char* src = package_json_path;
+    char* dst = package_json_path;
+    while (*src) {
+      if ((*src == '/' || *src == '\\') && src[1] == '.' &&
+          (src[2] == '/' || src[2] == '\\')) {
+        *dst++ = *src;
+        src += 3;
+      } else {
+        *dst++ = *src++;
       }
     }
-    result = JS_NewString(ctx, clean_path);
-    free(clean_path);
+    *dst = '\0';
+    size_t clean_len = strlen(package_json_path);
+    if (clean_len >= 2 && package_json_path[clean_len - 1] == '.' &&
+        (package_json_path[clean_len - 2] == '/' || package_json_path[clean_len - 2] == '\\')) {
+      package_json_path[clean_len - 2] = '\0';
+    }
+    result = JS_NewString(ctx, package_json_path);
+    free(package_json_path);
   } else {
     result = JS_UNDEFINED;
   }

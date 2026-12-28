@@ -17,6 +17,12 @@ function assert(condition, message) {
 function test_exec_shell_pipe() {
   console.log('\nTest: exec() with shell pipe');
 
+  if (process.platform === 'win32') {
+    // cmd.exe has no `|` + `$VAR` + `A=1 &&` POSIX shell syntax.
+    console.log('  (skipped on Windows: POSIX shell semantics)');
+    return;
+  }
+
   child_process.exec('echo "hello" | cat', (error, stdout, stderr) => {
     assert(!error, 'Shell pipe command executed without error');
     assert(
@@ -28,6 +34,11 @@ function test_exec_shell_pipe() {
 
 function test_exec_shell_env_var() {
   console.log('\nTest: exec() with environment variable expansion');
+
+  if (process.platform === 'win32') {
+    console.log('  (skipped on Windows: POSIX shell semantics)');
+    return;
+  }
 
   child_process.exec(
     'echo "$TEST_VAR"',
@@ -45,6 +56,11 @@ function test_exec_shell_env_var() {
 function test_exec_shell_complex() {
   console.log('\nTest: exec() with complex shell command');
 
+  if (process.platform === 'win32') {
+    console.log('  (skipped on Windows: POSIX shell semantics)');
+    return;
+  }
+
   child_process.exec('A=123 && echo "Value: $A"', (error, stdout, stderr) => {
     assert(!error, 'Complex shell command executed without error');
     assert(
@@ -56,6 +72,11 @@ function test_exec_shell_complex() {
 
 function test_exec_shell_redirect() {
   console.log('\nTest: exec() with shell redirection');
+
+  if (process.platform === 'win32') {
+    console.log('  (skipped on Windows: POSIX shell semantics)');
+    return;
+  }
 
   child_process.exec('echo "test" 2>&1', (error, stdout, stderr) => {
     assert(!error, 'Shell redirection executed without error');

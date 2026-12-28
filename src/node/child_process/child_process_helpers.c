@@ -16,6 +16,8 @@ const char* signal_name(int signal_num) {
       return "SIGTERM";
     case SIGINT:
       return "SIGINT";
+    case SIGKILL:
+      return "SIGKILL";
     default:
       return NULL;
   }
@@ -77,6 +79,8 @@ int signal_from_name(const char* name) {
     return SIGTERM;
   if (strcmp(name, "SIGINT") == 0)
     return SIGINT;
+  if (strcmp(name, "SIGKILL") == 0)
+    return SIGKILL;
   return -1;
 #else
   if (strcmp(name, "SIGHUP") == 0)

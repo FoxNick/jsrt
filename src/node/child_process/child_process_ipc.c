@@ -104,8 +104,12 @@ static void on_ipc_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf)
       state->connected = false;
       state->child->connected = false;
 
-      // Emit 'disconnect' event (no additional arguments)
+      // Keep the JS property in sync: child.connected must read false when the
+      // channel goes away on its own (child exited), not only after disconnect().
       JSContext* ctx = state->child->ctx;
+      JS_SetPropertyStr(ctx, state->child->child_obj, "connected", JS_FALSE);
+
+      // Emit 'disconnect' event (no additional arguments)
       emit_event(ctx, state->child->child_obj, "disconnect", 0, NULL);
     }
 
