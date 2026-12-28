@@ -5,6 +5,8 @@
  * Tests integration with os, fs, and crypto modules
  */
 
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 const assert = require('jsrt:assert');
 
 console.log('Starting cross-module integration tests...');
@@ -104,7 +106,7 @@ function runIntegrationTests(constants, os, fs, crypto) {
     }
 
     // 3b: Test fs.access with constants
-    const testFile = '/tmp/test_constants_integration_' + Date.now();
+    const testFile = __tmp + '/test_constants_integration_' + Date.now();
     try {
       // Try to check access on non-existent file
       fs.accessSync(testFile, constants.F_OK);

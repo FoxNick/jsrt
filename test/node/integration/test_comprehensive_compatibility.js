@@ -1,3 +1,5 @@
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 const assert = require('jsrt:assert');
 
 // console.log('=== Comprehensive Node.js Compatibility Assessment ===');
@@ -230,7 +232,8 @@ testModule('node:querystring', [
   },
   function testQuerystringEscape() {
     const qs = require('node:querystring');
-    assert.strictEqual(qs.escape('hello world'), 'hello+world');
+    // Node v22 querystring.escape aliases encodeURIComponent -> space becomes %20.
+    assert.strictEqual(qs.escape('hello world'), 'hello%20world');
   },
   function testQuerystringUnescape() {
     const qs = require('node:querystring');
@@ -244,8 +247,8 @@ testModule('node:fs', [
     const fs = require('node:fs');
     try {
       // Create a test file first
-      fs.writeFileSync('/tmp/test_file.txt', 'test content');
-      const content = fs.readFileSync('/tmp/test_file.txt', 'utf8');
+      fs.writeFileSync(__tmp + '/test_file.txt', 'test content');
+      const content = fs.readFileSync(__tmp + '/test_file.txt', 'utf8');
       assert.strictEqual(content.trim(), 'test content');
     } catch (error) {
       if (error.message.includes('FILE_NOT_FOUND')) {
@@ -260,8 +263,8 @@ testModule('node:fs', [
   function testFsWriteFileSync() {
     const fs = require('node:fs');
     try {
-      fs.writeFileSync('/tmp/test_write.txt', 'write test');
-      const content = fs.readFileSync('/tmp/test_write.txt', 'utf8');
+      fs.writeFileSync(__tmp + '/test_write.txt', 'write test');
+      const content = fs.readFileSync(__tmp + '/test_write.txt', 'utf8');
       assert.strictEqual(content.trim(), 'write test');
     } catch (error) {
       if (error.message.includes('FILE_NOT_FOUND')) {

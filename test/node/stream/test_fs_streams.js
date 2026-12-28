@@ -2,6 +2,8 @@
  * Test fs.createReadStream() and fs.createWriteStream()
  */
 
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 const fs = require('node:fs');
 
 // Test 1: Basic createReadStream
@@ -33,7 +35,7 @@ try {
 // Test 2: Basic createWriteStream
 console.log('\nTest 2: fs.createWriteStream() basic functionality');
 try {
-  const tmpFile = '/tmp/jsrt_test_write_stream.txt';
+  const tmpFile = __tmp + '/jsrt_test_write_stream.txt';
   const writeStream = fs.createWriteStream(tmpFile);
 
   if (!writeStream) {
@@ -72,7 +74,7 @@ try {
 console.log('\nTest 3: Piping from readStream to writeStream');
 try {
   const srcFile = __filename;
-  const tmpFile = '/tmp/jsrt_test_pipe.txt';
+  const tmpFile = __tmp + '/jsrt_test_pipe.txt';
 
   const readStream = fs.createReadStream(srcFile);
   const writeStream = fs.createWriteStream(tmpFile);

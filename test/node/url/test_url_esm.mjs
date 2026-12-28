@@ -1,4 +1,6 @@
 // Test URL module ES module imports
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 import {
   URL,
   URLSearchParams,
@@ -96,7 +98,7 @@ try {
 
 // Test 7: pathToFileURL via named import
 try {
-  const fileUrl = pathToFileURL('/tmp/test.txt');
+  const fileUrl = pathToFileURL(__tmp + '/test.txt');
   assertEquals(fileUrl.protocol, 'file:', 'pathToFileURL named import works');
 } catch (e) {
   console.log('FAIL: pathToFileURL named import failed:', e.message);

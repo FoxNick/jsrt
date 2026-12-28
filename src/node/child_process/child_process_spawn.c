@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <unistd.h>
 #include "../../util/debug.h"
 #include "child_process_internal.h"
 
@@ -180,13 +181,30 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   uv_options.exit_cb = on_process_exit;
   uv_options.file = command;
 
+#if defined(__ANDROID__)
+  // Android: SELinux blocks exec of binaries in app data dirs, so spawn
+  // through the system linker64 (the same way tests are run manually).
+  const char* android_linker = "/apex/com.android.runtime/bin/linker64";
+  bool use_linker = (access(android_linker, X_OK) == 0 && command[0] == '/');
+  if (use_linker) {
+    uv_options.file = android_linker;
+  }
+#endif
+
   // Build args array: [command, ...args, NULL]
+  // On Android the command is loaded by linker64, so the argv becomes
+  // [linker, command, ...args, NULL] (argv[0] of the program is still command).
   int arg_count = 1;  // command
   if (args) {
     for (char** p = args; *p; p++)
       arg_count++;
   }
-  char** uv_args = malloc(sizeof(char*) * (arg_count + 1));
+#if defined(__ANDROID__)
+  int prefix = use_linker ? 1 : 0;
+#else
+  int prefix = 0;
+#endif
+  char** uv_args = malloc(sizeof(char*) * (arg_count + prefix + 1));
   if (!uv_args) {
     js_free(ctx, child);
     JS_FreeValue(ctx, child_obj);
@@ -194,13 +212,18 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
     free_spawn_options(ctx, &options);
     return JS_ThrowOutOfMemory(ctx);
   }
-  uv_args[0] = (char*)command;
+#if defined(__ANDROID__)
+  if (prefix) {
+    uv_args[0] = (char*)android_linker;
+  }
+#endif
+  uv_args[prefix] = (char*)command;
   if (args) {
     for (int i = 0; args[i]; i++) {
-      uv_args[i + 1] = args[i];
+      uv_args[prefix + 1 + i] = args[i];
     }
   }
-  uv_args[arg_count] = NULL;
+  uv_args[arg_count + prefix] = NULL;
 
   uv_options.args = uv_args;
   // If no env specified, inherit parent environment

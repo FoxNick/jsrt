@@ -9,6 +9,8 @@
  * - promises.mkdir (Promise-based)
  */
 
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 console.log('🧪 fs.mkdir recursive options test\n');
 
 try {
@@ -20,7 +22,7 @@ try {
   console.log('✅ Modules loaded successfully');
 
   // Test configuration
-  const testBase = '/tmp/jsrt_mkdir_test_' + Date.now();
+  const testBase = __tmp + '/jsrt_mkdir_test_' + Date.now();
   const testPaths = {
     simple: path.join(testBase, 'simple'),
     recursive: path.join(testBase, 'recursive', 'aaa', 'bbb', 'ccc'),

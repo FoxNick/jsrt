@@ -1,4 +1,6 @@
 // Test URL utility functions from node:url module
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 const url = require('node:url');
 
 let passed = 0;
@@ -167,7 +169,7 @@ try {
 
 // Test 13: pathToFileURL returns URL object
 try {
-  const fileUrl2 = url.pathToFileURL('/tmp/test.txt');
+  const fileUrl2 = url.pathToFileURL(__tmp + '/test.txt');
   assert(fileUrl2 instanceof url.URL, 'pathToFileURL: returns URL object');
   assertEquals(fileUrl2.protocol, 'file:', 'pathToFileURL: correct protocol');
 } catch (e) {

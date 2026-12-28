@@ -5,6 +5,8 @@
  * Tests compatibility between constants module and os, fs, crypto modules
  */
 
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 const assert = require('jsrt:assert');
 
 console.log('Starting Node.js constants compatibility tests...');
@@ -335,7 +337,7 @@ try {
 console.log('Test 7: Cross-module usage scenarios');
 try {
   // Scenario 1: Using constants.errno with fs operations
-  const testFile = '/tmp/test_constants_compat_' + Date.now();
+  const testFile = __tmp + '/test_constants_compat_' + Date.now();
 
   try {
     // Try to access a non-existent file

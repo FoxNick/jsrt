@@ -16,7 +16,8 @@ const char* get_dns_error_code(int status) {
     case UV_EAI_MEMORY:
       return "ENOMEM";
     case UV_EAI_NODATA:
-      return "ENODATA";
+      // Node.js maps EAI_NODATA to ENOTFOUND (see node/lib/dns.js).
+      return "ENOTFOUND";
     case UV_EAI_NONAME:
       return "ENOTFOUND";
     case UV_EAI_SERVICE:

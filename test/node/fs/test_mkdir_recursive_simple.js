@@ -5,6 +5,8 @@
  * Tests the core functionality without complex cleanup
  */
 
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 console.log('🧪 Simple fs.mkdir recursive options test\n');
 
 try {
@@ -15,7 +17,7 @@ try {
 
   console.log('✅ Modules loaded successfully');
 
-  const testBase = '/tmp/jsrt_simple_test_' + Date.now();
+  const testBase = __tmp + '/jsrt_simple_test_' + Date.now();
   let passedTests = 0;
   let totalTests = 0;
 
@@ -87,7 +89,7 @@ try {
   // Test 5: Original issue case
   test('Original issue case - promises.mkdir', () => {
     // This is the exact case that was failing before the fix
-    const promise = fs.promises.mkdir('/tmp/aaa/bbb/ccc', { recursive: true });
+    const promise = fs.promises.mkdir(__tmp + '/aaa/bbb/ccc', { recursive: true });
     if (typeof promise.then !== 'function') {
       throw new Error('Promise not returned');
     }

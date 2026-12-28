@@ -2,6 +2,8 @@
  * Test suite for Module._resolveFilename()
  */
 
+const __os = require('node:os');
+const __tmp = __os.tmpdir();
 const { Module } = require('node:module');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -29,7 +31,7 @@ try {
 
 // Test 3: Absolute path resolution
 try {
-  const testFile = '/tmp/test.js';
+  const testFile = __tmp + '/test.js';
   // Create test file if it doesn't exist
   try {
     fs.writeFileSync(testFile, 'module.exports = {};');
