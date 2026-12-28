@@ -7,6 +7,7 @@
 #include "../util/jsutils.h"
 #include "../util/macro.h"
 #include "../node/process/process.h"
+#include "../node/process/process_node.h"
 #include "../node/node_modules.h"
 
 typedef struct JSRT_Timer {
@@ -326,20 +327,24 @@ void jsrt_on_timer_callback(uv_timer_t* uv_timer) {
   JSRT_RuntimeFreeValue(timer->rt, ret);
 
   /*
-   * Microtasks scheduled by this callback are NOT drained here.
-   *
-   * Node performs one microtask checkpoint per loop turn, after the whole
-   * timers phase has run - not after each individual timer callback. Draining
-   * per callback interleaved promise reactions between sibling timers:
+   * Node runs a microtask checkpoint after EVERY timer callback, not once
+   * per loop turn: a promise reaction scheduled by a timer callback is
+   * drained before the next timer callback runs.
    *
    *   setTimeout(() => { log('T1'); Promise.resolve().then(() => log('M1')); }, 0);
    *   setTimeout(() => log('T2'), 0);
    *
-   * Node logs "T1 T2 M1"; draining per callback logs "T1 M1 T2".
-   *
-   * JSRT_RuntimeRun() drains the queue once per uv_run() turn, which is the
-   * Node-equivalent checkpoint.
+   * Node logs "T1 M1 T2", so drain the job queue here (nextTick first, then
+   * promise jobs) before returning to the timers phase.
    */
+  if (timer->rt) {
+    JSRuntime* qjs_runtime = JS_GetRuntime(timer->rt->ctx);
+    while (jsrt_process_has_next_tick(timer->rt->ctx) || JS_IsJobPending(qjs_runtime)) {
+      if (!JSRT_RuntimeRunTicket(timer->rt)) {
+        break;
+      }
+    }
+  }
 
   if (!timer->is_interval && !uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
     // One-shot timer has fired: remove it from the id registry before freeing

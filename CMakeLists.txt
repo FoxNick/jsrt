@@ -148,8 +148,14 @@ set(QJS_TURBO_DIR "${CMAKE_SOURCE_DIR}/deps/quickjs-turbo")
 set(QJS_TURBO_INC "${QJS_TURBO_DIR}/include")
 include_directories(src ${QJS_TURBO_INC} deps/libuv/include deps/libuv/src deps/readline deps/llhttp/build deps/wasm3 deps/zlib deps/ada/singleheader)
 
-# 让所有 C/C++ 翻译单元在 quickjs.h 之后自动获得 API 兼容映射（Bellard -> NG 命名）
-add_definitions(-include quickjs-compat.h)
+# 让所有 C/C++ 翻译单元在 quickjs.h 之后自动获得 API 兼容映射（Bellard -> NG 命名）。
+#
+# Applied per target (jsrtcore / jsrt) instead of add_definitions(): a directory
+# level -include would also be inherited by the vendored QuickJS-Turbo source
+# tree when JSRT_ENGINE_FROM_SOURCE=ON, where the Bellard->NG macros rewrite
+# JS_NewClassID / JS_IsError / JS_IsArray into one-argument forms and break the
+# engine's own definitions.
+set(JSRT_COMPAT_INCLUDE "${CMAKE_SOURCE_DIR}/deps/quickjs-turbo/include/quickjs-compat.h")
 
 # Windows/MinGW: 强制注入 POSIX shim（strndup/readlink/strnlen），仅 WIN32
 if(WIN32)
@@ -163,22 +169,74 @@ file(STRINGS VERSION JSRT_VERSION)
 set(QUICKJS_VERSION "0.17.0+turbo")
 message(STATUS "QUICKJS_VERSION: '${QUICKJS_VERSION}' (QuickJS-Turbo / NG)")
 
-# 选择预编译库：Android 用 arm64，其余按本机架构
-# 允许通过 -DQJS_TURBO_LIB=<path> 显式覆盖，用于 linux arm64 / android x86_64 /
-# win64 等默认映射无法覆盖的平台。默认值保持不变，不影响既有构建。
-if(NOT DEFINED QJS_TURBO_LIB OR QJS_TURBO_LIB STREQUAL "")
-    if(ANDROID)
-        set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/arm64/libqjs.a")
-    else()
-        set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/x86_64/libqjs.a")
+# Engine selection.
+#
+# Two ways to obtain the QuickJS-Turbo engine:
+#   1. JSRT_ENGINE_FROM_SOURCE=ON -- compile deps/quickjs-turbo/source with the
+#      current toolchain. This is the only correct option for targets the
+#      checked-in archives cannot serve (Windows COFF, Android Bionic, and
+#      Android x86_64, which the vendored lib/arm64 archive does not cover).
+#   2. default -- link one of the checked-in archives (Linux glibc only:
+#      lib/x86_64/libqjs.a and lib/arm64/libqjs.a).
+# -DQJS_TURBO_LIB=<path> still overrides the archive choice.
+option(JSRT_ENGINE_FROM_SOURCE "Build QuickJS-Turbo from the vendored source instead of the prebuilt archive" OFF)
+
+if(JSRT_ENGINE_FROM_SOURCE)
+    # The engine is built with the active toolchain and its own platform backend
+    # (LINUX_X86_64 / LINUX_AARCH64 / ANDROID_ARM64 / WIN_X86_64 / PORTABLE).
+    # jsrt's directory-scoped flags are hidden from the subdirectory: the vendored
+    # tree configures its own, and -include quickjs-compat.h (a Bellard->NG mapping
+    # that rewrites JS_NewClassID / JS_IsError / JS_IsArray into one-argument
+    # forms) would otherwise break the engine's own definitions.
+    get_directory_property(_jsrt_saved_defs COMPILE_DEFINITIONS)
+    get_directory_property(_jsrt_saved_opts COMPILE_OPTIONS)
+    set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "")
+    set_property(DIRECTORY PROPERTY COMPILE_OPTIONS "")
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Engine is linked statically" FORCE)
+    set(QJS_ENABLE_TURBO ON CACHE BOOL "QuickJS-Turbo VM" FORCE)
+    set(QJS_BUILD_CLI OFF CACHE BOOL "Engine library only" FORCE)
+    set(QJS_BUILD_LIBC OFF CACHE BOOL "jsrt supplies its own std helpers" FORCE)
+    set(QJS_ENABLE_INSTALL OFF CACHE BOOL "No install rules" FORCE)
+    set(QJS_ENABLE_GC_STRESS OFF CACHE BOOL "" FORCE)
+    # The checked-in archives were built with this backport; jsrt's ALS module
+    # calls JS_GetAsyncLocalSnapshot / JS_SwapAsyncLocalSnapshot, so the source
+    # build must match or the link fails.
+    set(QJS_ASYNC_LOCAL_STORAGE ON CACHE BOOL "AsyncLocalStorage snapshot backport" FORCE)
+    add_subdirectory("${QJS_TURBO_DIR}/source" "${CMAKE_BINARY_DIR}/quickjs-turbo" EXCLUDE_FROM_ALL)
+    set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS ${_jsrt_saved_defs})
+    set_property(DIRECTORY PROPERTY COMPILE_OPTIONS ${_jsrt_saved_opts})
+    if(NOT TARGET qjs)
+        message(FATAL_ERROR "QuickJS-Turbo source build did not produce the 'qjs' target")
     endif()
+    add_library(quickjs ALIAS qjs)
+    # No archive to inspect with nm: the engine has no quickjs-libc.c, so the
+    # js_std_dump_error shim in src/util/js_std_compat.c is used.
+    set(QJS_TURBO_LIB "")
+    set(_jsrt_engine_native_dump_error OFF)
+    message(STATUS "QuickJS-Turbo library: built from vendored source")
+else()
+    if(NOT DEFINED QJS_TURBO_LIB OR QJS_TURBO_LIB STREQUAL "")
+        if(ANDROID)
+            set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/arm64/libqjs.a")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+            # Native linux arm64 (and any other non-Android aarch64 target) must use
+            # the aarch64 archive: the x86_64 one fails to link with
+            # "Relocations in generic ELF (EM: 62)". Previously this branch always
+            # picked x86_64, so every native arm64 build required an explicit
+            # -DQJS_TURBO_LIB=... override.
+            set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/arm64/libqjs.a")
+        else()
+            set(QJS_TURBO_LIB "${QJS_TURBO_DIR}/lib/x86_64/libqjs.a")
+        endif()
+    endif()
+    if(NOT EXISTS "${QJS_TURBO_LIB}")
+        message(FATAL_ERROR "QuickJS-Turbo prebuilt library missing: ${QJS_TURBO_LIB}")
+    endif()
+    add_library(quickjs STATIC IMPORTED GLOBAL)
+    set_target_properties(quickjs PROPERTIES IMPORTED_LOCATION "${QJS_TURBO_LIB}")
+    set(_jsrt_engine_native_dump_error ON)
+    message(STATUS "QuickJS-Turbo library: ${QJS_TURBO_LIB}")
 endif()
-if(NOT EXISTS "${QJS_TURBO_LIB}")
-    message(FATAL_ERROR "QuickJS-Turbo prebuilt library missing: ${QJS_TURBO_LIB}")
-endif()
-add_library(quickjs STATIC IMPORTED GLOBAL)
-set_target_properties(quickjs PROPERTIES IMPORTED_LOCATION "${QJS_TURBO_LIB}")
-message(STATUS "QuickJS-Turbo library: ${QJS_TURBO_LIB}")
 
 # dbuf 由 jsrt 自带的独立实现 src/util/dbuf.c 提供（纯 C 标准库，引擎无关）。
 # 不依赖 deps/quickjs（Bellard/qjs_final 引擎），确保本工程与 qjs_final 源完全独立。
@@ -875,19 +933,23 @@ list(REMOVE_ITEM JSRT_HTTP_FILES
 # Node). Some prebuilt libs (e.g. the NDK-rebuilt Android arm64 lib) omit
 # quickjs-libc.c and thus do NOT export it; in that case keep the hand-written
 # shim so linking still succeeds. Detect the symbol from the selected library.
-find_program(QJS_NM_TOOL nm)
-if(QJS_NM_TOOL)
-    execute_process(
-        COMMAND ${QJS_NM_TOOL} -g "${QJS_TURBO_LIB}"
-        OUTPUT_VARIABLE _qjs_symbols
-        ERROR_QUIET)
-    if(_qjs_symbols MATCHES " T js_std_dump_error")
-        list(REMOVE_ITEM JSRT_UTIL_FILES
-            "${CMAKE_SOURCE_DIR}/src/util/js_std_compat.c")
-        message(STATUS "js_std_dump_error: using engine-native symbol from ${QJS_TURBO_LIB}")
-    else()
-        message(STATUS "js_std_dump_error: lib has no native symbol, using js_std_compat shim")
+if(_jsrt_engine_native_dump_error)
+    find_program(QJS_NM_TOOL nm)
+    if(QJS_NM_TOOL)
+        execute_process(
+            COMMAND ${QJS_NM_TOOL} -g "${QJS_TURBO_LIB}"
+            OUTPUT_VARIABLE _qjs_symbols
+            ERROR_QUIET)
+        if(_qjs_symbols MATCHES " T js_std_dump_error")
+            list(REMOVE_ITEM JSRT_UTIL_FILES
+                "${CMAKE_SOURCE_DIR}/src/util/js_std_compat.c")
+            message(STATUS "js_std_dump_error: using engine-native symbol from ${QJS_TURBO_LIB}")
+        else()
+            message(STATUS "js_std_dump_error: lib has no native symbol, using js_std_compat shim")
+        endif()
     endif()
+else()
+    message(STATUS "js_std_dump_error: engine built from source, using js_std_compat shim")
 endif()
 # Add unified core and static HTTP implementations
 list(APPEND JSRT_CRYPTO_FILES "${CMAKE_SOURCE_DIR}/src/crypto/crypto_unified.c")
@@ -1036,8 +1098,12 @@ add_library(jsrtcore STATIC ${JSRT_LIB_FILES})
 # errors (zlib data errors, I/O, loaders), but quickjs-turbo marks
 # InternalError as uncatchable by JS code. Force-include a shim remapping it
 # to the catchable JS_ThrowPlainError in every jsrtcore TU.
+# NOTE: target_compile_options() de-duplicates identical list entries, which
+# collapses two bare "-include <file>" pairs into a single -include. The SHELL:
+# prefix keeps each pair as one distinct item.
 target_compile_options(jsrtcore
-    PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/compat_error_shim.h)
+    PRIVATE "SHELL:-include ${JSRT_COMPAT_INCLUDE}"
+            "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/compat_error_shim.h")
 target_compile_definitions(jsrtcore PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
 if(JSRT_NODE_COMPAT)
     target_compile_definitions(jsrtcore PRIVATE JSRT_NODE_COMPAT)
@@ -1060,6 +1126,7 @@ if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
     message(STATUS "ARM64 real-TLS alignment stub enabled (PT_TLS -> 0x40)")
 endif()
 target_compile_definitions(jsrt PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
+target_compile_options(jsrt PRIVATE "SHELL:-include ${JSRT_COMPAT_INCLUDE}")
 target_link_libraries(jsrt ${JSRT_LINK_LIBS})
 if(ANDROID)
     # 静态链接 x86_64 下 Bionic 无真实 TLS，free_guard 的返回地址捕获会崩溃；

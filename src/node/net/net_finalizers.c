@@ -8,11 +8,23 @@ typedef struct DeferredCleanup {
   struct DeferredCleanup* next;
 } DeferredCleanup;
 
-static DeferredCleanup* deferred_cleanup_head = NULL;
+// Fallback list used only when no runtime can be resolved from a context.
+// Normally each runtime owns its own list (JSRT_Runtime::net_deferred_head) so
+// that tearing down one runtime (e.g. a worker thread) never frees net structs
+// belonging to another runtime.
+static DeferredCleanup* g_deferred_cleanup_head = NULL;
 
-static void add_deferred_cleanup(void* ptr, char* string1, char* string2) {
+static DeferredCleanup** deferred_head_for_ctx(JSContext* ctx) {
+  if (!ctx) return &g_deferred_cleanup_head;
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+  if (!rt) return &g_deferred_cleanup_head;
+  return (DeferredCleanup**)&rt->net_deferred_head;
+}
+
+static void add_deferred_cleanup(JSContext* ctx, void* ptr, char* string1, char* string2) {
+  DeferredCleanup** head = deferred_head_for_ctx(ctx);
   // Check if this pointer is already in the list to prevent double-free
-  DeferredCleanup* current = deferred_cleanup_head;
+  DeferredCleanup* current = *head;
   while (current) {
     if (current->ptr == ptr) {
       // Already in list, don't add again
@@ -29,8 +41,8 @@ static void add_deferred_cleanup(void* ptr, char* string1, char* string2) {
     node->ptr = ptr;
     node->string1 = string1;
     node->string2 = string2;
-    node->next = deferred_cleanup_head;
-    deferred_cleanup_head = node;
+    node->next = *head;
+    *head = node;
   }
 }
 
@@ -47,8 +59,9 @@ void jsrt_net_add_active_socket_ref(JSContext* ctx, JSNetConnection* conn) {
   JS_FreeValue(ctx, global);
 }
 
-void jsrt_net_cleanup_deferred(void) {
-  DeferredCleanup* current = deferred_cleanup_head;
+void jsrt_net_cleanup_deferred(JSRT_Runtime* rt) {
+  DeferredCleanup** head = rt ? (DeferredCleanup**)&rt->net_deferred_head : &g_deferred_cleanup_head;
+  DeferredCleanup* current = *head;
   while (current) {
     DeferredCleanup* next = current->next;
     JSRT_Debug("jsrt_net_cleanup_deferred: freeing ptr=%p string1=%p string2=%p", current->ptr, current->string1,
@@ -62,7 +75,7 @@ void jsrt_net_cleanup_deferred(void) {
       free(current->string2);
     }
     // Release the server SSL_CTX (HTTPS) before freeing the struct.
-    {
+    if (current->ptr) {
       uint32_t tag = *(uint32_t*)current->ptr;
       if (tag == NET_TYPE_SERVER) {
         JSNetServer* srv = (JSNetServer*)current->ptr;
@@ -78,7 +91,7 @@ void jsrt_net_cleanup_deferred(void) {
     free(current);
     current = next;
   }
-  deferred_cleanup_head = NULL;
+  *head = NULL;
 }
 
 // Timer close callback - frees timer memory and decrements close count
@@ -97,7 +110,7 @@ void socket_timeout_timer_close_callback(uv_handle_t* handle) {
     }
     if (conn->close_count == 0) {
       // Defer freeing until after loop closes to avoid use-after-free in uv_walk
-      add_deferred_cleanup(conn, conn->host, conn->encoding);
+      add_deferred_cleanup(conn->ctx, conn, conn->host, conn->encoding);
       // Mark as -1 to indicate cleanup has been deferred
       conn->close_count = -1;
     }
@@ -115,7 +128,7 @@ void socket_close_callback(uv_handle_t* handle) {
     if (conn->close_count == 0) {
       // Defer freeing until after loop closes to avoid use-after-free in uv_walk
       JSRT_Debug("socket_close_callback: deferring cleanup for conn=%p", conn);
-      add_deferred_cleanup(conn, conn->host, conn->encoding);
+      add_deferred_cleanup(conn->ctx, conn, conn->host, conn->encoding);
       // Mark as -1 to indicate cleanup has been deferred
       // This prevents finalizer from trying to defer cleanup again
       conn->close_count = -1;
@@ -229,7 +242,7 @@ void js_socket_finalizer(JSRuntime* rt, JSValue val) {
     // Defer freeing even if no handles to close, to avoid use-after-free in uv_walk
     if (conn->close_count == 0) {
       JSRT_Debug("js_socket_finalizer: no handles to close, adding to deferred cleanup for conn=%p", conn);
-      add_deferred_cleanup(conn, conn->host, conn->encoding);
+      add_deferred_cleanup(conn->ctx, conn, conn->host, conn->encoding);
     }
   } else {
     JSRT_Debug("js_socket_finalizer: close_count=%d, cleanup already initiated for conn=%p", conn->close_count, conn);
@@ -250,7 +263,7 @@ void server_callback_timer_close_callback(uv_handle_t* handle) {
     server->close_count--;
     if (server->close_count == 0) {
       // Defer freeing until after loop closes to avoid use-after-free in uv_walk
-      add_deferred_cleanup(server, server->host, NULL);
+      add_deferred_cleanup(server->ctx, server, server->host, NULL);
       // Mark as -1 to indicate cleanup has been deferred
       server->close_count = -1;
     }
@@ -265,7 +278,7 @@ void server_close_callback(uv_handle_t* handle) {
     server->close_count--;
     if (server->close_count == 0) {
       // Defer freeing until after loop closes to avoid use-after-free in uv_walk
-      add_deferred_cleanup(server, server->host, NULL);
+      add_deferred_cleanup(server->ctx, server, server->host, NULL);
       // Mark as -1 to indicate cleanup has been deferred
       server->close_count = -1;
     }
@@ -351,7 +364,7 @@ void js_server_finalizer(JSRuntime* rt, JSValue val) {
       free(server);
     } else {
       // Normal path: no handles to close, defer cleanup
-      add_deferred_cleanup(server, server->host, NULL);
+      add_deferred_cleanup(server->ctx, server, server->host, NULL);
     }
   }
 }

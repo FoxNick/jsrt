@@ -43,13 +43,28 @@ typedef struct DeferredContext {
   struct DeferredContext* next;
 } DeferredContext;
 
-static DeferredContext* s_deferred_head = NULL;
-static uv_timer_t* s_deferred_timer = NULL;
-static bool s_deferred_timer_init_done = false;
+// Per-runtime state: a child context belongs to exactly one JSRuntime, so the
+// queue and its timer must be per-runtime too. Process-global statics let one
+// runtime's teardown (e.g. a worker thread) free another runtime's contexts.
+typedef struct VmDeferredState {
+  DeferredContext* head;
+  uv_timer_t* timer;
+  bool timer_init_done;
+} VmDeferredState;
+
+static VmDeferredState* vm_deferred_state(JSRT_Runtime* rt) {
+  if (!rt) return NULL;
+  if (!rt->vm_deferred_state) {
+    rt->vm_deferred_state = calloc(1, sizeof(VmDeferredState));
+  }
+  return (VmDeferredState*)rt->vm_deferred_state;
+}
 
 static void js_vm_deferred_timer_cb(uv_timer_t* handle) {
-  DeferredContext* node = s_deferred_head;
-  s_deferred_head = NULL;
+  VmDeferredState* st = (VmDeferredState*)handle->data;
+  if (!st) return;
+  DeferredContext* node = st->head;
+  st->head = NULL;
   while (node) {
     DeferredContext* next = node->next;
     // Run pending jobs for this context before freeing, so that
@@ -72,7 +87,8 @@ static void js_vm_deferred_timer_cb(uv_timer_t* handle) {
 static void js_vm_defer_context_free(JSContext* child_ctx) {
   JSRuntime* qjs_rt = JS_GetRuntime(child_ctx);
   JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(qjs_rt);
-  if (!jsrt_rt || !jsrt_rt->uv_loop) {
+  VmDeferredState* st = vm_deferred_state(jsrt_rt);
+  if (!st || !jsrt_rt->uv_loop) {
     int drained = 0;
     while (JS_IsJobPending(qjs_rt) && drained < 1000) {
       JSContext* job_ctx;
@@ -83,46 +99,51 @@ static void js_vm_defer_context_free(JSContext* child_ctx) {
     JS_FreeContext(child_ctx);
     return;
   }
-  if (!s_deferred_timer_init_done) {
-    s_deferred_timer = malloc(sizeof(uv_timer_t));
-    if (!s_deferred_timer) { JS_FreeContext(child_ctx); return; }
-    uv_timer_init(jsrt_rt->uv_loop, s_deferred_timer);
-    s_deferred_timer_init_done = true;
+  if (!st->timer_init_done) {
+    st->timer = malloc(sizeof(uv_timer_t));
+    if (!st->timer) { JS_FreeContext(child_ctx); return; }
+    uv_timer_init(jsrt_rt->uv_loop, st->timer);
+    st->timer->data = st;
+    st->timer_init_done = true;
   }
   DeferredContext* node = malloc(sizeof(DeferredContext));
   if (!node) { JS_FreeContext(child_ctx); return; }
   node->ctx = child_ctx;
-  node->next = s_deferred_head;
-  s_deferred_head = node;
+  node->next = st->head;
+  st->head = node;
   // Start the timer if it's not already running.  If it is running,
   // the new context will be picked up when the timer fires.
-  if (!uv_is_active((uv_handle_t*)s_deferred_timer)) {
-    uv_timer_start(s_deferred_timer, js_vm_deferred_timer_cb,
+  if (!uv_is_active((uv_handle_t*)st->timer)) {
+    uv_timer_start(st->timer, js_vm_deferred_timer_cb,
                    DEFERRED_FREE_DELAY_MS, 0);
   }
 }
 
-void js_vm_cleanup_deferred(void) {
-  if (s_deferred_timer) {
+void js_vm_cleanup_deferred(JSRT_Runtime* rt) {
+  VmDeferredState* st = (VmDeferredState*)rt->vm_deferred_state;
+  if (!st) return;
+  if (st->timer) {
     // [vm-fix] runtime cleanup 先经 uv_walk 关闭了所有 handle（含本 timer），
     // 此处若再次 uv_close 会触发 libuv 断言 `!uv__is_closing(handle)` 崩溃。
     // 只在尚未 closing 时才主动关闭；loop 此时已停，句柄内存可直接释放。
-    if (!uv_is_closing((uv_handle_t*)s_deferred_timer)) {
-      if (uv_is_active((uv_handle_t*)s_deferred_timer)) uv_timer_stop(s_deferred_timer);
-      uv_close((uv_handle_t*)s_deferred_timer, NULL);
+    if (!uv_is_closing((uv_handle_t*)st->timer)) {
+      if (uv_is_active((uv_handle_t*)st->timer)) uv_timer_stop(st->timer);
+      uv_close((uv_handle_t*)st->timer, NULL);
     }
-    free(s_deferred_timer);
-    s_deferred_timer = NULL;
-    s_deferred_timer_init_done = false;
+    free(st->timer);
+    st->timer = NULL;
+    st->timer_init_done = false;
   }
-  DeferredContext* node = s_deferred_head;
-  s_deferred_head = NULL;
+  DeferredContext* node = st->head;
+  st->head = NULL;
   while (node) {
     DeferredContext* next = node->next;
     JS_FreeContext(node->ctx);
     free(node);
     node = next;
   }
+  free(st);
+  rt->vm_deferred_state = NULL;
 }
 
 // ------------------------------------------------------------

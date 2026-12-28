@@ -840,6 +840,14 @@ static void worker_thread_entry(void* arg) {
   }
   ws->full_rt = wrt;
   wrt->worker_script_mode = true;
+  /*
+   * Worker scripts must resolve bare builtin specifiers the same way the main
+   * runtime does: require('fs') has to work, not only require('node:fs').
+   * That mapping lives behind rt->compact_node_mode, which is off by default
+   * and was only enabled for the main runtime in jsrt.c, so every bare
+   * builtin require inside a worker failed with "Cannot find module 'fs'".
+   */
+  JSRT_RuntimeSetCompactNodeMode(wrt, true);
   JSRuntime* jrt = wrt->rt;
   JSContext* ctx = wrt->ctx;
   ws->worker_ctx = ctx;

@@ -5,6 +5,7 @@
 #include "../util/jsutils.h"
 #include "node_modules.h"
 #include "process/process.h"
+#include "process/process_node.h"
 #include "../util/js_std_dump_error_value.h"
 
 // Node.js immediate timer implementation
@@ -169,6 +170,20 @@ static void jsrt_immediate_run(NodeImmediate* immediate) {
   }
 
   JS_FreeValue(ctx, result);
+
+  /*
+   * Node runs a microtask checkpoint after every immediate callback, so a
+   * promise reaction scheduled by an immediate is drained before the next
+   * immediate or timer callback.
+   */
+  {
+    JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    if (jsrt_rt) {
+      while (jsrt_process_has_next_tick(ctx) || JS_IsJobPending(JS_GetRuntime(ctx))) {
+        if (!JSRT_RuntimeRunTicket(jsrt_rt)) break;
+      }
+    }
+  }
 
   // The immediate has run: release the libuv handle. Free the struct only
   // from the close callback -- freeing here would be a use-after-free of the

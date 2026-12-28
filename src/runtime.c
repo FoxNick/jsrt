@@ -472,10 +472,10 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   free(rt->uv_loop);
 
   // Clean up deferred net module structs after loop is closed
-  jsrt_net_cleanup_deferred();
+  jsrt_net_cleanup_deferred(rt);
 
   // Clean up deferred VM child contexts after loop is closed
-  js_vm_cleanup_deferred();
+  js_vm_cleanup_deferred(rt);
 
   JS_FreeContext(rt->ctx);
   rt->ctx = NULL;

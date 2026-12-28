@@ -48,25 +48,80 @@ JSValue js_fs_read_file_sync(JSContext* ctx, JSValueConst this_val, int argc, JS
     return JS_Throw(ctx, error);
   }
 
-  // Read file content
-  char* buffer = malloc((size_t)size + 1);
-  if (!buffer) {
-    fclose(file);
-    JS_FreeCString(ctx, path);
-    return JS_ThrowOutOfMemory(ctx);
+  /*
+   * Read the content.
+   *
+   * ftell() is not a reliable length for pseudo-files: /proc/self/status and
+   * friends report st_size == 0 even though they stream real content, so a
+   * straight fread(buffer, 1, size) returned an empty file. Node reads until
+   * EOF in that case. Read in chunks until EOF so both regular files and
+   * size-0 pseudo-files come back with their real contents.
+   */
+  char* buffer = NULL;
+  size_t read_size = 0;
+  size_t capacity = 0;
+
+  if (size > 0) {
+    capacity = (size_t)size + 1;
+    buffer = malloc(capacity);
+    if (!buffer) {
+      fclose(file);
+      JS_FreeCString(ctx, path);
+      return JS_ThrowOutOfMemory(ctx);
+    }
+    read_size = fread(buffer, 1, (size_t)size, file);
+    if (read_size != (size_t)size) {
+      free(buffer);
+      JSValue error = create_fs_error(ctx, errno, "read", path);
+      JS_FreeCString(ctx, path);
+      return JS_Throw(ctx, error);
+    }
   }
 
-  size_t read_size = fread(buffer, 1, size, file);
+  /*
+   * Content beyond the reported size (pseudo-files) is drained by this loop.
+   * For a regular file the first fread already consumed everything, so the
+   * loop exits immediately on the EOF read.
+   */
+  for (;;) {
+    if (read_size + 4096 + 1 > capacity) {
+      size_t new_capacity = capacity ? capacity * 2 : 4096 + 1;
+      while (new_capacity < read_size + 4096 + 1) new_capacity *= 2;
+      char* grown = realloc(buffer, new_capacity);
+      if (!grown) {
+        free(buffer);
+        fclose(file);
+        JS_FreeCString(ctx, path);
+        return JS_ThrowOutOfMemory(ctx);
+      }
+      buffer = grown;
+      capacity = new_capacity;
+    }
+    size_t chunk = fread(buffer + read_size, 1, 4096, file);
+    read_size += chunk;
+    if (chunk < 4096) {
+      if (ferror(file)) {
+        free(buffer);
+        fclose(file);
+        JSValue error = create_fs_error(ctx, errno, "read", path);
+        JS_FreeCString(ctx, path);
+        return JS_Throw(ctx, error);
+      }
+      break;
+    }
+  }
   fclose(file);
 
-  if (read_size != (size_t)size) {
-    free(buffer);
-    JSValue error = create_fs_error(ctx, errno, "read", path);
-    JS_FreeCString(ctx, path);
-    return JS_Throw(ctx, error);
+  if (!buffer) {
+    /* Empty file: allocate one byte so the NUL terminator below is valid. */
+    buffer = malloc(1);
+    if (!buffer) {
+      JS_FreeCString(ctx, path);
+      return JS_ThrowOutOfMemory(ctx);
+    }
   }
-
-  buffer[size] = '\0';
+  buffer[read_size] = '\0';
+  size = (long)read_size;
 
   // Check encoding option - default is to return Buffer
   bool return_string = false;

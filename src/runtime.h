@@ -20,7 +20,7 @@ typedef struct JSRT_CompileCacheConfig JSRT_CompileCacheConfig;
 // Forward declaration for hook registry
 typedef struct JSRTHookRegistry JSRTHookRegistry;
 
-typedef struct {
+typedef struct JSRT_Runtime {
   JSRuntime* rt;
   JSContext* ctx;
 
@@ -88,6 +88,18 @@ typedef struct {
   // pointer to a JSRT_DnsCache; C data only, touched from this runtime's
   // loop thread. NULL until first created lazily by the network paths.
   void* dns_cache;
+
+  // Per-runtime vm deferred-context list (vm.c). Opaque pointer to a
+  // VmDeferredState: child contexts whose parent proxy was GC'd, freed by a
+  // delayed timer. Per-runtime because a child context belongs to one runtime.
+  void* vm_deferred_state;
+
+  // Per-runtime net deferred-cleanup list (net_finalizers.c). Opaque pointer to
+  // a DeferredCleanup chain: structs whose uv handles closed while this
+  // runtime's loop was still running, freed after the loop is closed. Must be
+  // per-runtime: a worker runtime tearing down must not free another runtime's
+  // connections (the old process-global list did exactly that).
+  void* net_deferred_head;
 } JSRT_Runtime;
 
 JSRT_Runtime* JSRT_RuntimeNew();
