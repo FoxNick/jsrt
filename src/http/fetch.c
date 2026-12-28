@@ -963,11 +963,18 @@ static void https_done_cb(uv_work_t* req, int status) {
     if (ctx->saved_fd_flags >= 0) {
       fcntl(fd, F_SETFL, ctx->saved_fd_flags | O_NONBLOCK);
     }
+#ifdef _WIN32
+    /* Winsock takes a DWORD of milliseconds, not struct timeval. */
+    DWORD tv_ms = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv_ms, sizeof(tv_ms));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv_ms, sizeof(tv_ms));
+#else
     struct timeval tv;
     tv.tv_sec = 0;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
   }
 
   // If uv_queue_work was cancelled or the fetch was aborted, reject with the
