@@ -302,7 +302,13 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
     if (JS_IsFunction(ctx, emit)) {
       // Use ArrayBuffer for binary-safe data transfer
       // JS_NewStringLen corrupts binary data via UTF-8 conversion (Latin1 → UTF-8 expansion)
-      JSValue data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf->base, nread);
+      JSValue data;
+      if (conn->encoding && strlen(conn->encoding) > 0) {
+        // socket.setEncoding(): decode the chunk to a string like Node.js
+        data = JS_NewStringLen(ctx, (const char*)buf->base, (size_t)nread);
+      } else {
+        data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf->base, nread);
+      }
       JSValue args[] = {JS_NewString(ctx, "data"), data};
       JSValue result = JS_Call(ctx, emit, conn->socket_obj, 2, args);
       if (JS_IsException(result)) {
