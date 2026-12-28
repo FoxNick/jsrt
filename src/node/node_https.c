@@ -33,7 +33,9 @@ typedef struct {
   int (*SSL_CTX_use_PrivateKey_file)(void* ctx, const char* file, int type);
   int (*SSL_CTX_check_private_key)(const void* ctx);
   int (*SSL_CTX_use_certificate_chain_file)(void* ctx, const char* file);
-  void* (*BIO_new_mem_buf)(const void* buf, int len);
+  /* BoringSSL/OpenSSL take ossl_ssize_t (ssize_t) here, not int. On aarch64
+   * an int argument is zero-extended, so -1 becomes 4294967295. */
+  void* (*BIO_new_mem_buf)(const void* buf, long len);
   void* (*PEM_read_bio_X509)(void* bp, void** x, void* cb, void* u);
   void* (*PEM_read_bio_PrivateKey)(void* bp, void** x, void* cb, void* u);
   int (*SSL_CTX_use_certificate)(void* ctx, void* x);
@@ -108,7 +110,7 @@ static int load_ssl_functions(void) {
       (int (*)(const void*))SSL_CTX_check_private_key;
   ssl_funcs.SSL_CTX_use_certificate_chain_file =
       (int (*)(void*, const char*))SSL_CTX_use_certificate_chain_file;
-  ssl_funcs.BIO_new_mem_buf = (void* (*)(const void*, int))BIO_new_mem_buf;
+  ssl_funcs.BIO_new_mem_buf = (void* (*)(const void*, long))BIO_new_mem_buf;
   ssl_funcs.PEM_read_bio_X509 =
       (void* (*)(void*, void**, void*, void*))PEM_read_bio_X509;
   ssl_funcs.PEM_read_bio_PrivateKey =
@@ -168,8 +170,8 @@ static int load_ssl_certificates(void* ssl_ctx, JSContext* ctx, JSValueConst opt
     success = 1;
   } else if (ssl_funcs.BIO_new_mem_buf && ssl_funcs.PEM_read_bio_X509 && ssl_funcs.PEM_read_bio_PrivateKey) {
     // Then try PEM text (works for inline PEM strings/Buffers).
-    void* cert_bio = ssl_funcs.BIO_new_mem_buf(cert_str, -1);
-    void* key_bio = ssl_funcs.BIO_new_mem_buf(key_str, -1);
+    void* cert_bio = ssl_funcs.BIO_new_mem_buf(cert_str, (long)cert_bytes.length);
+    void* key_bio = ssl_funcs.BIO_new_mem_buf(key_str, (long)key_bytes.length);
     if (cert_bio && key_bio) {
       void* x509_cert = ssl_funcs.PEM_read_bio_X509(cert_bio, NULL, NULL, NULL);
       void* pkey = ssl_funcs.PEM_read_bio_PrivateKey(key_bio, NULL, NULL, NULL);
@@ -987,6 +989,17 @@ JSValue JSRT_InitNodeHttps(JSContext* ctx) {
       "    var writeChunks = [];\n"
       "    var req = {\n"
       "      method: method, headers: headers,\n"
+      "      // Node.js ClientRequest compatibility fields.\n"
+      "      url: url,\n"
+      "      _hostname: opts.hostname || (opts.host ? String(opts.host).split(':')[0] : undefined),\n"
+      "      _port: Number(opts.port) || 443,\n"
+      "      _keepAlive: opts.keepAlive === undefined ? true : !!opts.keepAlive,\n"
+      "      _pooled: false,\n"
+      "      // Node.js ClientRequest compatibility fields.\n"
+      "      _hostname: opts.hostname || (opts.host ? String(opts.host).split(':')[0] : undefined),\n"
+      "      _port: Number(opts.port) || 443,\n"
+      "      _keepAlive: opts.keepAlive === undefined ? true : !!opts.keepAlive,\n"
+      "      _pooled: false,\n"
       "      on: function(ev,fn){ (listeners[ev]=listeners[ev]||[]).push(fn); return this; },\n"
       "      once: function(ev,fn){ return this.on(ev,fn); },\n"
       "      off: function(ev,fn){ if(listeners[ev]) listeners[ev]=listeners[ev].filter(function(f){return f!==fn;}); return this; },\n"
