@@ -1,6 +1,8 @@
 #include <string.h>
-#include <sys/time.h>
 #include "process.h"
+#ifndef _WIN32
+#include <sys/time.h>
+#endif
 #include "process_state.h"
 
 // JS_NULL_STATIC is defined in process.h

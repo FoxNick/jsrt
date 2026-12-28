@@ -5,8 +5,13 @@
  * unavailable to static binaries (Android). Public resolvers: Alibaba and
  * Tencent first (CN-optimal), Google last. */
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <netinet/in.h>
 #include <netdb.h>
+#endif
 #include <string.h>
 
 #ifdef __cplusplus
