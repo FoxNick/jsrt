@@ -64,6 +64,42 @@
    `git ls-remote` 与本地 `git log` 对照，确认远端一致。
 5. 分支现状与合并建议见 `docs/BRANCH-AUDIT.md`。
 
+## Android 真机测试铁律（2026-12-28 实测固化）
+
+在 Android 设备上验证 jsrt Bionic 二进制时，**必须**按此方法：
+
+1. **终端选择**：默认终端是 proot（Ubuntu 24.04，`rootfs_10a003a1c1fb4bc5873ecf110f8fb4a1`），
+   它看不到真机 `/system/bin/linker64`，**不能执行 Bionic 二进制**。
+   必须用 `super_admin:list_terminals` 获取真机 shell：
+   - `builtin_1` — "Android system shell terminal"（`terminalType: shell`）
+   - 调用 `super_admin:terminal` 时指定 `"profileId": "builtin_1"`
+   身份：`uid=12554(u0_a2554)`，SELinux `u:r:untrusted_app:s0:...`。
+
+2. **为什么不能直接执行**：
+   - `/sdcard/...`：FUSE noexec，`Permission denied`
+   - `/data/user/0/app.operit/files/...`（app 私有目录）：SELinux `app_data_file`
+     禁止 `untrusted_app` exec，`Permission denied`
+   - `/data/local/tmp`：普通 app 不可写
+
+3. **唯一可行方法：用系统可信 linker64 加载 ET_DYN Bionic 二进制**：
+   ```sh
+   D=/data/user/0/app.operit/files/android-runtime/arm64-v8a
+   L=/apex/com.android.runtime/bin/linker64
+   cp /sdcard/.../jsrt $D/jsrt-test2/jsrt
+   chmod 755 $D/jsrt-test2/jsrt
+   $L $D/jsrt-test2/jsrt version      # → jsrt v0.1.0
+   $L $D/jsrt-test2/jsrt <script.js>  # 运行脚本
+   ```
+
+4. **测试脚本约定**：
+   - 测试临时目录不要用 `/tmp`（真机无此目录），用 `$D/jsrt-test2/`
+   - `process.cwd()` 返回规范路径 `/data/data/...`（与 Node/getcwd 一致），
+     断言 cwd 时必须用规范路径
+   - proot 的 `/sdcard` 与真机 shell 的 `/sdcard` 可能是不同挂载视图；
+     必要时在真机 shell 内直接 `cp`
+
+5. **一键测试入口**：`$D/jsrt-test2/run.sh`（在 `builtin_1` 终端执行）。
+
 ## 禁止事项
 
 - 禁止为了让构建通过而改 `deps/quickjs-turbo/` 的上游 `quickjs.c` 哈希锁定文件。

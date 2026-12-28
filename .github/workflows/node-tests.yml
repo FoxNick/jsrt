@@ -1,0 +1,238 @@
+name: Node test suite
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "jsrt-turbo-arm64", "main" ]
+  pull_request:
+    branches: [ "jsrt-turbo-arm64", "main" ]
+
+concurrency:
+  group: node-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 node tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config libssl-dev libffi-dev libuv1-dev
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run node test suite
+        run: |
+          set -u
+          fail=0
+          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
+            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
+            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
+              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
+            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
+              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
+            else
+              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
+            fi
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "FAIL($rc) $f"
+              tail -5 /tmp/$name.out
+              fail=$((fail+1))
+            fi
+          done
+          echo "failures=$fail"
+          if [ $fail -gt 0 ]; then exit 1; fi
+
+  linux-arm64:
+    name: Linux arm64 node tests
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config libssl-dev libffi-dev libuv1-dev
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run node test suite
+        run: |
+          set -u
+          fail=0
+          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
+            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
+            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
+              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
+            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
+              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
+            else
+              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
+            fi
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "FAIL($rc) $f"
+              tail -5 /tmp/$name.out
+              fail=$((fail+1))
+            fi
+          done
+          echo "failures=$fail"
+          if [ $fail -gt 0 ]; then exit 1; fi
+
+  android-arm64:
+    name: Android arm64 node tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - name: Install NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+      - name: Build BoringSSL
+        run: |
+          git clone --depth 1 https://github.com/google/boringssl.git boringssl-src
+          cmake -S boringssl-src -B boringssl-build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/boringssl-install" -DBUILD_TESTING=OFF
+          cmake --build boringssl-build -j"$(nproc)"
+          cmake --install boringssl-build
+      - name: Configure jsrt
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DJSRT_ENGINE_FROM_SOURCE=ON -DBORINGSSL_ROOT="$PWD/boringssl-install"
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run node test suite
+        run: |
+          set -u
+          fail=0
+          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
+            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
+            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
+              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
+            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
+              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
+            else
+              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
+            fi
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "FAIL($rc) $f"
+              tail -5 /tmp/$name.out
+              fail=$((fail+1))
+            fi
+          done
+          echo "failures=$fail"
+          if [ $fail -gt 0 ]; then exit 1; fi
+
+  android-x86_64:
+    name: Android x86_64 node tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - name: Install NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+      - name: Build BoringSSL
+        run: |
+          git clone --depth 1 https://github.com/google/boringssl.git boringssl-src
+          cmake -S boringssl-src -B boringssl-build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/boringssl-install" -DBUILD_TESTING=OFF
+          cmake --build boringssl-build -j"$(nproc)"
+          cmake --install boringssl-build
+      - name: Configure jsrt
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DJSRT_ENGINE_FROM_SOURCE=ON -DJSRT_FREE_GUARD=OFF -DBORINGSSL_ROOT="$PWD/boringssl-install"
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run node test suite
+        run: |
+          set -u
+          fail=0
+          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
+            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
+            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
+              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
+            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
+              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
+            else
+              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
+            fi
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "FAIL($rc) $f"
+              tail -5 /tmp/$name.out
+              fail=$((fail+1))
+            fi
+          done
+          echo "failures=$fail"
+          if [ $fail -gt 0 ]; then exit 1; fi
+
+  windows-x86_64:
+    name: Windows x86_64 node tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-python
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DJSRT_ENGINE_FROM_SOURCE=ON
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Run node test suite
+        run: |
+          set -u
+          fail=0
+          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
+            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
+            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
+              timeout 30 ./build/jsrt.exe --no-compact-node "$f" > /tmp/$name.out 2>&1
+            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
+              timeout 30 ./build/jsrt.exe --compact-node "$f" > /tmp/$name.out 2>&1
+            else
+              timeout 30 ./build/jsrt.exe "$f" > /tmp/$name.out 2>&1
+            fi
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "FAIL($rc) $f"
+              tail -5 /tmp/$name.out
+              fail=$((fail+1))
+            fi
+          done
+          echo "failures=$fail"
+          if [ $fail -gt 0 ]; then exit 1; fi
