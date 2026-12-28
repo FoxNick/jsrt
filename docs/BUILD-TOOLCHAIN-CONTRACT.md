@@ -1,0 +1,61 @@
+# 构建工具链契约（已冻结）
+
+本文件记录 jsrt 五个平台的**已验证**编译配置。`.github/workflows/ci.yml` 与
+`scripts/build-platforms.sh` 必须与本文件保持一致。
+
+## 铁律补充（不得随意乱改编译脚本）
+
+1. **已验证的编译脚本视为冻结**：`CMakeLists.txt`、`scripts/*.cmake`、
+   `scripts/build-platforms.sh`、`.github/workflows/ci.yml`，以及
+   `deps/quickjs-turbo/source/vm/**/CMakeLists.txt` 与 `cmake/**` 下的平台
+   配置，没有**可复现的失败**不得修改。
+2. **改前必须先复现**：给出实际失败日志（哪个平台、哪个文件、哪条错误），
+   说明为什么现有配置无法通过。没复现的「看起来不对」不算理由。
+3. **改后必须重跑**：本地至少跑该平台的 configure + build；涉及多平台时
+   推送到 GitHub 由 `.github/workflows/ci.yml` 五平台全绿才算完成。
+4. **禁止为了让构建通过而删除检查**：不得注释掉 `grep` 断言、不得跳过
+   smoke/回归、不得把 `-DCMAKE_BUILD_TYPE=Release` 改成 Debug、不得去掉
+   `-DJSRT_ENGINE_FROM_SOURCE=ON` 这类语义开关。
+5. **新增平台/变体**需先在本文件登记（平台、工具链、configure 参数、
+   验证方式），再写脚本。
+
+## 五平台配置（CI 实测通过，run 52241449221 / commit f6248b8）
+
+| 平台 | runner | 工具链 | 关键 configure 参数 | 引擎 |
+|---|---|---|---|---|
+| Linux x86_64 | ubuntu-24.04 | 系统 GCC 13 | `-DCMAKE_BUILD_TYPE=Release` | 预编译 `lib/x86_64/libqjs.a` |
+| Linux arm64 | ubuntu-24.04-arm | 系统 GCC 13 | `-DCMAKE_BUILD_TYPE=Release` | 预编译 `lib/arm64/libqjs.a` |
+| Android arm64 | ubuntu-24.04 | NDK 26.3.11579264 | `-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DJSRT_ENGINE_FROM_SOURCE=ON -DBORINGSSL_ROOT=...` | 源码构建（ANDROID_ARM64 后端） |
+| Android x86_64 | ubuntu-24.04 | NDK 26.3.11579264 | 同上，另加 `-DANDROID_ABI=x86_64 -DJSRT_FREE_GUARD=OFF` | 源码构建（PORTABLE 后端） |
+| Windows x86_64 | windows-latest | MSYS2 UCRT64 MinGW GCC | `-DCMAKE_BUILD_TYPE=Release -DJSRT_ENGINE_FROM_SOURCE=ON` | 源码构建（WIN_X86_64 后端） |
+
+### 为什么这样配
+
+- **Android / Windows 必须 `JSRT_ENGINE_FROM_SOURCE=ON`**：仓库内置的
+  `deps/quickjs-turbo/lib/{x86_64,arm64}/libqjs.a` 是 Linux glibc 的 ELF
+  归档，Windows COFF 和 Android Bionic 链接不上；Android x86_64 也没有对应
+  的预编译库。
+- **`QJS_ASYNC_LOCAL_STORAGE` 默认 OFF，构建脚本必须显式 ON**：jsrt 的
+  ALS 模块调用 `JS_GetAsyncLocalSnapshot` / `JS_SwapAsyncLocalSnapshot`，
+  引擎 CMake 里该选项默认是 OFF。
+- **Win64 原生后端的 backport 参数要单独加**：`NativeWin64.cmake` 自己组
+  `backport-core.py` 参数列表，与公共 `Backports.cmake` 不同，缺
+  `--async-local-storage` 时 Win64 会生成没有 ALS 符号的 core。
+- **`-DJSRT_FREE_GUARD=OFF` 仅 Android x86_64**：x86_64 Bionic 无真实 TLS，
+  `free_guard` 的返回地址捕获会崩。
+- **Linux 不需要源码构建**：预编译库已包含 ALS 符号，且与目标架构匹配。
+
+## 修改流程（按顺序）
+
+1. 先读 `.github/workflows/ci.yml` 和 `scripts/build-platforms.sh`，确认当前配置。
+2. 复现失败：记录平台、文件、错误原文。
+3. 最小改动，并在提交信息里写明「复现命令 + 原因 + 修复点」。
+4. 本地跑受影响平台；然后推送到 GitHub 让五平台 CI 全绿。
+5. 同步更新本文件与脚本注释。
+
+## 禁止事项
+
+- 禁止为了让构建通过而改 `deps/quickjs-turbo/` 的上游 `quickjs.c` 哈希锁定文件。
+- 禁止把预编译库当「万能」用到 Windows/Android。
+- 禁止删除或弱化 `Verify ELF` / smoke / bench 断言步骤。
+- 禁止在没跑过 CI 的情况下声称「五平台通过」。

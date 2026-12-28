@@ -3,7 +3,7 @@
 **日期**：2026-12-10
 **分支**：`opt/engine-modules`
 **基线**：tip `ba82ce7`（turbo.11 合并版）
-**铁律**：严格按 Node.js 标准 · 代码精简 · 无崩溃 · 无泄漏 · 运行稳定
+**铁律**：严格按 Node.js 标准 · 代码精简 · 无崩溃 · 无泄漏 · 运行稳定 · 已验证编译脚本不得随意修改（见 `docs/BUILD-TOOLCHAIN-CONTRACT.md`）
 
 ---
 
