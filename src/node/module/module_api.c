@@ -1535,7 +1535,15 @@ JSValue jsrt_module_find_package_json(JSContext* ctx, JSValueConst this_val, int
       if (strcmp(package_json_cache[i].path, current_dir) == 0) {
         // Check if cache entry is still valid
         struct stat st;
-        if (stat(current_dir, &st) == 0 && st.st_mtime == package_json_cache[i].mtime) {
+        struct stat pkg_st;
+        // The mtime check alone is not enough: a temp directory may be removed
+        // and recreated at the same path within one second (same mtime), while
+        // the cached package.json is gone. Verify the cached file still exists.
+        bool cache_valid =
+            stat(current_dir, &st) == 0 && st.st_mtime == package_json_cache[i].mtime &&
+            (package_json_cache[i].package_json == NULL ||
+             stat(package_json_cache[i].package_json, &pkg_st) == 0);
+        if (cache_valid) {
           if (package_json_cache[i].package_json) {
             package_json_path = jsrt_strdup(package_json_cache[i].package_json);
           }
