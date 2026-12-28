@@ -164,11 +164,13 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(nproc)"
       - name: Run node test suite
+        env:
+          JSRT_TEST_OUTDIR: node-test-logs
         run: bash scripts/run-node-tests.sh ./build/jsrt.exe
       - name: Upload node test logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: node-tests-windows-x86_64
-          path: /tmp/jsrt-node-tests/*.out
+          path: node-test-logs/*.out
           if-no-files-found: ignore
