@@ -1,4 +1,5 @@
 #include "fs_common.h"
+#include <uv.h>
 
 // Forward declaration
 static JSValue js_buffer_to_string_simple(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -75,6 +76,14 @@ const char* errno_to_node_code(int err) {
     case ENAMETOOLONG:
       return "ENAMETOOLONG";
     default:
+      /* On Windows the libuv error codes returned by uv_fs_* are not the
+       * POSIX errno values matched above, so map them via uv_err_name. */
+      {
+        const char* name = uv_err_name(err);
+        if (name && name[0] && strcmp(name, "UNKNOWN") != 0) {
+          return name;
+        }
+      }
       return "UNKNOWN";
   }
 }
