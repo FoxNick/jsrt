@@ -2,12 +2,20 @@
 
 目标：确认所有分支的更新是否已进入最新主分支。
 
-## 结论：唯一应作为主线的分支是 `opt/engine-modules`
+## 结论：项目主分支是 `jsrt-turbo-arm64`
 
-`origin/main` 还停在 2026-03-01（`520b348`，合并 auto-format），代码库仍是
-旧引擎（`deps/quickjs` + `deps/wamr`，未内置源码，只有 gitlink）。
-`opt/engine-modules` 已经走到 2026-12-28（`99cd6b6`），使用 QuickJS-Turbo、
-wasm3、内置 vendored 依赖、五平台 CI 全绿。
+2026-12-28 按用户要求，把已验证的最新代码（`opt/engine-modules` @ `57db31c`，
+五平台 CI 全绿）**覆盖**到 `jsrt-turbo-arm64`，并把该分支作为项目主分支。
+
+- 旧 `jsrt-turbo-arm64` 尖端已存档为 tag `archive-jsrt-turbo-arm64-2026-12-14`
+  （`f218af8`，含 2 个浏览器 DOM 提交）。
+- 旧 `main`（2026-03-01，`520b348`，旧 quickjs/wamr 引擎）已存档为 tag
+  `archive-main-2026-03-01`，不再作为主线。
+- `opt/engine-modules` 保留为历史开发分支，内容与 `jsrt-turbo-arm64` 一致。
+
+`jsrt-turbo-arm64` 使用 QuickJS-Turbo、wasm3、内置 vendored 依赖，五平台
+CI 全绿。`origin/main` 还停在 2026-03-01（`520b348`，合并 auto-format），
+代码库仍是旧引擎（`deps/quickjs` + `deps/wamr`，未内置源码，只有 gitlink）。
 
 **两个分支的提交历史互不相关**（root 提交不同：main `abb99ac`，
 opt `6a0f7b4`），`git merge-base` 为空，不是简单的分叉，而是历史被重写过。
@@ -53,7 +61,7 @@ worker 模块面、DNS 缓存、node:test 等）。无需合并。
 
 ## 铁律补充（同步合并）
 
-1. **每次优化/修改验证后，必须同步合并提交到主线**（当前 `opt/engine-modules`），
+1. **每次优化/修改验证后，必须同步合并提交到主线**（当前 `jsrt-turbo-arm64`），
    不得把改动留在临时分支或本地工作树里。
 2. **不得新建一次性分支**；确需试验，验证后立即合回并删除，
    保证「唯一最终代码」只有一处。
@@ -67,7 +75,7 @@ worker 模块面、DNS 缓存、node:test 等）。无需合并。
 
 1. **把 opt 推为 main**（推荐）：`main` 指到 `99cd6b6`，opt 代码成为
    仓库默认分支。老 main 的 918 个提交保留在 `origin/main` 历史里可追溯。
-2. 保持 `opt/engine-modules` 为开发主线，main 仅作归档（当前状态）。
+2. 保持 `jsrt-turbo-arm64` 为主分支，`opt/engine-modules` 仅作历史归档（当前状态）。
 3. 强制合并两个历史（会产生大量冲突，不建议）。
 
 在用户确认前不主动改 main。
