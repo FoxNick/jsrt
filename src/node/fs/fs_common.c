@@ -77,9 +77,14 @@ const char* errno_to_node_code(int err) {
       return "ENAMETOOLONG";
     default:
       /* On Windows the libuv error codes returned by uv_fs_* are not the
-       * POSIX errno values matched above, so map them via uv_err_name. */
+       * POSIX errno values matched above (e.g. 4058 for ENOENT), so map them
+       * via uv_err_name, which expects the negative libuv code. */
       {
-        const char* name = uv_err_name(err);
+        const char* name = uv_err_name(-err);
+        if (name && name[0] && strcmp(name, "UNKNOWN") != 0) {
+          return name;
+        }
+        name = uv_err_name(err);
         if (name && name[0] && strcmp(name, "UNKNOWN") != 0) {
           return name;
         }
