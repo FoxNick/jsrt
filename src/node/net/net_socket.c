@@ -323,7 +323,8 @@ JSValue js_socket_write(JSContext* ctx, JSValueConst this_val, int argc, JSValue
 JSValue js_socket_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNetConnection* conn = JS_GetOpaque(this_val, js_socket_class_id);
   if (!conn || conn->destroyed) {
-    return JS_ThrowTypeError(ctx, "Socket is destroyed");
+    // Node.js: end() on an already-destroyed socket is a no-op, not a throw.
+    return JS_UNDEFINED;
   }
 
   if (conn->connected) {

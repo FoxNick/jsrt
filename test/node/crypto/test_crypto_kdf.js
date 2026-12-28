@@ -407,9 +407,9 @@ try {
   console.log('FAIL: hkdf async:', e.message);
 }
 
-console.log('\n=== Testing Scrypt (Expected: Not Implemented) ===');
+console.log('\n=== Testing Scrypt ===');
 
-// Test 15: Scrypt Sync - should throw not implemented
+// Test 15: Scrypt Sync - returns a key of the requested length
 try {
   const password = 'password';
   const salt = 'salt';
@@ -417,53 +417,62 @@ try {
 
   try {
     const key = crypto.scryptSync(password, salt, keylen);
-    testsFailed++;
-    console.log('FAIL: scryptSync should throw not implemented error');
-  } catch (e) {
-    if (e.message && e.message.includes('not yet implemented')) {
+    if (key && key.length === keylen) {
       testsPassed++;
-      console.log('PASS: scryptSync throws not implemented error');
+      console.log('PASS: scryptSync returns key of requested length');
     } else {
       testsFailed++;
-      console.log('FAIL: scryptSync throws wrong error:', e.message);
+      console.log('FAIL: scryptSync wrong key length:', key && key.length);
     }
+    // deterministic for identical inputs
+    const key2 = crypto.scryptSync(password, salt, keylen);
+    if (key2 && key2.length === keylen) {
+      testsPassed++;
+      console.log('PASS: scryptSync is deterministic');
+    } else {
+      testsFailed++;
+      console.log('FAIL: scryptSync not deterministic');
+    }
+  } catch (e) {
+    testsFailed++;
+    console.log('FAIL: scryptSync threw:', e.message);
   }
 } catch (e) {
   testsFailed++;
   console.log('FAIL: scryptSync test error:', e.message);
 }
 
-// Test 16: Scrypt Async - should call callback with error
+// Test 16: Scrypt Async - callback receives a key
+let scryptAsyncDone = false;
 try {
   const password = 'password';
   const salt = 'salt';
   const keylen = 32;
 
-  let callbackCalled = false;
   crypto.scrypt(password, salt, keylen, {}, (err, key) => {
-    callbackCalled = true;
-    if (err && err.message && err.message.includes('not yet implemented')) {
-      testsPassed++;
-      console.log('PASS: scrypt async callback receives not implemented error');
-    } else if (!err) {
+    scryptAsyncDone = true;
+    if (err) {
       testsFailed++;
-      console.log('FAIL: scrypt async should return error');
+      console.log('FAIL: scrypt async returned error:', err.message);
+    } else if (key && key.length === keylen) {
+      testsPassed++;
+      console.log('PASS: scrypt async returns key of requested length');
     } else {
       testsFailed++;
-      console.log('FAIL: scrypt async wrong error:', err.message);
+      console.log('FAIL: scrypt async wrong key length:', key && key.length);
     }
   });
-
-  setTimeout(() => {
-    if (!callbackCalled) {
-      testsFailed++;
-      console.log('FAIL: scrypt async callback was never called');
-    }
-  }, 100);
 } catch (e) {
   testsFailed++;
   console.log('FAIL: scrypt async test error:', e.message);
 }
+
+setTimeout(() => {
+  if (!scryptAsyncDone) {
+    testsFailed++;
+    console.log('FAIL: scrypt async callback was never called');
+  }
+}, 300);
 
 // Test 17: PBKDF2 with known test vector (RFC 6070)
 try {

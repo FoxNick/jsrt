@@ -307,7 +307,26 @@ void on_socket_read(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
         // socket.setEncoding(): decode the chunk to a string like Node.js
         data = JS_NewStringLen(ctx, (const char*)buf->base, (size_t)nread);
       } else {
-        data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf->base, nread);
+        // Node.js semantics: default 'data' chunks are Buffers.
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue buffer_ctor = JS_GetPropertyStr(ctx, global, "Buffer");
+        JSValue from_fn = JS_GetPropertyStr(ctx, buffer_ctor, "from");
+        JSValue ab = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf->base, nread);
+        if (JS_IsFunction(ctx, from_fn)) {
+          JSValue cargs[] = {ab};
+          data = JS_Call(ctx, from_fn, buffer_ctor, 1, cargs);
+        } else {
+          data = JS_DupValue(ctx, ab);
+        }
+        JS_FreeValue(ctx, ab);
+        JS_FreeValue(ctx, from_fn);
+        JS_FreeValue(ctx, buffer_ctor);
+        JS_FreeValue(ctx, global);
+        if (JS_IsException(data)) {
+          JSValue ex = JS_GetException(ctx);
+          JS_FreeValue(ctx, ex);
+          data = JS_NewArrayBufferCopy(ctx, (const uint8_t*)buf->base, nread);
+        }
       }
       JSValue args[] = {JS_NewString(ctx, "data"), data};
       JSValue result = JS_Call(ctx, emit, conn->socket_obj, 2, args);

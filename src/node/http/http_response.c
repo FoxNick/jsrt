@@ -189,12 +189,16 @@ static void http_response_flush_buffer(JSHttpResponse* res) {
   JSContext* ctx = res->ctx;
   for (size_t i = 0; i < res->stream->buffer_size; i++) {
     JSValue chunk_val = res->stream->buffered_data[i];
-    size_t data_len;
-    const char* data = JS_ToCStringLen(ctx, &data_len, chunk_val);
-    if (data) {
-      http_response_write_to_socket(res, data, data_len);
-      http_response_update_backpressure(res, data_len, NULL);
-      JS_FreeCString(ctx, data);
+    /* Buffered chunks are ArrayBuffers (JS_NewArrayBufferCopy in
+     * js_http_response_write). JS_ToCStringLen on an ArrayBuffer yields the
+     * literal string "[object ArrayBuffer]", so extract raw bytes instead. */
+    jsrt_bytes_t body_bytes;
+    if (jsrt_to_bytes(ctx, &body_bytes, chunk_val) == 0 && body_bytes.start != NULL) {
+      http_response_write_to_socket(res, (const char*)body_bytes.start, body_bytes.length);
+      http_response_update_backpressure(res, body_bytes.length, NULL);
+      if (body_bytes.tag == JSRT_BYTES_TAG_STRING) {
+        JS_FreeCString(ctx, (const char*)body_bytes.start);
+      }
     }
     JS_FreeValue(ctx, chunk_val);
   }
