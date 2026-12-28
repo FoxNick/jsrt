@@ -1,10 +1,12 @@
 /* Process-per-runtime DNS resolution cache (see dns_cache.h). */
 #include "dns_cache.h"
 
-#include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <netdb.h>
 #include <sys/socket.h>
+#endif
 
 #include <uv.h>
 

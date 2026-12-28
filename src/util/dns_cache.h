@@ -22,10 +22,15 @@
  *    run on the same loop).
  */
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <stddef.h>
 #include <sys/socket.h>
+#endif
+#include <stddef.h>
 
 typedef struct JSRT_DnsCache JSRT_DnsCache;
 
