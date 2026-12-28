@@ -100,6 +100,34 @@
 
 5. **一键测试入口**：`$D/jsrt-test2/run.sh`（在 `builtin_1` 终端执行）。
 
+## Node 测试套件执行铁律（2026-12-28 固化）
+
+`test/node` 下共有 180 个用例，统一入口是仓库脚本 `scripts/run-node-tests.sh`：
+
+```sh
+# 可直接运行的平台（Linux / Windows MSYS2）
+bash scripts/run-node-tests.sh ./build/jsrt        # Windows 用 ./build/jsrt.exe
+# Android 真机（builtin_1 终端，linker64 前缀）
+bash scripts/run-node-tests.sh ./jsrt /apex/com.android.runtime/bin/linker64
+```
+
+硬性约定：
+
+1. **禁止用 GitHub Actions 的 `run:` 内联循环跑测试**。Actions 以 `bash -e` 执行，
+   第一个失败用例就会中止整步，日志里只会出现 `Process completed with exit code N`，
+   看不到任何 `FAIL(...)` 行。必须通过 `scripts/run-node-tests.sh` 运行（内部
+   `set -u` 且逐用例捕获退出码，失败不中断）。
+2. **Android 二进制不得在 Ubuntu runner 上执行**：Bionic 动态链接（interpreter
+   `/system/bin/linker64`）在 Linux 上无法运行。workflow 的 Android job 只负责
+   构建 + 上传产物，测试在真机 `builtin_1` 终端按上节方法执行。
+3. 逐用例超时用后台 watchdog `kill -9`（Android `/system/bin/timeout` 杀不掉
+   linker64 子进程，会导致整个套件卡死）。
+4. 需要特殊参数的用例由脚本内置：`test_compact_node_disabled.js` 加
+   `--no-compact-node`，`test_compact_node_esm.mjs` 加 `--compact-node`。
+5. 脚本退出码：存在硬失败返回 1；仅超时默认返回 0（设 `JSRT_STRICT_TIMEOUTS=1`
+   则超时也判失败）。
+
+
 ## 禁止事项
 
 - 禁止为了让构建通过而改 `deps/quickjs-turbo/` 的上游 `quickjs.c` 哈希锁定文件。
