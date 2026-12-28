@@ -11,6 +11,13 @@ concurrency:
   group: node-tests-${{ github.ref }}
   cancel-in-progress: true
 
+# NOTE (Android rule): Android binaries are Bionic-linked and CANNOT be executed on
+# an Ubuntu runner. Per docs/BUILD-TOOLCHAIN-CONTRACT.md the Android node tests are
+# run on a real Android device via the Android system shell:
+#   $L = /apex/com.android.runtime/bin/linker64
+#   bash scripts/run-node-tests.sh ./jsrt $L
+# These jobs therefore only build + publish the Android artifact.
+
 jobs:
   linux-x86_64:
     name: Linux x86_64 node tests
@@ -26,27 +33,14 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(nproc)"
       - name: Run node test suite
-        run: |
-          set -u
-          fail=0
-          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
-            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
-            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
-              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
-            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
-              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
-            else
-              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
-            fi
-            rc=$?
-            if [ $rc -ne 0 ]; then
-              echo "FAIL($rc) $f"
-              tail -5 /tmp/$name.out
-              fail=$((fail+1))
-            fi
-          done
-          echo "failures=$fail"
-          if [ $fail -gt 0 ]; then exit 1; fi
+        run: bash scripts/run-node-tests.sh ./build/jsrt
+      - name: Upload node test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-tests-linux-x86_64
+          path: /tmp/jsrt-node-tests/*.out
+          if-no-files-found: ignore
 
   linux-arm64:
     name: Linux arm64 node tests
@@ -62,30 +56,17 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(nproc)"
       - name: Run node test suite
-        run: |
-          set -u
-          fail=0
-          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
-            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
-            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
-              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
-            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
-              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
-            else
-              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
-            fi
-            rc=$?
-            if [ $rc -ne 0 ]; then
-              echo "FAIL($rc) $f"
-              tail -5 /tmp/$name.out
-              fail=$((fail+1))
-            fi
-          done
-          echo "failures=$fail"
-          if [ $fail -gt 0 ]; then exit 1; fi
+        run: bash scripts/run-node-tests.sh ./build/jsrt
+      - name: Upload node test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-tests-linux-arm64
+          path: /tmp/jsrt-node-tests/*.out
+          if-no-files-found: ignore
 
   android-arm64:
-    name: Android arm64 node tests
+    name: Android arm64 build (device-tested)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -114,31 +95,15 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DJSRT_ENGINE_FROM_SOURCE=ON -DBORINGSSL_ROOT="$PWD/boringssl-install"
       - name: Build
         run: cmake --build build -j"$(nproc)"
-      - name: Run node test suite
-        run: |
-          set -u
-          fail=0
-          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
-            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
-            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
-              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
-            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
-              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
-            else
-              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
-            fi
-            rc=$?
-            if [ $rc -ne 0 ]; then
-              echo "FAIL($rc) $f"
-              tail -5 /tmp/$name.out
-              fail=$((fail+1))
-            fi
-          done
-          echo "failures=$fail"
-          if [ $fail -gt 0 ]; then exit 1; fi
+      - name: Upload Android arm64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: jsrt-android-arm64
+          path: build/jsrt
+          if-no-files-found: error
 
   android-x86_64:
-    name: Android x86_64 node tests
+    name: Android x86_64 build (device-tested)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -167,28 +132,12 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DJSRT_ENGINE_FROM_SOURCE=ON -DJSRT_FREE_GUARD=OFF -DBORINGSSL_ROOT="$PWD/boringssl-install"
       - name: Build
         run: cmake --build build -j"$(nproc)"
-      - name: Run node test suite
-        run: |
-          set -u
-          fail=0
-          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
-            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
-            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
-              timeout 30 ./build/jsrt --no-compact-node "$f" > /tmp/$name.out 2>&1
-            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
-              timeout 30 ./build/jsrt --compact-node "$f" > /tmp/$name.out 2>&1
-            else
-              timeout 30 ./build/jsrt "$f" > /tmp/$name.out 2>&1
-            fi
-            rc=$?
-            if [ $rc -ne 0 ]; then
-              echo "FAIL($rc) $f"
-              tail -5 /tmp/$name.out
-              fail=$((fail+1))
-            fi
-          done
-          echo "failures=$fail"
-          if [ $fail -gt 0 ]; then exit 1; fi
+      - name: Upload Android x86_64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: jsrt-android-x86_64
+          path: build/jsrt
+          if-no-files-found: error
 
   windows-x86_64:
     name: Windows x86_64 node tests
@@ -215,24 +164,11 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(nproc)"
       - name: Run node test suite
-        run: |
-          set -u
-          fail=0
-          for f in $(find test/node -type f \( -name 'test_*.js' -o -name 'test_*.mjs' \) | sort); do
-            name=$(echo "$f" | sed 's|test/node/||; s|/|_|g')
-            if [ "$(basename $f)" = "test_compact_node_disabled.js" ]; then
-              timeout 30 ./build/jsrt.exe --no-compact-node "$f" > /tmp/$name.out 2>&1
-            elif [ "$(basename $f)" = "test_compact_node_esm.mjs" ]; then
-              timeout 30 ./build/jsrt.exe --compact-node "$f" > /tmp/$name.out 2>&1
-            else
-              timeout 30 ./build/jsrt.exe "$f" > /tmp/$name.out 2>&1
-            fi
-            rc=$?
-            if [ $rc -ne 0 ]; then
-              echo "FAIL($rc) $f"
-              tail -5 /tmp/$name.out
-              fail=$((fail+1))
-            fi
-          done
-          echo "failures=$fail"
-          if [ $fail -gt 0 ]; then exit 1; fi
+        run: bash scripts/run-node-tests.sh ./build/jsrt.exe
+      - name: Upload node test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-tests-windows-x86_64
+          path: /tmp/jsrt-node-tests/*.out
+          if-no-files-found: ignore
