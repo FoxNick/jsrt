@@ -19,8 +19,17 @@ function assert(condition, message) {
 function test_cwd_valid() {
   console.log('\nTest: spawn() with valid cwd');
 
+  // The temporary directory is not named /tmp everywhere (Windows uses
+  // %TEMP%, Android has no /tmp at all). Use the platform temp dir and
+  // skip the case when it does not exist.
+  const tmpDir = require('node:os').tmpdir();
+  if (!fs.existsSync(tmpDir)) {
+    console.log('  (skipped - no temporary directory on this platform)');
+    return;
+  }
+
   const child = child_process.spawn('pwd', [], {
-    cwd: '/tmp',
+    cwd: tmpDir,
   });
 
   let output = '';
@@ -30,7 +39,7 @@ function test_cwd_valid() {
 
   child.on('exit', (code) => {
     const actualPath = output.trim();
-    const expectedPath = fs.realpathSync('/tmp');
+    const expectedPath = fs.realpathSync(tmpDir);
     assert(code === 0, 'Process exited successfully');
     assert(
       actualPath === expectedPath,

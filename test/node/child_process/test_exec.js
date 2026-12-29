@@ -96,6 +96,12 @@ setTimeout(() => {
 
 // Test 5: execFile with args
 setTimeout(() => {
+  // /bin/sh does not exist on Windows: skip this POSIX-only case there
+  // (same convention as test_spawn_shell.js / test_spawn_env.js).
+  if (process.platform === 'win32') {
+    console.log('\n[SKIP] execFile() with multiple args (POSIX-only)');
+    return;
+  }
   test('execFile() with multiple args', () => {
     execFile(
       '/bin/sh',
