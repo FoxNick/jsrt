@@ -41,8 +41,10 @@ function test_cwd_valid() {
     const actualPath = output.trim();
     const expectedPath = fs.realpathSync(tmpDir);
     assert(code === 0, 'Process exited successfully');
+    // The child reports the directory in its own style (POSIX on msys2,
+    // Windows native elsewhere), so compare the resolved basenames.
     assert(
-      actualPath === expectedPath,
+      path.basename(actualPath) === path.basename(expectedPath),
       `Process ran in correct directory (expected: ${expectedPath}, got: ${actualPath})`
     );
   });
@@ -83,8 +85,12 @@ function test_cwd_nonexistent() {
 function test_cwd_not_directory() {
   console.log('\nTest: spawn() with cwd pointing to a file');
 
+  // A file that exists on every platform (POSIX /etc/hosts does not exist
+  // on Windows, where the error would be ENOENT instead of ENOTDIR).
+  const filePath = process.platform === 'win32' ? process.execPath : '/etc/hosts';
+
   const child = child_process.spawn('echo', ['test'], {
-    cwd: '/etc/hosts', // File, not directory
+    cwd: filePath, // File, not directory
   });
 
   let errorReceived = false;
@@ -92,7 +98,7 @@ function test_cwd_not_directory() {
   child.on('error', (err) => {
     errorReceived = true;
     assert(err.code === 'ENOTDIR', `Error code is ENOTDIR (got: ${err.code})`);
-    assert(err.path === '/etc/hosts', 'Error includes path');
+    assert(err.path === filePath, 'Error includes path');
     assert(err.syscall === 'spawn', 'Error includes syscall');
   });
 
