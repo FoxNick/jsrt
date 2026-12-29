@@ -321,8 +321,13 @@ void jsrt_on_timer_callback(uv_timer_t* uv_timer) {
     // process.uncaughtException when a listener exists. Only fall back to the
     // deferred print-and-exit path when it was not handled.
     bool handled = jsrt_process_emit_uncaught_exception(timer->rt->ctx, e);
-    if (!handled) JSRT_RuntimeAddExceptionValue(timer->rt, e);
-    else JSRT_RuntimeFreeValue(timer->rt, e);
+    if (!handled) {
+      JSRT_RuntimeAddExceptionValue(timer->rt, e);
+      /* Node exits with code 1 when an uncaught exception was not handled. */
+      jsrt_process_set_exit_code_internal(timer->rt->ctx, 1);
+    } else {
+      JSRT_RuntimeFreeValue(timer->rt, e);
+    }
   }
   JSRT_RuntimeFreeValue(timer->rt, ret);
 

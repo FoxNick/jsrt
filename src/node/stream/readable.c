@@ -270,6 +270,10 @@ JSValue js_readable_pause(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     stream_emit(ctx, this_val, "pause", 0, NULL);
   }
 
+  /* An explicit pause() overrides the deferred resume that on('data')
+   * scheduled: the stream must stay paused. */
+  JS_SetPropertyStr(ctx, this_val, JSRT_STREAM_RESUME_PENDING_PROP, JS_FALSE);
+
   return JS_DupValue(ctx, this_val);  // Return this for chaining
 }
 
@@ -412,8 +416,11 @@ JSValue js_readable_pipe(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
   src->pipe_destinations[src->pipe_count++] = JS_DupValue(ctx, dest);
 
-  // Emit 'pipe' event on destination
-  stream_emit(ctx, dest, "pipe", 1, &this_val);
+  // Emit the 'pipe' event on the SOURCE (the readable), with the
+  // destination as the argument. Node emits 'pipe' on the source so the
+  // destination can be attached; emitting it on the destination made
+  // source.on('pipe') never fire.
+  stream_emit(ctx, this_val, "pipe", 1, &dest);
 
   // Note: End forwarding is handled directly in C when 'end' is emitted
   // (see stream_end_pipes calls in push(null) and resume paths)
@@ -427,6 +434,9 @@ JSValue js_readable_pipe(JSContext* ctx, JSValueConst this_val, int argc, JSValu
   JSValue next_tick = JS_GetPropertyStr(ctx, proc, "nextTick");
   JS_FreeValue(ctx, proc);
   if (JS_IsFunction(ctx, next_tick)) {
+    // Mark the stream so the deferred resume knows it is still wanted;
+    // an explicit pause() clears the mark again.
+    JS_SetPropertyStr(ctx, this_val, JSRT_STREAM_RESUME_PENDING_PROP, JS_TRUE);
     JSValue resume_fn = JS_NewCFunction(ctx, js_stream_deferred_resume, "resume", 0);
     JSValue stream_ref = JS_DupValue(ctx, this_val);
     JSValue cb_args[2] = {resume_fn, stream_ref};

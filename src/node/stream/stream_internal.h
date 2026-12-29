@@ -66,6 +66,10 @@ typedef struct {
 
 #define JS_STREAM_MAGIC 0x4a535452u  // 'JSTR'
 
+/* Marker property on a stream object: a resume scheduled by on('data')
+ * is still wanted. pause() clears it so the deferred resume is skipped. */
+#define JSRT_STREAM_RESUME_PENDING_PROP "__jsrt_data_resume_pending"
+
 JSStreamData* js_stream_get_data(JSContext* ctx, JSValueConst this_val, JSClassID class_id);
 JSValue js_stream_get_impl_holder(JSContext* ctx, JSValueConst this_val, JSClassID class_id);
 int js_stream_attach_impl(JSContext* ctx, JSValueConst public_obj, JSValue holder);

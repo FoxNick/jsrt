@@ -164,6 +164,8 @@ static void jsrt_immediate_run(NodeImmediate* immediate) {
         js_std_dump_error_value(ctx, e);
         JS_FreeValue(ctx, e);
       }
+      /* Node exits with code 1 when an uncaught exception was not handled. */
+      jsrt_process_set_exit_code_internal(ctx, 1);
     } else {
       JS_FreeValue(ctx, e);
     }

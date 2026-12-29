@@ -87,7 +87,29 @@ static bool emit_event(JSContext* ctx, const char* event_name, int argc, JSValue
       JSValue result = JS_Call(ctx, listener->callback, JS_UNDEFINED, argc, argv);
       if (JS_IsException(result)) {
         JSRT_Debug("Error in event listener for '%s'", event_name);
-        js_std_dump_error(ctx);
+        // Node semantics: an exception thrown by an event listener is an
+        // uncaught exception. Route it through process.uncaughtException
+        // (uncaughtExceptionMonitor first) so user handlers see it; when
+        // nothing handles it, the default print path runs. js_std_dump_error
+        // alone would swallow the event and never reach a listener.
+        JSValue e = JS_GetException(ctx);
+        bool handled = jsrt_process_emit_uncaught_exception(ctx, e);
+        if (!handled) {
+          // No uncaughtException handler parked this value, so route it
+          // to the deferred runtime cleanup print path. Without this, the
+          // exception is dropped silently (e.g. an 'exit' listener that
+          // throws) and never reaches JSRT_RuntimeProcessUnhandledExceptionValues.
+          JSRT_Runtime* jsrt_rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+          if (jsrt_rt) {
+            JSRT_RuntimeAddExceptionValue(jsrt_rt, e);
+          } else {
+            js_std_dump_error_value(ctx, e);
+          }
+          /* Node exits with code 1 when an uncaught exception was not handled. */
+          jsrt_process_set_exit_code_internal(ctx, 1);
+        } else {
+          JS_FreeValue(ctx, e);
+        }
       }
       JS_FreeValue(ctx, result);
       /* Only touch in_emit if cleanup has not torn everything down. */
@@ -304,13 +326,13 @@ bool jsrt_process_emit_uncaught_exception(JSContext* ctx, JSValue error) {
   bool handled = emit_event(ctx, "uncaughtException", 1, &error);
 
   if (!handled) {
-    // Default behavior: print stack trace.
-    // `error` is the already-retrieved exception value; the engine's
-    // exception slot is empty at this point, so print the value directly
-    // instead of js_std_dump_error(ctx) (which would re-read the slot and
-    // print "[uninitialized]").
-    fprintf(stderr, "Uncaught exception:\n");
-    js_std_dump_error_value(ctx, error);
+    // The exception is NOT handled. Do NOT print here: the caller that
+    // retained this value (timer/immediate callbacks) parks it in
+    // JSRT_RuntimeAddExceptionValue, and JSRT_RuntimeProcessUnhandledExceptionValues
+    // prints it exactly once when the loop drains. Printing here as well
+    // would emit the same error twice. Just report "unhandled" so the
+    // caller knows to park the value for the deferred print path.
+    JSRT_Debug("uncaughtException not handled; value is deferred to the runtime cleanup print");
   }
 
   return handled;

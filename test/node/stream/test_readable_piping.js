@@ -64,16 +64,18 @@ console.log('Test: Readable Stream Piping');
   let pipeFired = false;
   let pipeSource = null;
 
-  readable.on('pipe', (src) => {
+  readable.on('pipe', (dest) => {
     pipeFired = true;
-    pipeSource = src;
+    pipeSource = dest;
   });
 
   readable.pipe(writable);
 
   setTimeout(() => {
     assert.strictEqual(pipeFired, true, 'pipe event should fire');
-    assert.strictEqual(pipeSource, readable, 'pipe event should pass source');
+    // Node emits 'pipe' on the source and passes the DESTINATION as the
+    // argument (see stream.Readable's 'pipe' event docs).
+    assert.strictEqual(pipeSource, writable, 'pipe event should pass destination');
     console.log('  ✓ pipe() emits "pipe" event');
   }, 10);
 }

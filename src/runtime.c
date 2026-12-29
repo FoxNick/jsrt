@@ -357,6 +357,14 @@ size_t JSRT_RuntimeApplyMemoryLimitFromEnv(JSRT_Runtime* rt) {
   if (!end || end == env || *end != '\0' || mb == 0)
     return 0;
 
+  /* Overflow check: mb * 1MiB must fit in size_t. Without this a huge
+     environment value wraps around and installs a far smaller heap limit
+     than requested, which turns into a spurious OOM later on. */
+  const unsigned long long max_mb = (unsigned long long)(SIZE_MAX / (1024u * 1024u));
+  if (mb > max_mb) {
+    JSRT_Debug("JSRT_MAX_HEAP_MB=%llu is too large, ignoring", mb);
+    return 0;
+  }
   size_t limit = (size_t)mb * 1024u * 1024u;
   JS_SetMemoryLimit(rt->rt, limit);
   JSRT_Debug("JS heap limit set to %llu MiB", mb);
@@ -881,10 +889,9 @@ JSRT_EvalResult JSRT_RuntimeAwaitEvalResult(JSRT_Runtime* rt, JSRT_EvalResult* r
       "      parts.push(String(e));"
       "    }"
       "    console.error(parts.join(' '));"
-      "    globalThis.__tla_error = e;"
       "  };"
       "  p.then(function(v) {"
-      "    globalThis.__tla_resolved = true;"
+      "    /* resolved: nothing to report */"
       "  }, logErr);"
       "})";
     JSValue tracker_fn = JS_Eval(rt->ctx, tracker_code, strlen(tracker_code),
@@ -962,8 +969,19 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
   {
     int exit_code = jsrt_process_get_exit_code_internal(rt->ctx);
     jsrt_process_emit_exit(rt->ctx, exit_code);
+    /* An 'exit' listener may itself raise an unhandled exception, which sets
+     * the exit code to 1. Re-read it AFTER the event so the failing exit
+     * listener is reflected in the process status. */
+    exit_code = jsrt_process_get_exit_code_internal(rt->ctx);
     rt->exit_code = exit_code;
   }
+
+  // 'exit' listeners run after the loop drains, so any exception they throw
+  // (or an uncaughtException they route) is parked in exception_values
+  // AFTER the per-iteration JSRT_RuntimeProcessUnhandledExceptionValues
+  // above already ran. Print the deferred values now so they are not
+  // silently dropped when the loop has already exited.
+  (void)JSRT_RuntimeProcessUnhandledExceptionValues(rt);
 
   return true;
 }
@@ -998,13 +1016,27 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
     // process.uncaughtException listeners a chance to handle it before the
     // default print-and-abort path.
     bool handled = jsrt_process_emit_uncaught_exception(err_ctx, e);
-    if (!handled) {
-      /* 异常已由 JS_GetException 取走，直接打印该值，
-       * 不能走会二次取值的路径。 */
-      js_std_dump_error_value(err_ctx, e);
+    if (handled) {
+      /* Node semantics: an uncaughtException handler that returns normally
+       * keeps the process alive - the event loop must continue. */
+      JS_FreeValue(err_ctx, e);
+      return true;
     }
-    JS_FreeValue(err_ctx, e);
-    return false;
+    /* Nobody handled it: park the value on the runtime so the deferred
+     * print path (JSRT_RuntimeProcessUnhandledExceptionValues) reports it
+     * exactly once, with the same format the timer/immediate paths use. */
+    JSRT_Runtime* rt2 = (JSRT_Runtime*)JS_GetRuntimeOpaque(JS_GetRuntime(err_ctx));
+    if (rt2) {
+      JSRT_RuntimeAddExceptionValue(rt2, e);
+    } else {
+      js_std_dump_error_value(err_ctx, e);
+      JS_FreeValue(err_ctx, e);
+    }
+    /* Node exits with code 1 when an uncaught exception was not handled. */
+    jsrt_process_set_exit_code_internal(err_ctx, 1);
+    /* The unhandled exception is reported through the deferred print path;
+     * the loop keeps running so later work still executes. */
+    return true;
   }
 
   return true;
@@ -1013,7 +1045,16 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
 void JSRT_RuntimeAddDisposeValue(JSRT_Runtime* rt, JSValue value) {
   if (rt->dispose_values_length == rt->dispose_values_capacity) {
     rt->dispose_values_capacity *= 2;
-    rt->dispose_values = realloc(rt->dispose_values, rt->dispose_values_capacity * sizeof(JSValue));
+    void* grown = realloc(rt->dispose_values, rt->dispose_values_capacity * sizeof(JSValue));
+    if (!grown) {
+      rt->dispose_values_capacity /= 2;  // restore: the grow failed, keep the old capacity
+      JSRT_Debug("add dispose value: OOM, dropping value (len=%zu)", rt->dispose_values_length);
+      // Nothing can be written; release this reference on the engine side so the
+      // value is not leaked even though it could not be parked.
+      JSRT_RuntimeFreeValue(rt, value);
+      return;
+    }
+    rt->dispose_values = grown;
   }
   rt->dispose_values[rt->dispose_values_length] = value;
   rt->dispose_values_length++;
@@ -1034,7 +1075,14 @@ void JSRT_RuntimeFreeDisposeValues(JSRT_Runtime* rt) {
 void JSRT_RuntimeAddExceptionValue(JSRT_Runtime* rt, JSValue e) {
   if (rt->exception_values_length == rt->exception_values_capacity) {
     rt->exception_values_capacity *= 2;
-    rt->exception_values = realloc(rt->exception_values, rt->exception_values_capacity * sizeof(JSValue));
+    void* grown = realloc(rt->exception_values, rt->exception_values_capacity * sizeof(JSValue));
+    if (!grown) {
+      rt->exception_values_capacity /= 2;  // restore: the grow failed, keep the old capacity
+      JSRT_Debug("add exception value: OOM, dropping exception (len=%zu)", rt->exception_values_length);
+      JSRT_RuntimeFreeValue(rt, e);
+      return;
+    }
+    rt->exception_values = grown;
   }
   rt->exception_values[rt->exception_values_length] = e;
   rt->exception_values_length++;
@@ -1055,13 +1103,18 @@ void JSRT_RuntimeFreeExceptionValues(JSRT_Runtime* rt) {
 
 bool JSRT_RuntimeProcessUnhandledExceptionValues(JSRT_Runtime* rt) {
   for (size_t i = 0; i < rt->exception_values_length; i++) {
-    char* s = JSRT_RuntimeGetExceptionString(rt, rt->exception_values[i]);
-    // TODO: emit "error" event
-    fprintf(stderr, "%s\n", s);
-    free(s);
+    // Deferred print for exceptions that jsrt_process_emit_uncaught_exception
+    // could not hand to a handler (it reports unhandled instead of printing
+    // to avoid emitting the same error twice). Print the full stack in the
+    // same format the handled-uncaught path uses.
+    fprintf(stderr, "Uncaught exception:\n");
+    js_std_dump_error_value(rt->ctx, rt->exception_values[i]);
     JSRT_RuntimeFreeValue(rt, rt->exception_values[i]);
   }
+  free(rt->exception_values);
+  rt->exception_values = NULL;
   rt->exception_values_length = 0;
+  rt->exception_values_capacity = 0;
   return true;
 }
 

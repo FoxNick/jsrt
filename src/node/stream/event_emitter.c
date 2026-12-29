@@ -207,10 +207,25 @@ static JSValue js_stream_ensure_emitter(JSContext* ctx, JSValueConst this_val) {
 
 // Wrapper methods for EventEmitter on streams
 // Deferred resume callback invoked via process.nextTick from js_stream_on.
+//
+// The resume is skipped when the user paused the stream again after
+// registering the 'data' listener: on('data') only asks for flowing mode,
+// an explicit pause() must win. Node resumes synchronously there, so a
+// pause() that follows is never overridden.
 JSValue js_stream_deferred_resume(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   (void)this_val;
   if (argc < 1 || !JS_IsObject(argv[0]))
     return JS_UNDEFINED;
+
+  JSValue pending = JS_GetPropertyStr(ctx, argv[0], JSRT_STREAM_RESUME_PENDING_PROP);
+  bool resume_pending = JS_ToBool(ctx, pending);
+  JS_FreeValue(ctx, pending);
+  if (!resume_pending) {
+    return JS_UNDEFINED;
+  }
+  // Consume the flag: a later explicit resume() must not be blocked.
+  JS_SetPropertyStr(ctx, argv[0], JSRT_STREAM_RESUME_PENDING_PROP, JS_FALSE);
+
   JSValue resume_method = JS_GetPropertyStr(ctx, argv[0], "resume");
   if (JS_IsFunction(ctx, resume_method)) {
     JSValue ret = JS_Call(ctx, resume_method, argv[0], 0, NULL);
@@ -247,6 +262,9 @@ JSValue js_stream_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueCon
       JSValue next_tick = JS_GetPropertyStr(ctx, proc, "nextTick");
       JS_FreeValue(ctx, proc);
       if (JS_IsFunction(ctx, next_tick)) {
+        // Mark the stream so the deferred resume knows it is still wanted;
+        // pause() clears the mark again.
+        JS_SetPropertyStr(ctx, this_val, JSRT_STREAM_RESUME_PENDING_PROP, JS_TRUE);
         JSValue resume_fn = JS_NewCFunction(ctx, js_stream_deferred_resume, "resume", 0);
         JSValue stream_ref = JS_DupValue(ctx, this_val);
         JSValue cb_args[2] = {resume_fn, stream_ref};

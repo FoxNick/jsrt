@@ -249,6 +249,22 @@ int jsrt_process_get_exit_code_internal(JSContext* ctx) {
   return (st && st->exit_code_set) ? st->exit_code : 0;
 }
 
+// Set the process exit code from C (no JS involvement). Used by the runtime
+// when an uncaught exception was not handled: Node exits with code 1 in that
+// case, and the code must be visible both to process.exitCode and to the
+// OS exit status.
+void jsrt_process_set_exit_code_internal(JSContext* ctx, int code) {
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (!st) {
+    return;
+  }
+  if (st->exit_code_set) {
+    return;  /* an explicit user choice (process.exitCode = N) wins */
+  }
+  st->exit_code = (int32_t)code;
+  st->exit_code_set = 1;
+}
+
 const char* jsrt_process_get_exec_path_internal(void) {
   return get_executable_path();
 }
