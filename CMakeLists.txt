@@ -48,6 +48,11 @@ endif()
 # -Wl,--strip-all removes all symbols/relinfo for minimal binary size.
 # -Wl,-z,max-page-size=16384 aligns to 16KB pages (Android 15+ requirement).
 if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    # ThinLTO is opt-in: it changes code layout, so the switch stays off
+    # unless the build explicitly asks for it.
+    if(NOT DEFINED JSRT_ENABLE_LTO)
+        set(JSRT_ENABLE_LTO OFF)
+    endif()
     # -fsigned-char: AArch64 (AAPCS64) defaults to unsigned char while x86 uses
     # signed char. QuickJS/libuv string & byte paths assume signed char on some
     # platforms; force signed char to keep arm64 behavior byte-identical to x86.
@@ -1134,6 +1139,26 @@ if(ANDROID)
     target_sources(jsrt PRIVATE src/android_glibc_compat.c)
     message(STATUS "Android: glibc compat entry points enabled (strtol/printf_chk/errno)")
 endif()
+if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release" AND JSRT_ENABLE_LTO)
+    # ThinLTO for the jsrt targets: it lets the compiler inline across the
+    # translation units of the core library and the executable, which -O2
+    # alone cannot do. libuv, BoringSSL and the engine archive are already
+    # built with -flto=thin, so the whole link is LTO-capable.
+    # src/android_tls_align.c is excluded: it must keep -fno-emulated-tls so
+    # the 64-byte aligned PT_TLS block is emitted exactly as before.
+    set(JSRT_LTO_COMPILE_OPTS -flto=thin)
+    set(JSRT_LTO_LINK_OPTS -flto=thin)
+    foreach(_t jsrt jsrtcore)
+        if(TARGET ${_t})
+            target_compile_options(${_t} PRIVATE ${JSRT_LTO_COMPILE_OPTS})
+            target_link_options(${_t} PUBLIC ${JSRT_LTO_LINK_OPTS})
+        endif()
+    endforeach()
+    set_source_files_properties(src/android_tls_align.c PROPERTIES
+        COMPILE_OPTIONS "-fno-emulated-tls")
+    message(STATUS "Android Release: ThinLTO enabled for jsrt/jsrtcore")
+endif()
+
 target_compile_definitions(jsrt PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
 target_compile_options(jsrt PRIVATE "SHELL:-include ${JSRT_COMPAT_INCLUDE}")
 target_link_libraries(jsrt ${JSRT_LINK_LIBS})
