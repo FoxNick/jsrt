@@ -113,6 +113,16 @@ Node 在**源**流上触发 'pipe'，参数为**目标**流。
 | GC 时效 | 引擎 malloc_gc_threshold（默认 256KB）自动触发 GC；JSRT_MAX_HEAP_MB 提供堆上限；JSRT_RuntimeFree() 中先释放 dispose/exception 值再 JS_RunGC 触发 finalizer，顺序正确 |
 | Android 平台分支 | child_process_spawn.c 的 linker64 路径、fs_sync_fd.c 的 API<24 preadv/pwritev 声明、navigator.c 的 platform 字符串，均正确 |
 
+### 11. test/node/child_process/* - 用例的平台兼容性
+
+修正异常处理后，异步回调里抛出的异常会正确地让进程以非零状态结束，
+这暴露了两个依赖"异常被吞掉"才能通过的用例：
+
+- `test_exec.js` 用 `/bin/sh`（Windows 上不存在）：在 Windows 上跳过，
+  与 `test_spawn_shell.js` / `test_spawn_env.js` 的既有做法一致；
+- `test_spawn_cwd.js` 把 `/tmp` 写死为 spawn 的 cwd：改用 `os.tmpdir()`，
+  并在该目录不存在时跳过（Windows 用 %TEMP%，Android 没有 /tmp）。
+
 ## 四、验证
 
 针对性脚本（Linux arm64 glibc 构建）：
@@ -131,3 +141,14 @@ Node 在**源**流上触发 'pipe'，参数为**目标**流。
 
 - 本地 proot 环境：**179 PASS / 1 FAIL**（net_test_error_handling.js 的 "socket emits error on invalid hostname"）。
 - 该失败经基线二进制复现，根因为**当前 proot 环境的 DNS 服务器对任意域名返回通配地址 2.0.0.0**（getaddrinfo 成功而非 ENOTFOUND），非代码回归；GitHub CI 与 Android 真机为真实 DNS，不受影响。
+
+Android arm64 真机（180 例，真机 shell 同步分批顺序执行）：
+
+- **175 个真实用例中 174 个通过**；唯一失败是 `dns/test_basic.js`，
+  已用探针确认真机 DNS 对该域名返回通配地址 28.0.0.29（而非 ENOTFOUND），
+  属网络环境差异而非代码缺陷。
+- 其余非零退出的文件均非测试用例：3 个聚合 runner
+  （`constants/run-tests.js`、`querystring/run_all_tests.js`，其子测试单独跑全部通过）、
+  1 个子进程 fixture（`fixtures/ipc_child.js`）、
+  以及需要专用参数的 `compact/test_compact_node_disabled.js`
+  （加 `--no-compact-node` 后 rc=0，`compact/test_compact_node_esm.mjs` 加 `--compact-node` 后 rc=0）。
