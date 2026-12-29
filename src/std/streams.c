@@ -357,6 +357,99 @@ static JSValue JSRT_ReadableStreamConstructor(JSContext* ctx, JSValueConst new_t
   return obj;
 }
 
+static JSValue JSRT_ReadableStreamAsyncIteratorSelf(JSContext* ctx, JSValueConst this_val, int argc,
+                                                     JSValueConst* argv);
+
+// ============================================================================
+// ReadableStream async iteration (`for await (const chunk of stream)`)
+//
+// The WHATWG stream spec defines this on the prototype as
+//   [Symbol.asyncIterator]() { return new ReadableStreamAsyncIterator(this) }
+// and the iterator's next() delegates to a default reader. Node's `fetch`
+// responses are commonly consumed this way (e.g. `for await (const c of
+// res.body)`), so a stream without it makes such code throw
+// "is not async iterable".
+// ============================================================================
+static JSValue jsrt_stream_get_async_iterator_symbol(JSContext* ctx) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue symbol = JS_GetPropertyStr(ctx, global, "Symbol");
+  JSValue async_iter = JS_IsObject(symbol) ? JS_GetPropertyStr(ctx, symbol, "asyncIterator") : JS_UNDEFINED;
+  JS_FreeValue(ctx, symbol);
+  JS_FreeValue(ctx, global);
+  return async_iter;
+}
+
+static JSValue JSRT_ReadableStreamAsyncIteratorNext(JSContext* ctx, JSValueConst this_val, int argc,
+                                                     JSValueConst* argv) {
+  JSValue reader = JS_GetPropertyStr(ctx, this_val, "_reader");
+  if (JS_IsUndefined(reader) || JS_IsNull(reader)) {
+    JS_FreeValue(ctx, reader);
+    return JS_NewSettledPromise(ctx, true, JS_UNDEFINED);
+  }
+  JSValue read = JS_GetPropertyStr(ctx, reader, "read");
+  JSValue result = JS_IsFunction(ctx, read) ? JS_Call(ctx, read, reader, 0, NULL)
+                                            : JS_NewSettledPromise(ctx, true, JS_UNDEFINED);
+  JS_FreeValue(ctx, read);
+  JS_FreeValue(ctx, reader);
+  return result;
+}
+
+static JSValue JSRT_ReadableStreamAsyncIteratorReturn(JSContext* ctx, JSValueConst this_val, int argc,
+                                                       JSValueConst* argv) {
+  JSValue reader = JS_GetPropertyStr(ctx, this_val, "_reader");
+  if (JS_IsUndefined(reader) || JS_IsNull(reader)) {
+    JS_FreeValue(ctx, reader);
+    return JS_NewSettledPromise(ctx, true, JS_UNDEFINED);
+  }
+  JSValue cancel = JS_GetPropertyStr(ctx, reader, "cancel");
+  JSValue args[1] = {argc > 0 ? argv[0] : JS_UNDEFINED};
+  JSValue result = JS_IsFunction(ctx, cancel) ? JS_Call(ctx, cancel, reader, 1, args)
+                                              : JS_NewSettledPromise(ctx, true, JS_UNDEFINED);
+  JS_FreeValue(ctx, cancel);
+  JS_FreeValue(ctx, reader);
+  return result;
+}
+
+static JSValue JSRT_ReadableStreamAsyncIterator(JSContext* ctx, JSValueConst this_val, int argc,
+                                                 JSValueConst* argv) {
+  JSValue get_reader = JS_GetPropertyStr(ctx, this_val, "getReader");
+  if (!JS_IsFunction(ctx, get_reader)) {
+    JS_FreeValue(ctx, get_reader);
+    return JS_ThrowTypeError(ctx, "stream is not readable");
+  }
+  JSValue reader = JS_Call(ctx, get_reader, this_val, 0, NULL);
+  JS_FreeValue(ctx, get_reader);
+  if (JS_IsException(reader)) {
+    return reader;
+  }
+
+  JSValue iter = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, iter, "_reader", JS_DupValue(ctx, reader));
+  JS_SetPropertyStr(ctx, iter, "next",
+                    JS_NewCFunction(ctx, JSRT_ReadableStreamAsyncIteratorNext, "next", 0));
+  JS_SetPropertyStr(ctx, iter, "return",
+                    JS_NewCFunction(ctx, JSRT_ReadableStreamAsyncIteratorReturn, "return", 1));
+
+  // The iterator is its own async iterator (per spec).
+  JSValue async_iter_sym = jsrt_stream_get_async_iterator_symbol(ctx);
+  if (!JS_IsUndefined(async_iter_sym) && !JS_IsException(async_iter_sym)) {
+    JSAtom atom = JS_ValueToAtom(ctx, async_iter_sym);
+    if (atom != JS_ATOM_NULL) {
+      JSValue self_fn = JS_NewCFunction(ctx, JSRT_ReadableStreamAsyncIteratorSelf, "[Symbol.asyncIterator]", 0);
+      JS_DefinePropertyValue(ctx, iter, atom, self_fn, JS_PROP_C_W_E);
+      JS_FreeAtom(ctx, atom);
+    }
+  }
+  JS_FreeValue(ctx, async_iter_sym);
+  JS_FreeValue(ctx, reader);
+  return iter;
+}
+
+static JSValue JSRT_ReadableStreamAsyncIteratorSelf(JSContext* ctx, JSValueConst this_val, int argc,
+                                                     JSValueConst* argv) {
+  return JS_DupValue(ctx, this_val);
+}
+
 static JSValue JSRT_ReadableStreamGetLocked(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSRT_ReadableStream* stream = JS_GetOpaque(this_val, JSRT_ReadableStreamClassID);
   if (!stream) {
@@ -1639,6 +1732,20 @@ void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
   JS_SetPropertyStr(ctx, readable_proto, "getReader",
                     JS_NewCFunction(ctx, JSRT_ReadableStreamGetReader, "getReader", 0));
   JS_SetPropertyStr(ctx, readable_proto, "cancel", JS_NewCFunction(ctx, JSRT_ReadableStreamCancel, "cancel", 1));
+
+  // for-await support: ReadableStream.prototype[Symbol.asyncIterator]
+  {
+    JSValue async_iter_sym = jsrt_stream_get_async_iterator_symbol(ctx);
+    if (!JS_IsUndefined(async_iter_sym) && !JS_IsException(async_iter_sym)) {
+      JSAtom atom = JS_ValueToAtom(ctx, async_iter_sym);
+      if (atom != JS_ATOM_NULL) {
+        JSValue fn = JS_NewCFunction(ctx, JSRT_ReadableStreamAsyncIterator, "[Symbol.asyncIterator]", 0);
+        JS_DefinePropertyValue(ctx, readable_proto, atom, fn, JS_PROP_C_W_E);
+        JS_FreeAtom(ctx, atom);
+      }
+    }
+    JS_FreeValue(ctx, async_iter_sym);
+  }
 
   JS_SetClassProto(ctx, JSRT_ReadableStreamClassID, readable_proto);
 

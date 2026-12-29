@@ -2810,15 +2810,25 @@ JSValue jsrt_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
     return JS_ThrowTypeError(ctx, "fetch requires at least 1 argument");
   }
 
-  // Accept either a URL string or a Request object as the first argument.
+  // Accept a URL string, a WHATWG URL object, or a Request object as the
+  // first argument. A URL has an `href` string property; a Request has a
+  // `url` string property. Objects with neither (e.g. plain objects) are
+  // rejected instead of silently stringified into "[object Object]".
   const char* url = NULL;
   if (JS_IsObject(argv[0]) && !JS_IsArray(ctx, argv[0])) {
-    // Request object — extract its url property.
-    JSValue url_val = JS_GetPropertyStr(ctx, argv[0], "url");
-    if (JS_IsString(url_val)) {
-      url = JS_ToCString(ctx, url_val);
+    JSValue href_val = JS_GetPropertyStr(ctx, argv[0], "href");
+    if (JS_IsString(href_val)) {
+      url = JS_ToCString(ctx, href_val);
     }
-    JS_FreeValue(ctx, url_val);
+    JS_FreeValue(ctx, href_val);
+    if (!url) {
+      // Request object — extract its url property.
+      JSValue url_val = JS_GetPropertyStr(ctx, argv[0], "url");
+      if (JS_IsString(url_val)) {
+        url = JS_ToCString(ctx, url_val);
+      }
+      JS_FreeValue(ctx, url_val);
+    }
     if (!url) {
       return JS_ThrowTypeError(ctx, "fetch: first argument is not a valid URL or Request");
     }

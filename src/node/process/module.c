@@ -118,6 +118,11 @@ JSValue jsrt_init_unified_process_module(JSContext* ctx) {
 
   // Event handling (events.c)
   JS_SetPropertyStr(ctx, process, "on", JS_NewCFunction(ctx, js_process_on_with_signals, "on", 2));
+  JS_SetPropertyStr(ctx, process, "once", JS_NewCFunction(ctx, js_process_once_events, "once", 2));
+  JS_SetPropertyStr(ctx, process, "off",
+                    JS_NewCFunction(ctx, js_process_remove_listener, "off", 2));
+  JS_SetPropertyStr(ctx, process, "addListener",
+                    JS_NewCFunction(ctx, js_process_on_with_signals, "addListener", 2));
   JS_SetPropertyStr(ctx, process, "removeListener",
                     JS_NewCFunction(ctx, js_process_remove_listener, "removeListener", 2));
   JS_SetPropertyStr(ctx, process, "emit", JS_NewCFunction(ctx, js_process_emit_events, "emit", 1));

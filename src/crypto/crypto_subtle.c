@@ -140,6 +140,7 @@ static const struct {
                      {"HMAC", JSRT_CRYPTO_ALG_HMAC},
                      {"PBKDF2", JSRT_CRYPTO_ALG_PBKDF2},
                      {"HKDF", JSRT_CRYPTO_ALG_HKDF},
+                     {"SM3", JSRT_CRYPTO_ALG_SM3},
                      {NULL, JSRT_CRYPTO_ALG_UNKNOWN}};
 
 // Parse algorithm parameter
@@ -196,6 +197,8 @@ bool jsrt_crypto_is_algorithm_supported(jsrt_crypto_algorithm_t alg) {
     case JSRT_CRYPTO_ALG_SHA256:
     case JSRT_CRYPTO_ALG_SHA384:
     case JSRT_CRYPTO_ALG_SHA512:
+      return true;
+    case JSRT_CRYPTO_ALG_SM3:
       return true;
 
     // Symmetric encryption algorithms
@@ -1992,12 +1995,13 @@ JSValue jsrt_subtle_importKey(JSContext* ctx, JSValueConst this_val, int argc, J
   bool is_raw = (strcmp(format, "raw") == 0);
   bool is_spki = (strcmp(format, "spki") == 0);
   bool is_pkcs8 = (strcmp(format, "pkcs8") == 0);
+  bool is_pkcs1 = (strcmp(format, "pkcs1") == 0);
   bool is_jwk = (strcmp(format, "jwk") == 0);
 
-  if (!is_raw && !is_spki && !is_pkcs8 && !is_jwk) {
+  if (!is_raw && !is_spki && !is_pkcs8 && !is_pkcs1 && !is_jwk) {
     JS_FreeCString(ctx, format);
     JSValue error =
-        jsrt_crypto_throw_error(ctx, "NotSupportedError", "Supported formats: 'raw', 'spki', 'pkcs8', 'jwk'");
+        jsrt_crypto_throw_error(ctx, "NotSupportedError", "Supported formats: 'raw', 'spki', 'pkcs8', 'pkcs1', 'jwk'");
     return create_rejected_promise(ctx, error);
   }
   JS_FreeCString(ctx, format);
@@ -2052,6 +2056,9 @@ JSValue jsrt_subtle_importKey(JSContext* ctx, JSValueConst this_val, int argc, J
   } else if (is_pkcs8) {
     // Handle PKCS8 format (PKCS#8 for private keys)
     return jsrt_import_pkcs8_key(ctx, (uint8_t*)key_data.start, key_data.length, alg, crypto_key);
+  } else if (is_pkcs1) {
+    // Handle PKCS1 format (RSAPrivateKey or RSAPublicKey, depending on usages)
+    return jsrt_import_pkcs1_key(ctx, (uint8_t*)key_data.start, key_data.length, alg, crypto_key);
   } else if (is_jwk) {
     // Handle JWK format (JSON Web Key) - keyData should be an object
     if (!JS_IsObject(argv[1])) {
@@ -2085,11 +2092,12 @@ JSValue jsrt_subtle_exportKey(JSContext* ctx, JSValueConst this_val, int argc, J
   bool is_raw = (strcmp(format, "raw") == 0);
   bool is_spki = (strcmp(format, "spki") == 0);
   bool is_pkcs8 = (strcmp(format, "pkcs8") == 0);
+  bool is_pkcs1 = (strcmp(format, "pkcs1") == 0);
 
-  if (!is_raw && !is_spki && !is_pkcs8) {
+  if (!is_raw && !is_spki && !is_pkcs8 && !is_pkcs1) {
     JS_FreeCString(ctx, format);
     JSValue error =
-        jsrt_crypto_throw_error(ctx, "NotSupportedError", "Supported export formats: 'raw', 'spki', 'pkcs8'");
+        jsrt_crypto_throw_error(ctx, "NotSupportedError", "Supported export formats: 'raw', 'spki', 'pkcs8', 'pkcs1'");
     return create_rejected_promise(ctx, error);
   }
 
@@ -2166,6 +2174,14 @@ JSValue jsrt_subtle_exportKey(JSContext* ctx, JSValueConst this_val, int argc, J
   } else if (is_pkcs8 && strcmp(key_type, "private") == 0) {
     // Export private key in PKCS8 format
     JSValue result = jsrt_export_pkcs8_key(ctx, key_data, key_data_size);
+    JS_FreeCString(ctx, key_type);
+    JS_FreeValue(ctx, key_data_val);
+    JS_FreeCString(ctx, format);
+    return result;
+  } else if (is_pkcs1 && (strcmp(key_type, "private") == 0 || strcmp(key_type, "public") == 0)) {
+    // Export RSA key in PKCS1 format (RSAPrivateKey / RSAPublicKey)
+    bool is_public = (strcmp(key_type, "public") == 0);
+    JSValue result = jsrt_export_pkcs1_key(ctx, key_data, key_data_size, is_public);
     JS_FreeCString(ctx, key_type);
     JS_FreeValue(ctx, key_data_val);
     JS_FreeCString(ctx, format);
@@ -2714,12 +2730,234 @@ JSValue jsrt_import_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key
 
   // Set key properties
   JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "public"));
+  int modulus_bits = jsrt_rsa_der_bits(der_copy, (size_t)der_len);
   JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_copy, der_len);
   free(der_copy);
   JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
+  if (modulus_bits > 0) JS_SetPropertyStr(ctx, crypto_key, "modulusLength", JS_NewInt32(ctx, modulus_bits));
 
   JSRT_Debug("JSRT_Crypto: Successfully imported SPKI public key (%d bytes)", der_len);
   return create_resolved_promise(ctx, crypto_key);
+}
+
+// Extract the RSA modulus bit length from a DER-encoded key (PKCS#8, PKCS#1 or SPKI).
+// Returns 0 when the data cannot be parsed.
+int jsrt_rsa_der_bits(const uint8_t* key_data, size_t key_data_size) {
+  int (*EVP_PKEY_bits)(const void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_bits");
+  int (*EVP_PKEY_id)(const void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_id");
+  void* (*EVP_PKEY_free)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+  void* (*d2i_PKCS8_PRIV_KEY_INFO)(void**, const unsigned char**, long) =
+      JSRT_DLSYM(openssl_handle, "d2i_PKCS8_PRIV_KEY_INFO");
+  void* (*EVP_PKCS82PKEY)(void*) = JSRT_DLSYM(openssl_handle, "EVP_PKCS82PKEY");
+  void (*PKCS8_PRIV_KEY_INFO_free)(void*) = JSRT_DLSYM(openssl_handle, "PKCS8_PRIV_KEY_INFO_free");
+  void* (*d2i_PrivateKey)(int, void**, const unsigned char**, long) =
+      JSRT_DLSYM(openssl_handle, "d2i_PrivateKey");
+  void* (*d2i_PUBKEY)(void**, const unsigned char**, long) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
+  if (!EVP_PKEY_bits || !EVP_PKEY_free || !EVP_PKEY_id) return 0;
+
+  void* pkey = NULL;
+  const unsigned char* p = key_data;
+  // PKCS#8 private key
+  if (d2i_PKCS8_PRIV_KEY_INFO && EVP_PKCS82PKEY && PKCS8_PRIV_KEY_INFO_free) {
+    const unsigned char* q = key_data;
+    void* p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &q, (long)key_data_size);
+    if (p8) {
+      pkey = EVP_PKCS82PKEY(p8);
+      PKCS8_PRIV_KEY_INFO_free(p8);
+    }
+  }
+  // PKCS#1 private key (RSAPrivateKey)
+  if (!pkey && d2i_PrivateKey) {
+    p = key_data;
+    pkey = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &p, (long)key_data_size);
+  }
+  // SPKI public key
+  if (!pkey && d2i_PUBKEY) {
+    p = key_data;
+    pkey = d2i_PUBKEY(NULL, &p, (long)key_data_size);
+  }
+  if (!pkey) return 0;
+  int bits = EVP_PKEY_bits(pkey);
+  EVP_PKEY_free(pkey);
+  return bits > 0 ? bits : 0;
+}
+
+// PKCS#1 key import: try RSAPrivateKey first, then RSAPublicKey. PKCS#1 DER
+// carries no type tag, so the Node.js `type: 'pkcs1'` hint is ambiguous.
+JSValue jsrt_import_pkcs1_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size,
+                              jsrt_crypto_algorithm_t alg, JSValue crypto_key) {
+  void* (*d2i_PrivateKey)(int type, void** a, const unsigned char** pp, long length) =
+      JSRT_DLSYM(openssl_handle, "d2i_PrivateKey");
+  void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+  int (*i2d_PrivateKey)(void* a, unsigned char** pp) = JSRT_DLSYM(openssl_handle, "i2d_PrivateKey");
+
+  if (!d2i_PrivateKey || !EVP_PKEY_free || !i2d_PrivateKey) {
+    JS_FreeValue(ctx, crypto_key);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Required OpenSSL functions not available");
+    return create_rejected_promise(ctx, error);
+  }
+
+  const unsigned char* key_ptr = key_data;
+  void* pkey = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &key_ptr, (long)key_data_size);
+  if (!pkey) {
+    // Not an RSAPrivateKey: fall back to the RSAPublicKey form.
+    JSValue pub = jsrt_import_pkcs1_public_key(ctx, key_data, key_data_size, alg, crypto_key);
+    return pub;
+  }
+
+  unsigned char* der_data = NULL;
+  int der_len = i2d_PrivateKey(pkey, &der_data);
+  if (der_len <= 0 || !der_data) {
+    EVP_PKEY_free(pkey);
+    JS_FreeValue(ctx, crypto_key);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to serialize private key");
+    return create_rejected_promise(ctx, error);
+  }
+
+  int bits = jsrt_rsa_der_bits((const uint8_t*)der_data, (size_t)der_len);
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_data, der_len);
+  void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
+  if (OPENSSL_free) OPENSSL_free(der_data);
+  EVP_PKEY_free(pkey);
+  if (JS_IsException(key_buffer)) {
+    JS_FreeValue(ctx, crypto_key);
+    return create_rejected_promise(ctx, key_buffer);
+  }
+
+  JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "private"));
+  JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
+  if (bits > 0) JS_SetPropertyStr(ctx, crypto_key, "modulusLength", JS_NewInt32(ctx, bits));
+  JSRT_Debug("JSRT_Crypto: Successfully imported PKCS1 private key (%d bytes)", der_len);
+  return create_resolved_promise(ctx, crypto_key);
+}
+
+// PKCS#1 public key import function (RSAPublicKey DER)
+JSValue jsrt_import_pkcs1_public_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size,
+                                     jsrt_crypto_algorithm_t alg, JSValue crypto_key) {
+  void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
+  void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+  int (*i2d_PUBKEY)(void* a, unsigned char** pp) = JSRT_DLSYM(openssl_handle, "i2d_PUBKEY");
+  void* (*EVP_PKEY_new)(void) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_new");
+  void* (*d2i_RSAPublicKey)(void** a, const unsigned char** pp, long length) =
+      JSRT_DLSYM(openssl_handle, "d2i_RSAPublicKey");
+  int (*EVP_PKEY_assign)(void* pkey, int type, void* rsa) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_assign");
+
+  if (!d2i_PUBKEY || !EVP_PKEY_free || !i2d_PUBKEY || !EVP_PKEY_new || !d2i_RSAPublicKey ||
+      !EVP_PKEY_assign) {
+    JS_FreeValue(ctx, crypto_key);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Required OpenSSL functions not available");
+    return create_rejected_promise(ctx, error);
+  }
+
+  const unsigned char* key_ptr = key_data;
+  void* rsa = d2i_RSAPublicKey(NULL, &key_ptr, (long)key_data_size);
+  if (!rsa) {
+    JS_FreeValue(ctx, crypto_key);
+    JSValue error = jsrt_crypto_throw_error(ctx, "DataError", "Invalid PKCS1 public key data");
+    return create_rejected_promise(ctx, error);
+  }
+  void* pkey = EVP_PKEY_new();
+  if (!pkey || EVP_PKEY_assign(pkey, 6 /* EVP_PKEY_RSA */, rsa) != 1) {
+    if (pkey) EVP_PKEY_free(pkey);
+    JS_FreeValue(ctx, crypto_key);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to wrap RSA public key");
+    return create_rejected_promise(ctx, error);
+  }
+
+  unsigned char* der_data = NULL;
+  int der_len = i2d_PUBKEY(pkey, &der_data);
+  if (der_len <= 0 || !der_data) {
+    EVP_PKEY_free(pkey);
+    JS_FreeValue(ctx, crypto_key);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to serialize public key");
+    return create_rejected_promise(ctx, error);
+  }
+  JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_data, der_len);
+  void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
+  if (OPENSSL_free) OPENSSL_free(der_data);
+  EVP_PKEY_free(pkey);
+  if (JS_IsException(key_buffer)) {
+    JS_FreeValue(ctx, crypto_key);
+    return create_rejected_promise(ctx, key_buffer);
+  }
+
+  JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "public"));
+  JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
+  int bits = jsrt_rsa_der_bits((const uint8_t*)der_data, (size_t)der_len);
+  if (bits > 0) JS_SetPropertyStr(ctx, crypto_key, "modulusLength", JS_NewInt32(ctx, bits));
+  return create_resolved_promise(ctx, crypto_key);
+}
+
+// Export an RSA key as PKCS#1 DER (type "pkcs1"): private RSAPrivateKey or
+// public RSAPublicKey, depending on the key type.
+JSValue jsrt_export_pkcs1_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size,
+                              bool is_public) {
+  void* (*d2i_PrivateKey)(int type, void** a, const unsigned char** pp, long length) =
+      JSRT_DLSYM(openssl_handle, "d2i_PrivateKey");
+  void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) = JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
+  int (*i2d_PrivateKey)(void* a, unsigned char** pp) = JSRT_DLSYM(openssl_handle, "i2d_PrivateKey");
+  int (*i2d_RSAPublicKey)(void* a, unsigned char** pp) = JSRT_DLSYM(openssl_handle, "i2d_RSAPublicKey");
+  void* (*EVP_PKEY_get1_RSA)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_get1_RSA");
+  void (*RSA_free)(void* rsa) = JSRT_DLSYM(openssl_handle, "RSA_free");
+  void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+
+  if (!EVP_PKEY_free) {
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Required OpenSSL functions not available");
+    return create_rejected_promise(ctx, error);
+  }
+
+  const unsigned char* p = key_data;
+  void* pkey = NULL;
+  if (is_public) {
+    if (!d2i_PUBKEY) {
+      JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Required OpenSSL functions not available");
+      return create_rejected_promise(ctx, error);
+    }
+    pkey = d2i_PUBKEY(NULL, &p, (long)key_data_size);
+  } else {
+    if (!d2i_PrivateKey) {
+      JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Required OpenSSL functions not available");
+      return create_rejected_promise(ctx, error);
+    }
+    pkey = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &p, (long)key_data_size);
+  }
+  if (!pkey) {
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to parse private key");
+    return create_rejected_promise(ctx, error);
+  }
+
+  unsigned char* der_data = NULL;
+  int der_len;
+  if (is_public) {
+    void* rsa = EVP_PKEY_get1_RSA ? EVP_PKEY_get1_RSA(pkey) : NULL;
+    if (!rsa || !i2d_RSAPublicKey || !RSA_free) {
+      if (rsa && RSA_free) RSA_free(rsa);
+      EVP_PKEY_free(pkey);
+      JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to convert to PKCS1 format");
+      return create_rejected_promise(ctx, error);
+    }
+    der_len = i2d_RSAPublicKey(rsa, &der_data);
+    RSA_free(rsa);
+  } else {
+    if (!i2d_PrivateKey) {
+      EVP_PKEY_free(pkey);
+      JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to parse private key");
+      return create_rejected_promise(ctx, error);
+    }
+    der_len = i2d_PrivateKey(pkey, &der_data);
+  }
+  if (der_len <= 0 || !der_data) {
+    EVP_PKEY_free(pkey);
+    JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to convert to PKCS1 format");
+    return create_rejected_promise(ctx, error);
+  }
+
+  JSValue result = JS_NewArrayBufferCopy(ctx, der_data, der_len);
+  void (*OPENSSL_free)(void*) = JSRT_DLSYM(openssl_handle, "OPENSSL_free");
+  if (OPENSSL_free) OPENSSL_free(der_data);
+  EVP_PKEY_free(pkey);
+  if (JS_IsException(result)) return create_rejected_promise(ctx, result);
+  return create_resolved_promise(ctx, result);
 }
 
 // PKCS8 private key import function
@@ -2798,9 +3036,11 @@ JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
 
   // Set key properties
   JS_SetPropertyStr(ctx, crypto_key, "type", JS_NewString(ctx, "private"));
+  int modulus_bits = jsrt_rsa_der_bits(der_copy, (size_t)der_len);
   JSValue key_buffer = JS_NewArrayBufferCopy(ctx, der_copy, der_len);
   free(der_copy);
   JS_SetPropertyStr(ctx, crypto_key, "__keyData", key_buffer);
+  if (modulus_bits > 0) JS_SetPropertyStr(ctx, crypto_key, "modulusLength", JS_NewInt32(ctx, modulus_bits));
 
   JSRT_Debug("JSRT_Crypto: Successfully imported PKCS8 private key (%d bytes)", der_len);
   return create_resolved_promise(ctx, crypto_key);

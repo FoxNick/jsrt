@@ -4,6 +4,9 @@
 #include "../node_modules.h"
 #include "node_crypto_internal.h"
 
+// Forward declarations for helpers defined later in this file.
+static JSValue jsrt_subtle_promise_get_sync(JSContext* ctx, JSValue promise);
+
 //==============================================================================
 // KeyObject Class Implementation
 // Wraps WebCrypto CryptoKey with Node.js-compatible API
@@ -122,6 +125,11 @@ static JSValue js_keyobject_get_asymmetric_key_details(JSContext* ctx, JSValueCo
   // RSA key details
   if (strstr(alg_name, "RSA") != NULL) {
     JSValue modulus_length = JS_GetPropertyStr(ctx, alg_val, "modulusLength");
+    if (JS_IsUndefined(modulus_length)) {
+      JS_FreeValue(ctx, modulus_length);
+      // Imported DER keys carry the modulus length on the CryptoKey itself.
+      modulus_length = JS_GetPropertyStr(ctx, keyobj->crypto_key, "modulusLength");
+    }
     JSValue public_exponent = JS_GetPropertyStr(ctx, alg_val, "publicExponent");
 
     if (!JS_IsUndefined(modulus_length)) {
@@ -190,6 +198,35 @@ static JSValue js_keyobject_get_symmetric_key_size(JSContext* ctx, JSValueConst 
 // keyObject.export(options) - Export key in various formats
 //==============================================================================
 
+// Convert DER bytes to a PEM string (base64 body wrapped at 64 chars).
+static JSValue jsrt_node_der_to_pem(JSContext* ctx, const uint8_t* der, size_t len, const char* label) {
+  char* b64 = node_crypto_base64_encode(der, len);
+  if (!b64) return JS_ThrowOutOfMemory(ctx);
+  size_t b64len = strlen(b64);
+  size_t header_len = strlen(label) + 16;   // "-----BEGIN " + label + "-----\n"
+  size_t footer_len = strlen(label) + 14;   // "-----END " + label + "-----\n"
+  size_t lines = (b64len + 63) / 64;
+  size_t total = header_len + b64len + lines + footer_len + 1;
+  char* out = (char*)malloc(total);
+  if (!out) {
+    free(b64);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  size_t o = 0;
+  o += (size_t)snprintf(out + o, total - o, "-----BEGIN %s-----\n", label);
+  for (size_t i = 0; i < b64len; i += 64) {
+    size_t chunk = b64len - i < 64 ? b64len - i : 64;
+    memcpy(out + o, b64 + i, chunk);
+    o += chunk;
+    out[o++] = '\n';
+  }
+  o += (size_t)snprintf(out + o, total - o, "-----END %s-----\n", label);
+  free(b64);
+  JSValue str = JS_NewStringLen(ctx, out, o);
+  free(out);
+  return str;
+}
+
 static JSValue js_keyobject_export(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSNodeKeyObject* keyobj = JS_GetOpaque(this_val, js_node_keyobject_class_id);
   if (!keyobj) {
@@ -199,18 +236,22 @@ static JSValue js_keyobject_export(JSContext* ctx, JSValueConst this_val, int ar
   // Default options
   const char* format = "pem";
   const char* type = NULL;
+  bool owns_format = false;
+  bool owns_type = false;
 
   // Parse options object if provided
   if (argc > 0 && JS_IsObject(argv[0])) {
     JSValue format_val = JS_GetPropertyStr(ctx, argv[0], "format");
     if (!JS_IsUndefined(format_val)) {
       format = JS_ToCString(ctx, format_val);
+      owns_format = true;
     }
     JS_FreeValue(ctx, format_val);
 
     JSValue type_val = JS_GetPropertyStr(ctx, argv[0], "type");
     if (!JS_IsUndefined(type_val)) {
       type = JS_ToCString(ctx, type_val);
+      owns_type = true;
     }
     JS_FreeValue(ctx, type_val);
   }
@@ -222,105 +263,94 @@ static JSValue js_keyobject_export(JSContext* ctx, JSValueConst this_val, int ar
 
   JSValue result = JS_UNDEFINED;
 
-  // Handle different export formats
-  if (strcmp(format, "pem") == 0) {
-    // Export as PEM string (requires conversion from DER)
-    const char* webcrypto_format = NULL;
+  // Map the Node.js `type` option to a WebCrypto export format.
+  const char* webcrypto_format = NULL;
+  if (type && strcmp(type, "pkcs1") == 0) {
+    webcrypto_format = "pkcs1";
+  } else if (type && strcmp(type, "pkcs8") == 0) {
+    webcrypto_format = "pkcs8";
+  } else if (type && strcmp(type, "spki") == 0) {
+    webcrypto_format = "spki";
+  } else if (strcmp(key_type, "public") == 0) {
+    webcrypto_format = "spki";
+  } else if (strcmp(key_type, "private") == 0) {
+    webcrypto_format = "pkcs8";
+  } else if (strcmp(key_type, "secret") == 0) {
+    webcrypto_format = "raw";
+  }
 
-    if (strcmp(key_type, "public") == 0) {
-      webcrypto_format = "spki";
-    } else if (strcmp(key_type, "private") == 0) {
-      webcrypto_format = "pkcs8";
-    } else if (strcmp(key_type, "secret") == 0) {
-      // Secret keys can't be exported as PEM
-      JS_FreeCString(ctx, key_type);
-      return JS_ThrowTypeError(ctx, "Secret keys cannot be exported in PEM format");
-    }
+  if (strcmp(format, "pem") == 0 && strcmp(key_type, "secret") == 0) {
+    JS_FreeCString(ctx, key_type);
+    if (owns_format) JS_FreeCString(ctx, format);
+    if (owns_type) JS_FreeCString(ctx, type);
+    return JS_ThrowTypeError(ctx, "Secret keys cannot be exported in PEM format");
+  }
 
-    if (webcrypto_format) {
-      // Call WebCrypto exportKey
-      JSValue global = JS_GetGlobalObject(ctx);
-      JSValue crypto = JS_GetPropertyStr(ctx, global, "crypto");
-      JSValue subtle = JS_GetPropertyStr(ctx, crypto, "subtle");
-      JSValue export_key = JS_GetPropertyStr(ctx, subtle, "exportKey");
-
-      JSValue args[2];
-      args[0] = JS_NewString(ctx, webcrypto_format);
-      args[1] = JS_DupValue(ctx, keyobj->crypto_key);
-
-      JSValue promise = JS_Call(ctx, export_key, subtle, 2, args);
-      JS_FreeValue(ctx, args[0]);
-      JS_FreeValue(ctx, args[1]);
-
-      // For now, return the promise (caller needs to await)
-      // TODO: Consider adding sync version by blocking on promise
-      result = promise;
-
-      JS_FreeValue(ctx, export_key);
-      JS_FreeValue(ctx, subtle);
-      JS_FreeValue(ctx, crypto);
-      JS_FreeValue(ctx, global);
-    }
-  } else if (strcmp(format, "der") == 0) {
-    // Export as DER buffer
-    const char* webcrypto_format = NULL;
-
-    if (strcmp(key_type, "public") == 0) {
-      webcrypto_format = "spki";
-    } else if (strcmp(key_type, "private") == 0) {
-      webcrypto_format = "pkcs8";
-    } else if (strcmp(key_type, "secret") == 0) {
-      webcrypto_format = "raw";
-    }
-
-    if (webcrypto_format) {
-      // Call WebCrypto exportKey
-      JSValue global = JS_GetGlobalObject(ctx);
-      JSValue crypto = JS_GetPropertyStr(ctx, global, "crypto");
-      JSValue subtle = JS_GetPropertyStr(ctx, crypto, "subtle");
-      JSValue export_key = JS_GetPropertyStr(ctx, subtle, "exportKey");
-
-      JSValue args[2];
-      args[0] = JS_NewString(ctx, webcrypto_format);
-      args[1] = JS_DupValue(ctx, keyobj->crypto_key);
-
-      JSValue promise = JS_Call(ctx, export_key, subtle, 2, args);
-      JS_FreeValue(ctx, args[0]);
-      JS_FreeValue(ctx, args[1]);
-
-      result = promise;
-
-      JS_FreeValue(ctx, export_key);
-      JS_FreeValue(ctx, subtle);
-      JS_FreeValue(ctx, crypto);
-      JS_FreeValue(ctx, global);
-    }
-  } else if (strcmp(format, "jwk") == 0) {
-    // Export as JWK object
+  if (!webcrypto_format) {
+    result = JS_ThrowTypeError(ctx, "Unsupported export format");
+  } else {
+    // Call WebCrypto exportKey and unwrap the already-resolved Promise so that
+    // Node.js KeyObject.export() returns synchronously.
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue crypto = JS_GetPropertyStr(ctx, global, "crypto");
     JSValue subtle = JS_GetPropertyStr(ctx, crypto, "subtle");
     JSValue export_key = JS_GetPropertyStr(ctx, subtle, "exportKey");
 
     JSValue args[2];
-    args[0] = JS_NewString(ctx, "jwk");
+    args[0] = JS_NewString(ctx, webcrypto_format);
     args[1] = JS_DupValue(ctx, keyobj->crypto_key);
 
     JSValue promise = JS_Call(ctx, export_key, subtle, 2, args);
     JS_FreeValue(ctx, args[0]);
     JS_FreeValue(ctx, args[1]);
-
-    result = promise;
-
     JS_FreeValue(ctx, export_key);
     JS_FreeValue(ctx, subtle);
     JS_FreeValue(ctx, crypto);
     JS_FreeValue(ctx, global);
-  } else {
-    result = JS_ThrowTypeError(ctx, "Unsupported export format");
+
+    result = jsrt_subtle_promise_get_sync(ctx, promise);
+    if (!JS_IsException(result) && strcmp(format, "der") == 0) {
+      // Node.js returns a Buffer (not a raw ArrayBuffer) for DER exports.
+      size_t der_len = 0;
+      uint8_t* der = JS_GetArrayBuffer(ctx, &der_len, result);
+      if (der) {
+        JSValue ab = JS_NewArrayBufferCopy(ctx, der, der_len);
+        JS_FreeValue(ctx, result);
+        if (JS_IsException(ab)) {
+          result = ab;
+        } else {
+          JSValue global = JS_GetGlobalObject(ctx);
+          JSValue buffer_ctor = JS_GetPropertyStr(ctx, global, "Buffer");
+          JSValue from_fn = JS_GetPropertyStr(ctx, buffer_ctor, "from");
+          if (JS_IsFunction(ctx, from_fn)) {
+            JSValue buf_args[1] = { ab };
+            result = JS_Call(ctx, from_fn, buffer_ctor, 1, buf_args);
+            JS_FreeValue(ctx, ab);
+          } else {
+            result = ab;
+          }
+          JS_FreeValue(ctx, from_fn);
+          JS_FreeValue(ctx, buffer_ctor);
+          JS_FreeValue(ctx, global);
+        }
+      }
+    } else if (!JS_IsException(result) && strcmp(format, "pem") == 0) {
+      size_t der_len = 0;
+      uint8_t* der = JS_GetArrayBuffer(ctx, &der_len, result);
+      if (der) {
+        const char* label = strcmp(webcrypto_format, "pkcs1") == 0
+                                ? (strcmp(key_type, "public") == 0 ? "RSA PUBLIC KEY" : "RSA PRIVATE KEY")
+                                : (strcmp(webcrypto_format, "spki") == 0 ? "PUBLIC KEY" : "PRIVATE KEY");
+        JSValue pem = jsrt_node_der_to_pem(ctx, der, der_len, label);
+        JS_FreeValue(ctx, result);
+        result = pem;
+      }
+    }
   }
 
   JS_FreeCString(ctx, key_type);
+  if (owns_format) JS_FreeCString(ctx, format);
+  if (owns_type) JS_FreeCString(ctx, type);
   return result;
 }
 
@@ -501,6 +531,167 @@ JSValue js_crypto_create_secret_key(JSContext* ctx, JSValueConst this_val, int a
   return result;
 }
 
+// Import a Node.js key input that is PEM or DER encoded (optionally wrapped in
+// a {key, format, type} options object). Returns a KeyObject.
+static uint8_t* jsrt_node_b64_decode(const char* input, size_t input_len, size_t* out_len);
+
+static JSValue jsrt_node_try_import(JSContext* ctx, const uint8_t* der, size_t len,
+                                    const char* fmt, bool want_private) {
+  JSValue alg = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, alg, "name", JS_NewString(ctx, "RSASSA-PKCS1-v1_5"));
+  JS_SetPropertyStr(ctx, alg, "hash", JS_NewString(ctx, "SHA-256"));
+  JSValue usages = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, usages, 0, JS_NewString(ctx, want_private ? "sign" : "verify"));
+  JSValue der_buffer = JS_NewArrayBufferCopy(ctx, der, len);
+  if (JS_IsException(der_buffer)) {
+    JS_FreeValue(ctx, alg);
+    JS_FreeValue(ctx, usages);
+    return JS_EXCEPTION;
+  }
+  JSValue args[5];
+  args[0] = JS_NewString(ctx, fmt);
+  args[1] = der_buffer;
+  args[2] = alg;
+  args[3] = JS_NewBool(ctx, true);
+  args[4] = usages;
+  JSValue promise = jsrt_subtle_importKey(ctx, JS_UNDEFINED, 5, args);
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, args[1]);
+  JS_FreeValue(ctx, args[2]);
+  JS_FreeValue(ctx, args[3]);
+  JS_FreeValue(ctx, args[4]);
+  JSValue ck = jsrt_subtle_promise_get_sync(ctx, promise);
+  if (JS_IsException(ck)) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+    return JS_UNDEFINED;
+  }
+  return ck;
+}
+
+static JSValue jsrt_node_import_key_der_pem(JSContext* ctx, JSValueConst input, bool want_private) {
+  JSValue key_val = JS_UNDEFINED;
+  bool owns_key = false;
+  const char* type_hint = NULL;
+  bool owns_type = false;
+  const char* fmt_hint = NULL;
+  bool owns_fmt = false;
+
+  if (JS_IsObject(input) && !JS_IsString(input)) {
+    JSValue inner = JS_GetPropertyStr(ctx, input, "key");
+    if (JS_IsUndefined(inner)) {
+      JS_FreeValue(ctx, inner);
+      key_val = JS_DupValue(ctx, input);
+    } else {
+      key_val = inner;
+    }
+    owns_key = true;
+    JSValue t = JS_GetPropertyStr(ctx, input, "type");
+    if (!JS_IsUndefined(t)) {
+      type_hint = JS_ToCString(ctx, t);
+      owns_type = true;
+    }
+    JS_FreeValue(ctx, t);
+    JSValue f = JS_GetPropertyStr(ctx, input, "format");
+    if (!JS_IsUndefined(f)) {
+      fmt_hint = JS_ToCString(ctx, f);
+      owns_fmt = true;
+    }
+    JS_FreeValue(ctx, f);
+  } else {
+    key_val = JS_DupValue(ctx, input);
+    owns_key = true;
+  }
+
+  uint8_t* der = NULL;
+  size_t der_len = 0;
+  const char* detected_type = NULL;
+
+  if (JS_IsString(key_val)) {
+    const char* s = JS_ToCString(ctx, key_val);
+    if (!s) {
+      if (owns_key) JS_FreeValue(ctx, key_val);
+      if (owns_type) JS_FreeCString(ctx, type_hint);
+      if (owns_fmt) JS_FreeCString(ctx, fmt_hint);
+      return JS_ThrowTypeError(ctx, "Invalid key string");
+    }
+    if (strstr(s, "-----BEGIN") != NULL) {
+      if (strstr(s, "RSA PRIVATE KEY") != NULL || strstr(s, "RSA PUBLIC KEY") != NULL) {
+        detected_type = "pkcs1";
+      } else if (strstr(s, "PRIVATE KEY") != NULL) {
+        detected_type = "pkcs8";
+      } else if (strstr(s, "PUBLIC KEY") != NULL) {
+        detected_type = "spki";
+      }
+      const char* body = strchr(s, '\n');
+      const char* end = strstr(s, "-----END");
+      if (!body || !end || end <= body) {
+        JS_FreeCString(ctx, s);
+        if (owns_key) JS_FreeValue(ctx, key_val);
+        if (owns_type) JS_FreeCString(ctx, type_hint);
+        if (owns_fmt) JS_FreeCString(ctx, fmt_hint);
+        return JS_ThrowTypeError(ctx, "Invalid PEM key");
+      }
+      der = jsrt_node_b64_decode(body, (size_t)(end - body), &der_len);
+    }
+    JS_FreeCString(ctx, s);
+  } else {
+    jsrt_str_t v;
+    if (!JS_IsException(jsrt_typed_array_data(ctx, key_val, &v))) {
+      der = (uint8_t*)malloc(v.length);
+      if (der) {
+        memcpy(der, v.start, v.length);
+        der_len = v.length;
+      }
+    }
+  }
+
+  if (!der || der_len == 0) {
+    free(der);
+    if (owns_key) JS_FreeValue(ctx, key_val);
+    if (owns_type) JS_FreeCString(ctx, type_hint);
+    if (owns_fmt) JS_FreeCString(ctx, fmt_hint);
+    return JS_ThrowTypeError(ctx, "Key must be a KeyObject, JWK, PEM string, or DER buffer");
+  }
+
+  const char* format = NULL;
+  bool explicit_type = false;
+  if (type_hint && strcmp(type_hint, "auto") != 0) {
+    explicit_type = true;
+    if (strcmp(type_hint, "pkcs1") == 0) format = "pkcs1";
+    else if (strcmp(type_hint, "pkcs8") == 0) format = "pkcs8";
+    else if (strcmp(type_hint, "spki") == 0) format = "spki";
+  }
+  if (!format && detected_type) format = detected_type;
+  if (!format) format = want_private ? "pkcs8" : "spki";
+
+  const char* candidates[2];
+  int ncand = 0;
+  candidates[ncand++] = format;
+  // An explicit type must not silently fall back to another encoding.
+  if (!explicit_type && (strcmp(format, "pkcs8") == 0 || strcmp(format, "spki") == 0)) {
+    candidates[ncand++] = "pkcs1";
+  }
+
+  JSValue ck = JS_UNDEFINED;
+  for (int i = 0; i < ncand; i++) {
+    ck = jsrt_node_try_import(ctx, der, der_len, candidates[i], want_private);
+    if (!JS_IsException(ck) && !JS_IsUndefined(ck)) break;
+  }
+
+  free(der);
+  if (owns_key) JS_FreeValue(ctx, key_val);
+  if (owns_type) JS_FreeCString(ctx, type_hint);
+  if (owns_fmt) JS_FreeCString(ctx, fmt_hint);
+
+  if (JS_IsException(ck) || JS_IsUndefined(ck)) {
+    return JS_ThrowTypeError(ctx, want_private ? "Failed to import private key" : "Failed to import public key");
+  }
+  JSValue ko = js_node_keyobject_from_cryptokey(ctx, ck);
+  JS_FreeValue(ctx, ck);
+  return ko;
+}
+
 // createPublicKey(key)
 JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
@@ -508,6 +699,7 @@ JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int a
   }
 
   JSValue key_input = argv[0];
+  JSValue raw_input = argv[0];
   // Node supports createPublicKey({key, format, type}) — unwrap .key if present (and not a JWK)
   if (JS_IsObject(key_input)) {
     JSValue kty = JS_GetPropertyStr(ctx, key_input, "kty");
@@ -615,76 +807,8 @@ JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int a
     }
   }
 
-  // Case 3: Input is a string (could be PEM)
-  if (JS_IsString(key_input)) {
-    const char* key_str = JS_ToCString(ctx, key_input);
-    if (!key_str) {
-      return JS_ThrowTypeError(ctx, "Invalid key string");
-    }
-
-    // Check if it's PEM format
-    if (strstr(key_str, "-----BEGIN") != NULL) {
-      // Simple PEM to DER conversion (remove header/footer and decode base64)
-      // For now, return not fully implemented
-      JS_FreeCString(ctx, key_str);
-      return JS_ThrowTypeError(ctx, "PEM format not yet fully supported - use DER or JWK instead");
-    }
-
-    JS_FreeCString(ctx, key_str);
-  }
-
-  // Case 4: Input is a Buffer/TypedArray (DER format)
-  jsrt_str_t der_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, key_input, &der_view))) {
-    return JS_ThrowTypeError(ctx, "Key must be a KeyObject, JWK, PEM string, or DER buffer");
-  }
-  uint8_t* der_data = (uint8_t*)der_view.start;
-  size_t der_size = der_view.length;
-
-  // Import DER format (SPKI) as public key. We call the underlying C function
-  // (jsrt_subtle_importKey) directly so we can return the KeyObject
-  // synchronously, as required by Node.js createPublicKey().
-
-  // Copy DER data into an engine-owned ArrayBuffer (see createSecretKey).
-  JSValue der_buffer = JS_NewArrayBufferCopy(ctx, der_data, der_size);
-  if (JS_IsException(der_buffer)) {
-    return JS_EXCEPTION;
-  }
-
-  // Try RSA first (most common for public keys)
-  JSValue alg = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, alg, "name", JS_NewString(ctx, "RSASSA-PKCS1-v1_5"));
-  JS_SetPropertyStr(ctx, alg, "hash", JS_NewString(ctx, "SHA-256"));
-
-  JSValue usages = JS_NewArray(ctx);
-  JS_SetPropertyUint32(ctx, usages, 0, JS_NewString(ctx, "verify"));
-
-  JSValue args[5];
-  args[0] = JS_NewString(ctx, "spki");
-  args[1] = der_buffer;
-  args[2] = alg;
-  args[3] = JS_NewBool(ctx, true);  // extractable
-  args[4] = usages;
-
-  JSValue crypto_key_promise = jsrt_subtle_importKey(ctx, JS_UNDEFINED, 5, args);
-
-  JS_FreeValue(ctx, args[0]);
-  JS_FreeValue(ctx, args[1]);
-  JS_FreeValue(ctx, args[2]);
-  JS_FreeValue(ctx, args[3]);
-  JS_FreeValue(ctx, args[4]);
-
-  // Synchronously unwrap the CryptoKey from the SubtleCrypto Promise.
-  JSValue crypto_key = jsrt_subtle_promise_get_sync(ctx, crypto_key_promise);
-  if (JS_IsException(crypto_key)) {
-    return crypto_key;  // error already thrown on ctx
-  }
-
-  // Wrap the CryptoKey in a Node.js KeyObject and return it synchronously.
-  JSValue result = js_node_keyobject_from_cryptokey(ctx, crypto_key);
-  JS_FreeValue(ctx, crypto_key);
-
-  return result;
+  // Case 3/4: PEM string or DER buffer (optionally wrapped in {key, format, type})
+  return jsrt_node_import_key_der_pem(ctx, raw_input, false);
 }
 
 // createPrivateKey(key)
@@ -694,6 +818,7 @@ JSValue js_crypto_create_private_key(JSContext* ctx, JSValueConst this_val, int 
   }
 
   JSValue key_input = argv[0];
+  JSValue raw_input = argv[0];
   // Node supports createPrivateKey({key, format, type}) — unwrap .key if present (and not a JWK)
   if (JS_IsObject(key_input)) {
     JSValue kty = JS_GetPropertyStr(ctx, key_input, "kty");
@@ -801,76 +926,8 @@ JSValue js_crypto_create_private_key(JSContext* ctx, JSValueConst this_val, int 
     }
   }
 
-  // Case 3: Input is a string (could be PEM)
-  if (JS_IsString(key_input)) {
-    const char* key_str = JS_ToCString(ctx, key_input);
-    if (!key_str) {
-      return JS_ThrowTypeError(ctx, "Invalid key string");
-    }
-
-    // Check if it's PEM format
-    if (strstr(key_str, "-----BEGIN") != NULL) {
-      // Simple PEM to DER conversion (remove header/footer and decode base64)
-      // For now, return not fully implemented
-      JS_FreeCString(ctx, key_str);
-      return JS_ThrowTypeError(ctx, "PEM format not yet fully supported - use DER or JWK instead");
-    }
-
-    JS_FreeCString(ctx, key_str);
-  }
-
-  // Case 4: Input is a Buffer/TypedArray (DER format)
-  jsrt_str_t der_view;
-  if (JS_IsException(jsrt_typed_array_data(ctx, key_input, &der_view))) {
-    return JS_ThrowTypeError(ctx, "Key must be a KeyObject, JWK, PEM string, or DER buffer");
-  }
-  uint8_t* der_data = (uint8_t*)der_view.start;
-  size_t der_size = der_view.length;
-
-  // Import DER format (PKCS8) as private key. We call the underlying C function
-  // (jsrt_subtle_importKey) directly so we can return the KeyObject
-  // synchronously, as required by Node.js createPrivateKey().
-
-  // Copy DER data into an engine-owned ArrayBuffer (see createSecretKey).
-  JSValue der_buffer = JS_NewArrayBufferCopy(ctx, der_data, der_size);
-  if (JS_IsException(der_buffer)) {
-    return JS_EXCEPTION;
-  }
-
-  // Try RSA first (most common for private keys)
-  JSValue alg = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, alg, "name", JS_NewString(ctx, "RSASSA-PKCS1-v1_5"));
-  JS_SetPropertyStr(ctx, alg, "hash", JS_NewString(ctx, "SHA-256"));
-
-  JSValue usages = JS_NewArray(ctx);
-  JS_SetPropertyUint32(ctx, usages, 0, JS_NewString(ctx, "sign"));
-
-  JSValue args[5];
-  args[0] = JS_NewString(ctx, "pkcs8");
-  args[1] = der_buffer;
-  args[2] = alg;
-  args[3] = JS_NewBool(ctx, true);  // extractable
-  args[4] = usages;
-
-  JSValue crypto_key_promise = jsrt_subtle_importKey(ctx, JS_UNDEFINED, 5, args);
-
-  JS_FreeValue(ctx, args[0]);
-  JS_FreeValue(ctx, args[1]);
-  JS_FreeValue(ctx, args[2]);
-  JS_FreeValue(ctx, args[3]);
-  JS_FreeValue(ctx, args[4]);
-
-  // Synchronously unwrap the CryptoKey from the SubtleCrypto Promise.
-  JSValue crypto_key = jsrt_subtle_promise_get_sync(ctx, crypto_key_promise);
-  if (JS_IsException(crypto_key)) {
-    return crypto_key;  // error already thrown on ctx
-  }
-
-  // Wrap the CryptoKey in a Node.js KeyObject and return it synchronously.
-  JSValue result = js_node_keyobject_from_cryptokey(ctx, crypto_key);
-  JS_FreeValue(ctx, crypto_key);
-
-  return result;
+  // Case 3/4: PEM string or DER buffer (optionally wrapped in {key, format, type})
+  return jsrt_node_import_key_der_pem(ctx, raw_input, true);
 }
 
 //==============================================================================
@@ -1362,19 +1419,26 @@ static JSValue js_node_rsa_crypt(JSContext* ctx, JSValueConst this_val, int argc
   params.hash_algorithm = JSRT_RSA_HASH_SHA256;
   params.rsa_key = rsa_key;
 
+  // Node.js `padding` option: 1 = RSA_PKCS1_PADDING, 3 = RSA_NO_PADDING, 4 = RSA_PKCS1_OAEP_PADDING.
+  int padding = 1;
+  if (!JS_IsUndefined(pad_opt)) {
+    int32_t pv = 1;
+    if (JS_ToInt32(ctx, &pv, pad_opt) == 0 && pv > 0) padding = pv;
+  }
+
   uint8_t* out = NULL;
   size_t out_len = 0;
   int result;
-  // publicEncrypt (true,true) and privateDecrypt (false,false) use EVP encrypt/decrypt.
-  // privateEncrypt (true,false) and publicDecrypt (false,true) are raw RSA operations.
+  // Raw RSA entry points (RSA_*_encrypt / RSA_*_decrypt) cover all four Node
+  // operations and honor the requested padding, including RSA_NO_PADDING.
   if (do_encrypt && !use_public_key) {
-    result = jsrt_crypto_rsa_private_encrypt(rsa_key, in, in_len, &out, &out_len);
+    result = jsrt_crypto_rsa_private_encrypt(rsa_key, in, in_len, padding, &out, &out_len);
   } else if (!do_encrypt && use_public_key) {
-    result = jsrt_crypto_rsa_public_decrypt(rsa_key, in, in_len, &out, &out_len);
+    result = jsrt_crypto_rsa_public_decrypt(rsa_key, in, in_len, padding, &out, &out_len);
   } else if (do_encrypt) {
-    result = jsrt_crypto_rsa_encrypt(&params, in, in_len, &out, &out_len);
+    result = jsrt_crypto_rsa_public_encrypt(rsa_key, in, in_len, padding, &out, &out_len);
   } else {
-    result = jsrt_crypto_rsa_decrypt(&params, in, in_len, &out, &out_len);
+    result = jsrt_crypto_rsa_private_decrypt(rsa_key, in, in_len, padding, &out, &out_len);
   }
 
   // Free EVP_PKEY via public helper (avoids dlsym handle visibility here)

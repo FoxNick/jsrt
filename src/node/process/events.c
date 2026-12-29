@@ -18,7 +18,8 @@ void js_std_dump_error_value(JSContext* ctx, JSValueConst exc);
  * the emit depth returns to 0. */
 
 // Add event listener
-static void add_event_listener(JSContext* ctx, JSRTProcessState* st, const char* event_name, JSValue callback) {
+static void add_event_listener_ex(JSContext* ctx, JSRTProcessState* st, const char* event_name,
+                                  JSValue callback, int once) {
   JSRTProcessListener* listener = malloc(sizeof(JSRTProcessListener));
   if (!listener)
     return;
@@ -28,9 +29,14 @@ static void add_event_listener(JSContext* ctx, JSRTProcessState* st, const char*
   listener->next = st->listeners;
   listener->removed = 0;
   listener->in_emit = 0;
+  listener->once = once;
   st->listeners = listener;
 
   JSRT_Debug("Added event listener for '%s'", event_name);
+}
+
+static void add_event_listener(JSContext* ctx, JSRTProcessState* st, const char* event_name, JSValue callback) {
+  add_event_listener_ex(ctx, st, event_name, callback, 0);
 }
 
 // Deferred cleanup: remove listeners marked as removed when emit depth is 0
@@ -112,6 +118,9 @@ static bool emit_event(JSContext* ctx, const char* event_name, int argc, JSValue
         }
       }
       JS_FreeValue(ctx, result);
+      /* process.once(): mark the listener removed after it has run once.
+       * Deferred removal (cleanup_removed_listeners) keeps this iteration safe. */
+      if (listener->once) listener->removed = 1;
       /* Only touch in_emit if cleanup has not torn everything down. */
       if (!st->cleanup_pending && st->listeners != NULL)
         listener->in_emit--;
@@ -143,6 +152,32 @@ static bool has_listeners(JSRTProcessState* st, const char* event_name) {
     listener = listener->next;
   }
   return false;
+}
+
+// process.once(event, callback) — run the listener at most once.
+JSValue js_process_once_events(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  if (argc < 2) {
+    return JS_UNDEFINED;
+  }
+
+  const char* event_name = JS_ToCString(ctx, argv[0]);
+  if (!event_name) {
+    return JS_EXCEPTION;
+  }
+
+  JSValue callback = argv[1];
+  if (!JS_IsFunction(ctx, callback)) {
+    JS_FreeCString(ctx, event_name);
+    return JS_ThrowTypeError(ctx, "Callback must be a function");
+  }
+
+  JSRTProcessState* st = jsrt_process_state_get(ctx);
+  if (st) {
+    add_event_listener_ex(ctx, st, event_name, callback, 1);
+  }
+  JS_FreeCString(ctx, event_name);
+
+  return JS_DupValue(ctx, this_val);  // Return process for chaining
 }
 
 // process.on(event, callback)

@@ -101,9 +101,21 @@ static inline void* jsrt_static_openssl_dlsym(const char* name) {
   if (strcmp(name, "d2i_PrivateKey") == 0) return (void*)d2i_PrivateKey;
   if (strcmp(name, "i2d_PrivateKey") == 0) return (void*)i2d_PrivateKey;
   if (strcmp(name, "d2i_AutoPrivateKey") == 0) return (void*)d2i_AutoPrivateKey;
+  if (strcmp(name, "d2i_RSAPublicKey") == 0) return (void*)d2i_RSAPublicKey;
+  if (strcmp(name, "i2d_RSAPublicKey") == 0) return (void*)i2d_RSAPublicKey;
   if (strcmp(name, "d2i_PKCS8_PRIV_KEY_INFO") == 0) return (void*)d2i_PKCS8_PRIV_KEY_INFO;
   if (strcmp(name, "i2d_PKCS8_PRIV_KEY_INFO") == 0) return (void*)i2d_PKCS8_PRIV_KEY_INFO;
   if (strcmp(name, "PKCS8_PRIV_KEY_INFO_free") == 0) return (void*)PKCS8_PRIV_KEY_INFO_free;
+  /* Key size helpers (modulusLength for KeyObject.asymmetricKeyDetails) */
+#if defined(OPENSSL_IS_BORINGSSL)
+  if (strcmp(name, "EVP_PKEY_bits") == 0) return (void*)EVP_PKEY_bits;
+  if (strcmp(name, "EVP_PKEY_id") == 0) return (void*)EVP_PKEY_id;
+#else
+  if (strcmp(name, "EVP_PKEY_bits") == 0) return (void*)EVP_PKEY_get_bits;
+  if (strcmp(name, "EVP_PKEY_id") == 0) return (void*)EVP_PKEY_get_id;
+#endif
+  if (strcmp(name, "EVP_PKEY_size") == 0) return (void*)EVP_PKEY_size;
+  if (strcmp(name, "EVP_PKEY_get0_RSA") == 0) return (void*)EVP_PKEY_get0_RSA;
   /* EVP digest */
   if (strcmp(name, "EVP_DigestInit_ex") == 0) return (void*)EVP_DigestInit_ex;
   if (strcmp(name, "EVP_DigestUpdate") == 0) return (void*)EVP_DigestUpdate;
@@ -150,6 +162,8 @@ static inline void* jsrt_static_openssl_dlsym(const char* name) {
   if (strcmp(name, "EVP_PKEY_get1_RSA") == 0) return (void*)EVP_PKEY_get1_RSA;
   if (strcmp(name, "RSA_private_encrypt") == 0) return (void*)RSA_private_encrypt;
   if (strcmp(name, "RSA_public_decrypt") == 0) return (void*)RSA_public_decrypt;
+  if (strcmp(name, "RSA_private_decrypt") == 0) return (void*)RSA_private_decrypt;
+  if (strcmp(name, "RSA_public_encrypt") == 0) return (void*)RSA_public_encrypt;
   if (strcmp(name, "RSA_size") == 0) return (void*)RSA_size;
   /* EC_KEY (deprecated in 3.0 but available) */
   if (strcmp(name, "EC_KEY_new_by_curve_name") == 0) return (void*)EC_KEY_new_by_curve_name;

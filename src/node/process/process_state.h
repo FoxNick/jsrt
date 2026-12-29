@@ -42,6 +42,7 @@ typedef struct JSRTProcessListener {
   struct JSRTProcessListener* next;
   int removed; /* deferred removal during emit (prevents use-after-free) */
   int in_emit; /* emit iterations currently using this listener */
+  int once;    /* process.once(): remove after the first emit */
 } JSRTProcessListener;
 
 /* process.nextTick() queue entry (process_node.c) */

@@ -16,6 +16,7 @@ typedef struct JSRT_Timer {
   uint64_t timeout;
   bool is_interval;
   uint64_t timer_id;  // Add our own timer ID field
+  bool unreffed;      // true after timer.unref()
   JSValue timer_obj;  // Reference to the JS timer object (for clearing opaque)
   JSValue this_val;
   int argc;
@@ -111,7 +112,63 @@ static JSClassDef timer_class = {
     "Timer",
     .finalizer = jsrt_timer_finalizer,
 };
-static const JSCFunctionListEntry timer_proto_funcs[] = {};
+
+// Timer.prototype.unref() / ref() / hasRef() / refresh() / close()
+// Node.js: setTimeout/setInterval return a Timer object with these methods.
+static JSRT_Timer* jsrt_timer_this(JSContext* ctx, JSValueConst this_val) {
+  return JS_GetOpaque(this_val, timer_class_id);
+}
+
+static JSValue jsrt_timer_unref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_Timer* timer = jsrt_timer_this(ctx, this_val);
+  if (timer && !uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
+    uv_unref((uv_handle_t*)&timer->uv_timer);
+    timer->unreffed = true;
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
+static JSValue jsrt_timer_ref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_Timer* timer = jsrt_timer_this(ctx, this_val);
+  if (timer && !uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
+    uv_ref((uv_handle_t*)&timer->uv_timer);
+    timer->unreffed = false;
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
+static JSValue jsrt_timer_has_ref(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_Timer* timer = jsrt_timer_this(ctx, this_val);
+  return JS_NewBool(ctx, timer ? !timer->unreffed : false);
+}
+
+static JSValue jsrt_timer_refresh(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_Timer* timer = jsrt_timer_this(ctx, this_val);
+  if (timer && !uv_is_closing((uv_handle_t*)&timer->uv_timer)) {
+    uint64_t delay = timer->timeout > 0 ? timer->timeout : 1;
+    uv_update_time(timer->rt->uv_loop);
+    uv_timer_start(&timer->uv_timer, jsrt_on_timer_callback, delay, timer->is_interval ? delay : 0);
+  }
+  return JS_DupValue(ctx, this_val);
+}
+
+static JSValue jsrt_timer_close(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+  JSRT_Timer* timer = jsrt_timer_this(ctx, this_val);
+  if (timer) {
+    if (timer->rt) jsrt_timer_registry_remove(timer->rt, timer);
+    JS_SetOpaque(this_val, NULL);
+    jsrt_timer_free(timer);
+  }
+  return JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry timer_proto_funcs[] = {
+    JS_CFUNC_DEF("unref", 0, jsrt_timer_unref),
+    JS_CFUNC_DEF("ref", 0, jsrt_timer_ref),
+    JS_CFUNC_DEF("hasRef", 0, jsrt_timer_has_ref),
+    JS_CFUNC_DEF("refresh", 0, jsrt_timer_refresh),
+    JS_CFUNC_DEF("close", 0, jsrt_timer_close),
+};
 
 void JSRT_RuntimeSetupStdTimer(JSRT_Runtime* rt) {
   JSValue timer_proto;
@@ -188,6 +245,7 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
   timer->timeout = (uint64_t)timeout;
   timer->is_interval = is_interval;
   timer->timer_id = rt->next_timer_id++;  // Per-runtime timer ID
+  timer->unreffed = false;
   // Pre-initialize timer_obj/registry links so the uv close callback and the
   // registry stay safe if we have to bail out before the internal Timer object
   // is created (e.g. uv_timer_start failure).
@@ -246,25 +304,20 @@ static JSValue jsrt_start_timer(bool is_interval, JSContext* ctx, JSValueConst t
   // the integer id returned to JavaScript.
   jsrt_timer_registry_add(rt, timer);
 
-  // HTML Living Standard: setTimeout/setInterval return an integer timer id.
-  // We still create the internal Timer class object (held only by timer_obj) to
-  // preserve the existing finalizer/close-callback cleanup, but it is NOT
-  // returned to JavaScript; only the integer id is.
+  // Node.js: setTimeout/setInterval return a Timer object (with .id, .unref(),
+  // .ref(), .hasRef(), .refresh(), .close()). clearTimeout/clearInterval accept
+  // either that object or the numeric id, so both stay supported.
   JSValue result = JS_NewObjectClass(rt->ctx, timer_class_id);
   if (!JS_IsException(result)) {
     // Store reference to timer object for clearing opaque later
     timer->timer_obj = JS_DupValue(rt->ctx, result);
     JS_SetOpaque(result, timer);
-    // Use our own timer_id instead of potentially problematic uv_timer.start_id
     JS_SetPropertyStr(rt->ctx, result, "id", JS_NewInt64(rt->ctx, (int64_t)timer->timer_id));
-    // Drop the creation reference; timer_obj keeps the object alive until the
-    // timer is freed in its uv close callback.
-    JS_FreeValue(rt->ctx, result);
-    return JS_NewInt32(rt->ctx, (int32_t)timer->timer_id);
+    // Transfer the creation reference to JavaScript.
+    return result;
   }
 
-  // Object allocation failed: still return the integer id as required by the
-  // standard. timer_obj stays JS_UNDEFINED which is safe for the close cb.
+  // Object allocation failed: fall back to the numeric id.
   return JS_NewInt32(rt->ctx, (int32_t)timer->timer_id);
 }
 
@@ -273,20 +326,23 @@ static JSValue jsrt_stop_timer(JSContext* ctx, JSValueConst this_val, int argc, 
   JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
   if (!rt) return JS_UNDEFINED;
 
-  // HTML Living Standard: clearTimeout/clearInterval accept an integer timer
-  // id returned by setTimeout/setInterval. Look the timer up by id and cancel
-  // it. Missing/invalid/non-positive ids are a no-op, matching browsers.
+  // Node.js: clearTimeout/clearInterval accept either a Timer object or the
+  // numeric id returned by setTimeout/setInterval.
   if (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
-    int32_t id = 0;
-    if (JS_ToInt32(ctx, &id, argv[0]) == 0 && id > 0) {
-      JSRT_Timer* timer = jsrt_timer_registry_find(rt, (uint64_t)id);
-      if (timer != NULL) {
-        // Remove from the id registry first so it can no longer be found.
-        jsrt_timer_registry_remove(rt, timer);
-        // Clear opaque on the internal Timer object so its finalizer becomes a
-        // no-op (prevents double-close of the uv handle during cleanup).
-        JS_SetOpaque(timer->timer_obj, NULL);
-        jsrt_timer_free(timer);
+    JSRT_Timer* timer = JS_GetOpaque(argv[0], timer_class_id);
+    if (timer != NULL) {
+      jsrt_timer_registry_remove(rt, timer);
+      JS_SetOpaque(argv[0], NULL);
+      jsrt_timer_free(timer);
+    } else {
+      int32_t id = 0;
+      if (JS_ToInt32(ctx, &id, argv[0]) == 0 && id > 0) {
+        JSRT_Timer* by_id = jsrt_timer_registry_find(rt, (uint64_t)id);
+        if (by_id != NULL) {
+          jsrt_timer_registry_remove(rt, by_id);
+          JS_SetOpaque(by_id->timer_obj, NULL);
+          jsrt_timer_free(by_id);
+        }
       }
     }
   }

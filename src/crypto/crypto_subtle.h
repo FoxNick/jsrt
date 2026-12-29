@@ -41,6 +41,7 @@ typedef enum {
   JSRT_CRYPTO_ALG_HMAC,
   JSRT_CRYPTO_ALG_PBKDF2,
   JSRT_CRYPTO_ALG_HKDF,
+  JSRT_CRYPTO_ALG_SM3,
   JSRT_CRYPTO_ALG_UNKNOWN
 } jsrt_crypto_algorithm_t;
 
@@ -121,10 +122,16 @@ JSValue jsrt_import_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key
                              JSValue crypto_key);
 JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size,
                               jsrt_crypto_algorithm_t alg, JSValue crypto_key);
+JSValue jsrt_import_pkcs1_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size,
+                              jsrt_crypto_algorithm_t alg, JSValue crypto_key);
+JSValue jsrt_import_pkcs1_public_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size,
+                                     jsrt_crypto_algorithm_t alg, JSValue crypto_key);
+int jsrt_rsa_der_bits(const uint8_t* key_data, size_t key_data_size);
 
 // Key format export functions
 JSValue jsrt_export_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size);
 JSValue jsrt_export_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size);
+JSValue jsrt_export_pkcs1_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size, bool is_public);
 
 // JWK format import/export functions
 JSValue jsrt_import_jwk_key(JSContext* ctx, JSValue jwk_object, jsrt_crypto_algorithm_t alg, JSValue crypto_key);

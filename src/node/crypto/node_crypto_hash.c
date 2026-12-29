@@ -207,6 +207,8 @@ JSValue js_crypto_create_hash(JSContext* ctx, JSValueConst this_val, int argc, J
     alg = JSRT_CRYPTO_ALG_SHA512;
   } else if (strcmp(algorithm, "sha1") == 0 || strcmp(algorithm, "SHA-1") == 0) {
     alg = JSRT_CRYPTO_ALG_SHA1;
+  } else if (strcmp(algorithm, "sm3") == 0 || strcmp(algorithm, "SM3") == 0) {
+    alg = JSRT_CRYPTO_ALG_SM3;
   }
 
   JS_FreeCString(ctx, algorithm);

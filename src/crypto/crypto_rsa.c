@@ -66,9 +66,13 @@ typedef struct {
 
   // Raw RSA (for privateEncrypt / publicDecrypt)
   void* (*EVP_PKEY_get1_RSA)(void* pkey);
-  int (*RSA_private_encrypt)(int flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
-  int (*RSA_public_decrypt)(int flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  int (*RSA_private_encrypt)(size_t flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  int (*RSA_public_decrypt)(size_t flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  int (*RSA_public_encrypt)(size_t flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  int (*RSA_private_decrypt)(size_t flen, const unsigned char* from, unsigned char* to, void* rsa, int padding);
+  int (*RSA_size)(const void* rsa);
   void (*RSA_free)(void* rsa);
+  int (*EVP_PKEY_bits)(const void* pkey);
 } openssl_rsa_funcs_t;
 
 static openssl_rsa_funcs_t openssl_rsa_funcs = {0};
@@ -165,6 +169,10 @@ static bool load_rsa_functions(void) {
   openssl_rsa_funcs.EVP_PKEY_get1_RSA = JSRT_DLSYM(openssl_handle, "EVP_PKEY_get1_RSA");
   openssl_rsa_funcs.RSA_private_encrypt = JSRT_DLSYM(openssl_handle, "RSA_private_encrypt");
   openssl_rsa_funcs.RSA_public_decrypt = JSRT_DLSYM(openssl_handle, "RSA_public_decrypt");
+  openssl_rsa_funcs.RSA_public_encrypt = JSRT_DLSYM(openssl_handle, "RSA_public_encrypt");
+  openssl_rsa_funcs.RSA_private_decrypt = JSRT_DLSYM(openssl_handle, "RSA_private_decrypt");
+  openssl_rsa_funcs.RSA_size = JSRT_DLSYM(openssl_handle, "RSA_size");
+  openssl_rsa_funcs.EVP_PKEY_bits = JSRT_DLSYM(openssl_handle, "EVP_PKEY_bits");
   openssl_rsa_funcs.RSA_free = JSRT_DLSYM(openssl_handle, "RSA_free");
 
   rsa_funcs_loaded = true;
@@ -997,47 +1005,67 @@ void jsrt_crypto_rsa_free_key(void* pkey) {
   }
 }
 
-// Raw RSA private encrypt (Node crypto.privateEncrypt, RSA_PKCS1_PADDING)
-int jsrt_crypto_rsa_private_encrypt(void* pkey, const uint8_t* data, size_t data_len,
-                                    uint8_t** out, size_t* out_len) {
-  if (!load_rsa_functions() || !openssl_rsa_funcs.EVP_PKEY_get1_RSA ||
-      !openssl_rsa_funcs.RSA_private_encrypt || !openssl_rsa_funcs.RSA_free) {
+// Generic raw RSA operation: op selects which RSA_* entry point is used.
+// padding: 1 = RSA_PKCS1_PADDING, 3 = RSA_NO_PADDING, 4 = RSA_PKCS1_OAEP_PADDING.
+// Node.js pads NO_PADDING output to the modulus size; RSA_private_decrypt and
+// RSA_public_decrypt return the unpadded length, so callers that need a fixed
+// block (RSA_NO_PADDING decrypt) left-pad the result back to rsa_size.
+static int jsrt_crypto_rsa_raw_op(void* pkey, const uint8_t* data, size_t data_len, int padding,
+                                  uint8_t** out, size_t* out_len,
+                                  int (*fn)(size_t, const unsigned char*, unsigned char*, void*, int),
+                                  bool left_pad_to_modulus) {
+  if (!load_rsa_functions() || !openssl_rsa_funcs.EVP_PKEY_get1_RSA || !fn || !openssl_rsa_funcs.RSA_free) {
     return -1;
   }
   void* rsa = openssl_rsa_funcs.EVP_PKEY_get1_RSA(pkey);
   if (!rsa) return -1;
-  int rsa_size = 256;  // default for 2048-bit; query actual via RSA_size if available
-  // RSA_size symbol
-  int (*RSA_size)(void* rsa) = JSRT_DLSYM(openssl_handle, "RSA_size");
-  if (RSA_size) rsa_size = RSA_size(rsa);
-  uint8_t* buf = (uint8_t*)malloc(rsa_size);
+  int rsa_size = 256;  // fallback for 2048-bit keys when RSA_size is unavailable
+  if (openssl_rsa_funcs.RSA_size) rsa_size = openssl_rsa_funcs.RSA_size(rsa);
+  if (rsa_size <= 0) { openssl_rsa_funcs.RSA_free(rsa); return -1; }
+  uint8_t* buf = (uint8_t*)malloc((size_t)rsa_size);
   if (!buf) { openssl_rsa_funcs.RSA_free(rsa); return -1; }
-  int n = openssl_rsa_funcs.RSA_private_encrypt((int)data_len, data, buf, rsa, 1 /* RSA_PKCS1_PADDING */);
+  int n = fn(data_len, data, buf, rsa, padding);
   openssl_rsa_funcs.RSA_free(rsa);
-  if (n <= 0) { free(buf); return -1; }
+  if (n < 0) { free(buf); return -1; }
+  if (left_pad_to_modulus && n < rsa_size) {
+    // Node returns a full-modulus block for RSA_NO_PADDING decryption.
+    memmove(buf + (rsa_size - n), buf, (size_t)n);
+    memset(buf, 0, (size_t)(rsa_size - n));
+    n = rsa_size;
+  }
   *out = buf;
   *out_len = (size_t)n;
   return 0;
 }
 
-// Raw RSA public decrypt (Node crypto.publicDecrypt, RSA_PKCS1_PADDING)
-int jsrt_crypto_rsa_public_decrypt(void* pkey, const uint8_t* data, size_t data_len,
+// Raw RSA private encrypt (Node crypto.privateEncrypt)
+int jsrt_crypto_rsa_private_encrypt(void* pkey, const uint8_t* data, size_t data_len, int padding,
+                                    uint8_t** out, size_t* out_len) {
+  if (!load_rsa_functions() || !openssl_rsa_funcs.RSA_private_encrypt) return -1;
+  return jsrt_crypto_rsa_raw_op(pkey, data, data_len, padding, out, out_len,
+                                openssl_rsa_funcs.RSA_private_encrypt, false);
+}
+
+// Raw RSA public decrypt (Node crypto.publicDecrypt)
+int jsrt_crypto_rsa_public_decrypt(void* pkey, const uint8_t* data, size_t data_len, int padding,
                                    uint8_t** out, size_t* out_len) {
-  if (!load_rsa_functions() || !openssl_rsa_funcs.EVP_PKEY_get1_RSA ||
-      !openssl_rsa_funcs.RSA_public_decrypt || !openssl_rsa_funcs.RSA_free) {
-    return -1;
-  }
-  void* rsa = openssl_rsa_funcs.EVP_PKEY_get1_RSA(pkey);
-  if (!rsa) return -1;
-  int rsa_size = 256;
-  int (*RSA_size)(void* rsa) = JSRT_DLSYM(openssl_handle, "RSA_size");
-  if (RSA_size) rsa_size = RSA_size(rsa);
-  uint8_t* buf = (uint8_t*)malloc(rsa_size);
-  if (!buf) { openssl_rsa_funcs.RSA_free(rsa); return -1; }
-  int n = openssl_rsa_funcs.RSA_public_decrypt((int)data_len, data, buf, rsa, 1 /* RSA_PKCS1_PADDING */);
-  openssl_rsa_funcs.RSA_free(rsa);
-  if (n <= 0) { free(buf); return -1; }
-  *out = buf;
-  *out_len = (size_t)n;
-  return 0;
+  if (!load_rsa_functions() || !openssl_rsa_funcs.RSA_public_decrypt) return -1;
+  return jsrt_crypto_rsa_raw_op(pkey, data, data_len, padding, out, out_len,
+                                openssl_rsa_funcs.RSA_public_decrypt, padding == 3 /* RSA_NO_PADDING */);
+}
+
+// Raw RSA public encrypt (Node crypto.publicEncrypt)
+int jsrt_crypto_rsa_public_encrypt(void* pkey, const uint8_t* data, size_t data_len, int padding,
+                                   uint8_t** out, size_t* out_len) {
+  if (!load_rsa_functions() || !openssl_rsa_funcs.RSA_public_encrypt) return -1;
+  return jsrt_crypto_rsa_raw_op(pkey, data, data_len, padding, out, out_len,
+                                openssl_rsa_funcs.RSA_public_encrypt, false);
+}
+
+// Raw RSA private decrypt (Node crypto.privateDecrypt)
+int jsrt_crypto_rsa_private_decrypt(void* pkey, const uint8_t* data, size_t data_len, int padding,
+                                    uint8_t** out, size_t* out_len) {
+  if (!load_rsa_functions() || !openssl_rsa_funcs.RSA_private_decrypt) return -1;
+  return jsrt_crypto_rsa_raw_op(pkey, data, data_len, padding, out, out_len,
+                                openssl_rsa_funcs.RSA_private_decrypt, padding == 3 /* RSA_NO_PADDING */);
 }
