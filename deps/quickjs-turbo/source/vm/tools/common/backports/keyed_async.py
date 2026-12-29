@@ -482,21 +482,6 @@ def value_fast_paths(text):
     )
     text = replace_exact_lines(
         text,
-        "    list_for_each_safe(el, el1, &rt->job_list) {\n"
-        "        JSJobEntry *e = list_entry(el, JSJobEntry, link);\n"
-        "        for(i = 0; i < e->argc; i++)\n"
-        "            JS_FreeValueRT(rt, e->argv[i]);\n"
-        "        js_free_rt(rt, e);\n"
-        "    }",
-        "    list_for_each_safe(el, el1, &rt->job_list) {\n"
-        "        JSJobEntry *e = list_entry(el, JSJobEntry, link);\n"
-        "        if (e->job_func == js_async_func_fast_resume_job) js_async_function_free(rt, JS_VALUE_GET_PTR(e->argv[0]));\n"
-        "        for(i = 0; i < e->argc; i++) JS_FreeValueRT(rt, e->argv[i]);\n"
-        "        js_free_rt(rt, e);\n"
-        "    }",
-    )
-    text = replace_exact_lines(
-        text,
         "void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)\n"
         "{\n"
         "    assert(class_id < ctx->rt->class_count);",

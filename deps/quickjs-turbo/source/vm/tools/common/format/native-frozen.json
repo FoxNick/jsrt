@@ -3,11 +3,11 @@
   "digest": "sha256 after CRLF to LF normalization",
   "files": {
     "quickjs.c": {
-      "sha256": "cf189d82ccc83b3313e8dcd835a70f18daf8eb8e92713d73757c1f2fb734fbae",
+      "sha256": "ed81910b118249826637e35d9451b66a0a9d43d26f23fb17d0928bd6515415c8",
       "reason": "pinned upstream source"
     },
     "quickjs.h": {
-      "sha256": "72d5ae6317051fe8c9bbae517f5a5440fa9002fa13a2c2a21d430155d5f71049",
+      "sha256": "a0e6ebb066fbd9bbd80d4c14cbf7ff082e5578444f6158ab47deb9a0f9311b5e",
       "reason": "pinned upstream source"
     },
     "quickjs-opcode.h": {
@@ -175,7 +175,7 @@
       "format_check": true
     },
     "src/common/json/json_values.inc": {
-      "sha256": "1e5086d15e6e4827c03603ff32eebf31d9c6e7a6f528a1796b12bf0cd84566e0",
+      "sha256": "fa22da715bb33bcd1e05d1782a3b172e56ebf140d31ade803af4b7d2e0adf7ef",
       "reason": "handwritten source-text generator input; hash-protected and format-checked",
       "format_check": true
     },
@@ -264,7 +264,7 @@
       "format_check": true
     },
     "src/common/kernel/json.inc": {
-      "sha256": "0a809ff801594f8bc1c0cc74268d02901c768bd29f214bdbc1e0059d8048fa5e",
+      "sha256": "fb79a4cd40ab6f7822beb649c99fa8a4918f1cebc547b3741cf939cf242295f1",
       "reason": "handwritten source-text generator input; hash-protected and format-checked",
       "format_check": true
     },

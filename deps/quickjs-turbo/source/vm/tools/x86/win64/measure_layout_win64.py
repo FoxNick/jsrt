@@ -27,6 +27,11 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _write_lf(path, text):
+    with Path(path).open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 def load_coff_class(source):
     adapter_path = source / "tools/x86/common/coff_probe.py"
     spec = importlib.util.spec_from_file_location("qjs_win64_coff_adapter", adapter_path)
@@ -71,6 +76,27 @@ def measure(source, upstream, build, output, compiler, defines=(), is_clang_cl=F
     if "drc_ok" in prelude:
         keys.append(("offsets", "JSRuntime.drc_ok"))
         expressions.append("offsetof(JSRuntime, drc_ok)")
+    if "tjit_rt" in prelude:
+        keys.extend(
+            [
+                ("offsets", "JSRuntime.tjit_rt"),
+                ("offsets", "JSFunctionBytecode.tjit_code"),
+                ("offsets", "JSFunctionBytecode.tjit_hotness"),
+                ("offsets", "TJitRuntime.threshold"),
+                ("offsets", "TJitRuntime.enabled"),
+                ("offsets", "TJitRuntime.threshold_custom"),
+            ]
+        )
+        expressions.extend(
+            [
+                "offsetof(JSRuntime, tjit_rt)",
+                "offsetof(JSFunctionBytecode, tjit_code)",
+                "offsetof(JSFunctionBytecode, tjit_hotness)",
+                "offsetof(TJitRuntime, threshold)",
+                "offsetof(TJitRuntime, enabled)",
+                "offsetof(TJitRuntime, threshold_custom)",
+            ]
+        )
 
     if is_gnu:
         lines = [
@@ -109,7 +135,7 @@ def measure(source, upstream, build, output, compiler, defines=(), is_clang_cl=F
 
     probe = output / "layout-probe.c"
     obj = output / "layout-probe.obj"
-    probe.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    _write_lf(probe, "\n".join(lines) + "\n")
 
     if is_gnu:
         cmd = [
@@ -153,9 +179,11 @@ def measure(source, upstream, build, output, compiler, defines=(), is_clang_cl=F
     compiler_dir = Path(compiler).resolve().parent
     if compiler_dir.is_dir():
         run_env["PATH"] = str(compiler_dir) + os.pathsep + run_env.get("PATH", "")
-    res = subprocess.run(cmd, cwd=str(output), env=run_env, capture_output=True, text=True)
-    (output / "compile.stdout").write_text(res.stdout, encoding="utf-8")
-    (output / "compile.stderr").write_text(res.stderr, encoding="utf-8")
+    res = subprocess.run(
+        cmd, cwd=str(output), env=run_env, capture_output=True, encoding="utf-8", errors="replace"
+    )
+    (output / "compile.stdout").write_text(res.stdout or "", encoding="utf-8")
+    (output / "compile.stderr").write_text(res.stderr or "", encoding="utf-8")
     if res.returncode != 0:
         raise RuntimeError(
             f"Win64 layout probe compilation failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
@@ -214,9 +242,7 @@ def measure(source, upstream, build, output, compiler, defines=(), is_clang_cl=F
     coro_owner = int("JSStackFrame.cur_gc_obj" in layout["offsets"])
     layout["reference_count_model"] = ref_model
 
-    (output / "layout.json").write_text(
-        json.dumps(layout, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
+    _write_lf(output / "layout.json", json.dumps(layout, indent=2) + "\n")
 
     contract = [
         "/* Generated from actual Windows x86-64 compiler input; do not edit. */",
@@ -242,8 +268,9 @@ def measure(source, upstream, build, output, compiler, defines=(), is_clang_cl=F
         line.replace("QJS_WIN64_PRIVATE_ABI_H", "QJS_WIN64_PRIVATE_ABI_VALUES_H")
         for line in contract
     ]
-    (output / "interpreter-private-abi-values.h").write_text(
-        "\n".join(values_hdr + ["#endif", ""]), encoding="utf-8", newline="\n"
+    _write_lf(
+        output / "interpreter-private-abi-values.h",
+        "\n".join(values_hdr + ["#endif", ""]),
     )
     for name in layout["sizes"]:
         contract.append(
@@ -255,9 +282,7 @@ def measure(source, upstream, build, output, compiler, defines=(), is_clang_cl=F
             f'_Static_assert(offsetof({typename}, {field}) == {value}, "Win64 offset: {name}");'
         )
     contract += ["#endif", ""]
-    (output / "interpreter-private-abi.h").write_text(
-        "\n".join(contract), encoding="utf-8", newline="\n"
-    )
+    _write_lf(output / "interpreter-private-abi.h", "\n".join(contract))
     print(f"WIN64 PRIVATE ABI MEASURED {len(keys)} constants, {len(catalogue['bits'])} bitfields")
     return layout
 

@@ -68,6 +68,25 @@ INC_SHADOWS = {
             "    rd1->handler = JS_MKPTR(JS_TAG_UNINITIALIZED, s); rd1->als_snapshot = JS_UNDEFINED;\n",
         ),
     ],
+    "src/common/jit/tjit_promise_coro.inc": [
+        # tjit_try_await_pending_afunc gate: snapshot active -> standard await
+        # (perform_promise_then captures the reaction snapshot and moves it
+        # into the resume job). Without this gate this fast path bypasses
+        # ALS propagation entirely.
+        (
+            "    if (unlikely(!jrt || !jrt->enabled || !qjs_tjit_pools_allowed(rt) || rt->promise_hook ||\n"
+            "                 ctx->link.next != ctx->link.prev || !JS_IsObject(value)))\n",
+            "    if (unlikely(!jrt || !jrt->enabled || !qjs_tjit_pools_allowed(rt) || rt->promise_hook ||\n"
+            "                 !JS_IsUndefined(ctx->current_als_snapshot) || ctx->link.next != ctx->link.prev || !JS_IsObject(value)))\n",
+        ),
+        # Pool-recycled job entry: explicit snapshot init for coro reactions.
+        (
+            "        j->argc = 2;\n"
+            "        j->argv[0] = rd->handler;\n",
+            "        j->argc = 2; j->als_snapshot = JS_UNDEFINED;\n"
+            "        j->argv[0] = rd->handler;\n",
+        ),
+    ],
     "src/common/promise/async-output.inc": [
         # js_async_function_await_fast gate: snapshot active -> standard path.
         (
@@ -158,10 +177,10 @@ def core_overlay(text, source_root=None, build_root=None):
     # ---- 5. JS_FreeRuntime job teardown frees the entry snapshot ----
     text = replace_exact_lines(
         text,
-        "        if (e->job_func == js_async_func_fast_resume_job) js_async_function_free(rt, JS_VALUE_GET_PTR(e->argv[0]));\n"
-        "        for(i = 0; i < e->argc; i++) JS_FreeValueRT(rt, e->argv[i]);\n",
-        "        if (e->job_func == js_async_func_fast_resume_job) js_async_function_free(rt, JS_VALUE_GET_PTR(e->argv[0]));\n"
-        "        JS_FreeValueRT(rt, e->als_snapshot); for(i = 0; i < e->argc; i++) JS_FreeValueRT(rt, e->argv[i]);\n",
+        "        for(i = 0; i < e->argc; i++)\n"
+        "            JS_FreeValueRT(rt, e->argv[i]);\n",
+        "        JS_FreeValueRT(rt, e->als_snapshot); for(i = 0; i < e->argc; i++)\n"
+        "            JS_FreeValueRT(rt, e->argv[i]);\n",
     )
 
     # ---- 6. Context init/mark/free ----
@@ -208,21 +227,13 @@ def core_overlay(text, source_root=None, build_root=None):
         "    JSValue handler; JSValue als_snapshot;\n"
         "} JSPromiseReactionData;",
     )
-    # promise_reaction_data_free (keyed_async single-brace form).
+    # promise_reaction_data_free (keyed_async + optional baseline_jit form).
     text = replace_exact_lines(
         text,
-        "static void promise_reaction_data_free(JSRuntime *rt, JSPromiseReactionData *rd) {\n"
-        "    if (unlikely(JS_VALUE_GET_TAG(rd->handler) == JS_TAG_UNINITIALIZED)) { qjs_async_direct_reaction_free(rt, rd); return; }\n"
-        "    JS_FreeValueRT(rt, rd->resolving_funcs[0]);\n"
-        "    JS_FreeValueRT(rt, rd->resolving_funcs[1]);\n"
         "    JS_FreeValueRT(rt, rd->handler);\n"
-        "    js_free_rt(rt, rd); }\n",
-        "static void promise_reaction_data_free(JSRuntime *rt, JSPromiseReactionData *rd) {\n"
-        "    if (unlikely(JS_VALUE_GET_TAG(rd->handler) == JS_TAG_UNINITIALIZED)) { qjs_async_direct_reaction_free(rt, rd); return; }\n"
-        "    JS_FreeValueRT(rt, rd->resolving_funcs[0]);\n"
-        "    JS_FreeValueRT(rt, rd->resolving_funcs[1]);\n"
-        "    JS_FreeValueRT(rt, rd->handler);\n"
-        "    JS_FreeValueRT(rt, rd->als_snapshot); js_free_rt(rt, rd); }\n",
+        "    js_free_rt(rt, rd); }",
+        "    JS_FreeValueRT(rt, rd->handler); JS_FreeValueRT(rt, rd->als_snapshot);\n"
+        "    js_free_rt(rt, rd); }",
     )
     # perform_promise_then: capture the .then() caller's snapshot.
     text = replace_exact_lines(

@@ -7198,14 +7198,6 @@ void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
     if (JS_VALUE_HAS_REF_COUNT(v)) {
         void *p = JS_VALUE_GET_PTR(v);
-        /* Defensive: a refcounted tag must never carry a NULL payload pointer
-         * (JS_NULL/JS_UNDEFINED use their own non-refcount tags). Some C glue
-         * paths can hand back a half-built JSValue with refcount tag + NULL
-         * ptr; dereferencing js_rc(NULL) reads [ptr-4] -> SIGSEGV si_addr=-4
-         * on device. Skipping the free of such a value is safe: there is no
-         * allocation to release. This is engine-level, not source-specific. */
-        if (!p)
-            return;
         if (--JS_REF_COUNT(p) <= 0) {
             js_free_value_rt(rt, v);
         }
@@ -59327,8 +59319,7 @@ JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
 }
 
 bool JS_IsArrayBuffer(JSValueConst obj) {
-    return JS_GetClassID(obj) == JS_CLASS_ARRAY_BUFFER ||
-           JS_GetClassID(obj) == JS_CLASS_SHARED_ARRAY_BUFFER;
+    return JS_GetClassID(obj) == JS_CLASS_ARRAY_BUFFER;
 }
 
 /* create a new ArrayBuffer of length 'len' and copy 'buf' to it */
@@ -62139,39 +62130,6 @@ static bool dataview_is_oob(JSObject *p)
     return (int64_t)ta->offset + ta->length > abuf->byte_length;
 }
 
-/* Get the underlying ArrayBuffer of a DataView (ECMA-262 DataView internal
- * [[ViewedArrayBuffer]]). Mirrors JS_GetTypedArrayBuffer but for DataView,
- * whose OOB/detached state is tracked by dataview_is_oob(). */
-JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
-                             size_t *pbyte_offset,
-                             size_t *pbyte_length,
-                             size_t *pbytes_per_element)
-{
-    JSObject *p;
-    JSTypedArray *ta;
-
-    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT) {
-        JS_ThrowTypeError(ctx, "not a DataView");
-        return JS_EXCEPTION;
-    }
-    p = JS_VALUE_GET_OBJ(obj);
-    if (p->class_id != JS_CLASS_DATAVIEW) {
-        JS_ThrowTypeError(ctx, "not a DataView");
-        return JS_EXCEPTION;
-    }
-    if (dataview_is_oob(p)) {
-        return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
-    }
-    ta = p->u.typed_array;
-    if (pbyte_offset)
-        *pbyte_offset = ta->offset;
-    if (pbyte_length)
-        *pbyte_length = ta->length;
-    if (pbytes_per_element)
-        *pbytes_per_element = 1;
-    return js_dup(JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
-}
-
 static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
 {
     JSObject *p;
@@ -62184,6 +62142,29 @@ static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
         return NULL;
     }
     return p;
+}
+
+JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
+                             size_t *pbyte_offset,
+                             size_t *pbyte_length,
+                             size_t *pbytes_per_element)
+{
+    JSObject *p;
+    JSTypedArray *ta;
+
+    p = get_dataview(ctx, obj);
+    if (!p)
+        return JS_EXCEPTION;
+    if (dataview_is_oob(p))
+        return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    ta = p->u.typed_array;
+    if (pbyte_offset)
+        *pbyte_offset = ta->offset;
+    if (pbyte_length)
+        *pbyte_length = ta->length;
+    if (pbytes_per_element)
+        *pbytes_per_element = 1;
+    return js_dup(JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
 }
 
 static JSValue js_dataview_get_buffer(JSContext *ctx, JSValueConst this_val)
