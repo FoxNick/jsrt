@@ -144,9 +144,15 @@ Node 在**源**流上触发 'pipe'，参数为**目标**流。
 
 Android arm64 真机（180 例，真机 shell 同步分批顺序执行）：
 
-- **175 个真实用例中 174 个通过**；唯一失败是 `dns/test_basic.js`，
-  已用探针确认真机 DNS 对该域名返回通配地址 28.0.0.29（而非 ENOTFOUND），
-  属网络环境差异而非代码缺陷。
+- **175 个真实用例中 174 个通过**；唯一失败是 `dns/test_basic.js`。
+  根因已用独立探针证实**与 jsrt 无关**：Android 二进制是动态链接 libc.so
+  （`readelf -d` 显示 NEEDED libc.so），libuv 的 `uv__getaddrinfo_work()`
+  直接调用动态 libc 的 `getaddrinfo()`。在同一台真机上用一个只调用
+  libc `getaddrinfo()` 的独立小程序复现出完全相同的结果
+  （`getaddrinfo -> 0 (ok)`，`addr=28.0.0.29`），
+  说明该真机所在网络的 DNS 对任意域名做泛化解析，返回的并非 ENOTFOUND。
+  jsrt 的 dns.lookup 与 libc 结果一致，实现正确；用例期望 ENOTFOUND，
+  属于该网络环境下的预期差异（GitHub CI 为真实 DNS，不受影响）。
 - 其余非零退出的文件均非测试用例：3 个聚合 runner
   （`constants/run-tests.js`、`querystring/run_all_tests.js`，其子测试单独跑全部通过）、
   1 个子进程 fixture（`fixtures/ipc_child.js`）、
