@@ -1125,6 +1125,15 @@ if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
         COMPILE_OPTIONS "-fno-emulated-tls")
     message(STATUS "ARM64 real-TLS alignment stub enabled (PT_TLS -> 0x40)")
 endif()
+if(ANDROID)
+    # The prebuilt engine archive is built against glibc and references the
+    # glibc 2.38+ hardened / ISO C23 entry points that bionic does not
+    # provide. These wrappers must be linked into the executable directly:
+    # inside the static core library they would not be pulled in when the
+    # engine archive is scanned later on the link line.
+    target_sources(jsrt PRIVATE src/android_glibc_compat.c)
+    message(STATUS "Android: glibc compat entry points enabled (strtol/printf_chk/errno)")
+endif()
 target_compile_definitions(jsrt PRIVATE JSRT_VERSION="${JSRT_VERSION}" QUICKJS_VERSION="${QUICKJS_VERSION}")
 target_compile_options(jsrt PRIVATE "SHELL:-include ${JSRT_COMPAT_INCLUDE}")
 target_link_libraries(jsrt ${JSRT_LINK_LIBS})

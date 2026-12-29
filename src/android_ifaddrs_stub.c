@@ -59,26 +59,24 @@ __attribute__((weak)) int malloc_trim(size_t pad) {
     return 0;
 }
 
-/* glibc 2.38+ hardened/ISO C23 entry points referenced by glibc-built
- * prebuilt x86_64 libqjs.a. Android bionic provides only the classic
- * strtol()/printf() forms. Provide thin compatibility wrappers so an
- * x86_64 Android emulator build can link. Only compiled for Android. */
-#ifdef __x86_64__
+/* glibc 2.38+ hardened / ISO C23 entry points referenced by the glibc-built
+ * prebuilt libqjs.a. Android bionic provides only the classic strtol() and
+ * printf() forms, so the engine archive fails to link on Android without
+ * these wrappers.
+ *
+ * The same prebuilt engine archive is used for every Android ABI, so the
+ * wrappers are provided for all of them (arm64-v8a included - the arm64
+ * build previously relied on an out-of-tree shim object that was injected
+ * through CMAKE_EXE_LINKER_FLAGS and therefore was not reproducible).
+ *
+ * The fortified entry points keep the bounds argument but the plain libc
+ * call already enforces the same limit, so the extra argument is only
+ * forwarded where bionic actually offers the checked variant. */
+
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdarg.h>
-long __isoc23_strtol(const char* s, char** end, int base) {
-    return strtol(s, end, base);
-}
-unsigned long long __isoc23_strtoull(const char* s, char** end, int base) {
-    return strtoull(s, end, base);
-}
-int __printf_chk(int flag, const char* fmt, ...) {
-    (void)flag;
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vprintf(fmt, ap);
-    va_end(ap);
-    return r;
-}
-#endif
+
+/* The glibc compatibility entry points that the prebuilt engine archive
+ * references live in src/android_glibc_compat.c, which is linked directly
+ * into the executable. See that file for the details. */
