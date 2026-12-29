@@ -3613,6 +3613,18 @@ if args.async_local_storage:
         )
     )
 
+if args.baseline_jit:
+    from perf_hotfix import apply_shadows as perf_apply_shadows
+
+    perf_apply_shadows(root, build_root)
+    fixes.append(
+        dict(
+            mechanism="Local TJIT perf hotfix: short JSON parse threshold (512B) to avoid per-call 7.7KB parser cache",
+            source="vm/tools/common/backports/perf_hotfix.py",
+            line_count_preserved=True,
+        )
+    )
+
 if not args.portable_regexp:
     from portable_regexp import apply_wire_source_offsets_and_inline_pc2line
 
