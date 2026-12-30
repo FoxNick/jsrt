@@ -215,7 +215,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
         }
       }
       close(fd);
-    } else if (errno != ENOENT && errno != ENOTDIR) {
+    } else if (errno == EACCES) {
       // SELinux denied open() while the file exists; only linker64 can load it.
       use_linker = true;
     }
@@ -227,9 +227,10 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   }
 #endif
 
-  // Build args array: [command, ...args, NULL]
-  // On Android the command is loaded by linker64, so the argv becomes
-  // [linker, command, ...args, NULL] (argv[0] of the program is still command).
+  // Build args array:
+  // - Android linker64: [linker, command, ...args, NULL]
+  // - Android #! script: [interpreter, script, ...args, NULL]
+  // - otherwise: [command, ...args, NULL]
   int arg_count = 1;  // command
   if (args) {
     for (char** p = args; *p; p++)

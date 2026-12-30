@@ -312,6 +312,63 @@ JSValue js_process_env_keys(JSContext* ctx, JSValueConst this_val, int argc, JSV
   return env_keys(ctx);
 }
 
+#ifndef _WIN32
+/*
+ * Some Android terminal wrappers pass environment entries with whitespace
+ * around '=' (e.g. "LD_LIBRARY_PATH = /path"). getenv(), bionic's linker
+ * and libuv's execvpe() only match exact keys, so those variables are
+ * invisible to both JS and child processes. Normalize them once at startup
+ * into the real C environ so env inheritance and dynamic linking work.
+ */
+void jsrt_process_init_env(void) {
+  if (!environ) return;
+  size_t count = 0;
+  for (char** e = environ; *e; e++) count++;
+  if (count == 0) return;
+
+  /* Snapshot environ: setenv/unsetenv may realloc and shift environ. */
+  char** snap = (char**)malloc(sizeof(char*) * count);
+  if (!snap) return;
+  size_t n = 0;
+  for (char** e = environ; *e && n < count; e++) {
+    snap[n] = strdup(*e);
+    if (!snap[n]) break;
+    n++;
+  }
+
+  for (size_t i = 0; i < n; i++) {
+    const char* entry = snap[i];
+    const char* eq = strchr(entry, '=');
+    if (!eq) continue;
+    size_t raw_klen = (size_t)(eq - entry);
+    size_t klen = 0;
+    const char* kt = jsrt_trim_len(entry, raw_klen, &klen);
+    if (klen == 0 || klen == raw_klen) continue;
+    size_t vlen = 0;
+    const char* vt = jsrt_trim(eq + 1, &vlen);
+
+    /* Remove the malformed key (with whitespace) before setting the
+     * canonical one; setenv() never deletes the old malformed entry. */
+    char* raw_key = (char*)malloc(raw_klen + 1);
+    char* key = (char*)malloc(klen + 1);
+    char* val = (char*)malloc(vlen + 1);
+    if (!raw_key || !key || !val) {
+      free(raw_key); free(key); free(val);
+      continue;
+    }
+    memcpy(raw_key, entry, raw_klen); raw_key[raw_klen] = '\0';
+    memcpy(key, kt, klen); key[klen] = '\0';
+    memcpy(val, vt, vlen); val[vlen] = '\0';
+    unsetenv(raw_key);
+    setenv(key, val, 1);
+    free(raw_key); free(key); free(val);
+  }
+
+  for (size_t i = 0; i < n; i++) free(snap[i]);
+  free(snap);
+}
+#else
 void jsrt_process_init_env(void) {
   /* Environment proxy is created lazily on first process.env access. */
 }
+#endif
