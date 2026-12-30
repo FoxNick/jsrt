@@ -62,9 +62,9 @@ if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release")
     # as a stability/crash-diagnosis safety net.
     # NOTE: -fno-inline was removed for the optimized release build. It was only
     # needed while diagnosing crashes (so return-address stacks stayed stable).
-    # Inlining is now enabled so -O2 delivers normal release performance.
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -fsigned-char -fno-omit-frame-pointer -fPIC -ffunction-sections -fdata-sections")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -fsigned-char -fno-omit-frame-pointer -fPIC -ffunction-sections -fdata-sections")
+    # Inlining is now enabled so -O3 delivers normal release performance.
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -fsigned-char -fno-omit-frame-pointer -fPIC -ffunction-sections -fdata-sections")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -fsigned-char -fno-omit-frame-pointer -fPIC -ffunction-sections -fdata-sections")
     # Keep the symbol table (--strip-debug only drops debug info, not .symtab)
     # so backtrace_symbols_fd() in the crash handler can print function names
     # on-device. --strip-all previously removed everything, leaving only bare
@@ -87,7 +87,7 @@ if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Release")
     string(APPEND CMAKE_EXE_LINKER_FLAGS " -static-libstdc++")
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " -static-libstdc++")
     set(CMAKE_CXX_IMPLICIT_LINK_LIBRARIES "")
-    message(STATUS "Android Release build (optimized): -O2 + inlining -fsigned-char + size opt + crash backtrace symbols (NDK r26, API 24+)")
+    message(STATUS "Android Release build (optimized): -O3 + inlining -fsigned-char + size opt + crash backtrace symbols (NDK r26, API 24+)")
     message(STATUS "  CFLAGS: ${CMAKE_C_FLAGS}")
     message(STATUS "  EXE LDFLAGS: ${CMAKE_EXE_LINKER_FLAGS}")
 endif()
