@@ -51,6 +51,7 @@ char* jsrt_http_build_request(const char* method, const char* path, const char* 
   int has_user_agent = 0;
   int has_content_type = 0;
   int has_connection = 0;
+  int has_content_length = 0;
 
   header = headers;
   while (header) {
@@ -62,6 +63,8 @@ char* jsrt_http_build_request(const char* method, const char* path, const char* 
       has_content_type = 1;
     if (strcasecmp(header->name, "Connection") == 0)
       has_connection = 1;
+    if (strcasecmp(header->name, "Content-Length") == 0)
+      has_content_length = 1;
 
     header = header->next;
   }
@@ -77,8 +80,9 @@ char* jsrt_http_build_request(const char* method, const char* path, const char* 
     len += snprintf(request + len, request_size - len, "Connection: close\r\n");
   }
 
-  // Add Content-Length if body is present
-  if (body && body_len > 0) {
+  // Add Content-Length if body is present and caller did not set it.
+  // Duplicate Content-Length headers are rejected by strict upstreams (400).
+  if (body && body_len > 0 && !has_content_length) {
     len += snprintf(request + len, request_size - len, "Content-Length: %zu\r\n", body_len);
   }
 
