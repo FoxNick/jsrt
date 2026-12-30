@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../../util/debug.h"
@@ -182,12 +183,47 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   uv_options.file = command;
 
 #if defined(__ANDROID__)
-  // Android: SELinux blocks exec of binaries in app data dirs, so spawn
-  // through the system linker64 (the same way tests are run manually).
+  // Android untrusted_app cannot exec files in app-private data dirs directly.
+  // The system linker64 loads PIE (ET_DYN) ELF binaries, but rejects scripts
+  // and static executables (exit code 1, e.g. `php -v` failing when PHP is a
+  // shell wrapper). For a `#!` script, exec its interpreter with the script
+  // as the first argument; for system paths, use normal exec.
   const char* android_linker = "/apex/com.android.runtime/bin/linker64";
-  bool use_linker = (access(android_linker, X_OK) == 0 && command[0] == '/');
+  char shebang_interp[256];
+  shebang_interp[0] = '\0';
+  bool use_linker = false;
+  if (access(android_linker, X_OK) == 0 && command[0] == '/' &&
+      (strncmp(command, "/data/", 6) == 0 || strncmp(command, "/sdcard/", 8) == 0)) {
+    int fd = open(command, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      unsigned char head[64];
+      ssize_t n = read(fd, head, sizeof(head));
+      if (n >= (ssize_t)sizeof(head) &&
+          head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' &&
+          head[4] == 2 && head[5] == 1 &&  /* ELF64, little endian */
+          head[16] == 3) {                 /* ET_DYN */
+        use_linker = true;
+      } else if (n >= 2 && head[0] == '#' && head[1] == '!') {
+        ssize_t len = 0;
+        while (len + 1 < (ssize_t)sizeof(head) - 2 && len + 2 < n &&
+               head[2 + len] != '\n' && head[2 + len] != '\r' &&
+               head[2 + len] != ' ' && head[2 + len] != '\t')
+          len++;
+        if (len >= 2 && len + 3 < (ssize_t)sizeof(shebang_interp)) {
+          memcpy(shebang_interp, head + 2, len);
+          shebang_interp[len] = '\0';
+        }
+      }
+      close(fd);
+    } else if (errno != ENOENT && errno != ENOTDIR) {
+      // SELinux denied open() while the file exists; only linker64 can load it.
+      use_linker = true;
+    }
+  }
   if (use_linker) {
     uv_options.file = android_linker;
+  } else if (shebang_interp[0]) {
+    uv_options.file = shebang_interp;
   }
 #endif
 
@@ -200,7 +236,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
       arg_count++;
   }
 #if defined(__ANDROID__)
-  int prefix = use_linker ? 1 : 0;
+  int prefix = (use_linker || shebang_interp[0]) ? 1 : 0;
 #else
   int prefix = 0;
 #endif
@@ -214,7 +250,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   }
 #if defined(__ANDROID__)
   if (prefix) {
-    uv_args[0] = (char*)android_linker;
+    uv_args[0] = (char*)(use_linker ? android_linker : shebang_interp);
   }
 #endif
   uv_args[prefix] = (char*)command;
