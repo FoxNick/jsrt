@@ -190,6 +190,8 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   // direct executables are left untouched (pre-ac1bdd5 behavior).
   const char* android_linker = "/apex/com.android.runtime/bin/linker64";
   const char* exec_file = command;
+  static char shebang_interp[256];
+  const char* shebang_interp_name = NULL;
   bool prepend_command = false;
   if (access(android_linker, X_OK) == 0 && command[0] == '/' &&
       (strncmp(command, "/data/", 6) == 0 || strncmp(command, "/sdcard/", 8) == 0)) {
@@ -204,7 +206,6 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
         exec_file = android_linker;
         prepend_command = true;
       } else if (n >= 2 && head[0] == '#' && head[1] == '!') {
-        static char shebang_interp[256];
         ssize_t len = 0;
         while (len + 1 < (ssize_t)sizeof(head) - 2 && len + 2 < n &&
                head[2 + len] != '\n' && head[2 + len] != '\r' &&
@@ -213,6 +214,7 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
         if (len >= 2 && len + 3 < (ssize_t)sizeof(shebang_interp)) {
           memcpy(shebang_interp, head + 2, len);
           shebang_interp[len] = '\0';
+          shebang_interp_name = shebang_interp;
           exec_file = shebang_interp;
           prepend_command = true;
         }
@@ -375,6 +377,38 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
   child->handle.data = child;
   int result = uv_spawn(rt->uv_loop, &child->handle, &uv_options);
+#if defined(__ANDROID__)
+  /* If direct exec of an app-private path was blocked by SELinux, retry
+   * through linker64 (PIE ELF / unreadable) or the #! interpreter. */
+  if ((result == UV_EACCES || result == UV_ENOENT || result == UV_EBUSY ||
+       result == UV_EPERM || result == UV_EAGAIN) &&
+      command[0] == '/' &&
+      (strncmp(command, "/data/", 6) == 0 || strncmp(command, "/sdcard/", 8) == 0)) {
+    const char* retry_loader = exec_file;
+    bool retry_needs_linker_for_interp = false;
+    if (strcmp(exec_file, command) == 0) {
+      retry_loader = android_linker;
+    } else if (strcmp(exec_file, shebang_interp_name) == 0) {
+      retry_needs_linker_for_interp = true;
+    }
+    char** retry_args = malloc(sizeof(char*) * (arg_count + 3));
+    if (retry_args) {
+      int idx = 0;
+      if (retry_needs_linker_for_interp) retry_args[idx++] = (char*)android_linker;
+      retry_args[idx++] = (char*)retry_loader;
+      if (retry_needs_linker_for_interp || strcmp(retry_loader, android_linker) == 0)
+        retry_args[idx++] = (char*)command;
+      for (int i = 0; args && args[i]; i++) retry_args[idx++] = args[i];
+      retry_args[idx] = NULL;
+      uv_options.file = retry_needs_linker_for_interp ? android_linker : retry_loader;
+      uv_options.args = retry_args;
+      result = uv_spawn(rt->uv_loop, &child->handle, &uv_options);
+      free(retry_args);
+    } else {
+      result = UV_ENOMEM;
+    }
+  }
+#endif
 
   // Cleanup temporary args array
   free(uv_args);
