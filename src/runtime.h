@@ -100,7 +100,21 @@ typedef struct JSRT_Runtime {
   // per-runtime: a worker runtime tearing down must not free another runtime's
   // connections (the old process-global list did exactly that).
   void* net_deferred_head;
+
+  // Deferred unhandled-rejection park (Node semantics): promises the engine
+  // reported as rejected-without-handlers since the last microtask
+  // checkpoint. Drained by JSRT_RuntimeFlushRejections in RunTicket;
+  // per-runtime because workers run their own loop on another thread.
+  void* rejection_park_head;
 } JSRT_Runtime;
+
+/* One parked (promise, reason) pair awaiting the microtask checkpoint. */
+typedef struct JSRT_RejectionEntry {
+  struct JSRT_RejectionEntry* next;
+  JSContext* ctx;
+  JSValue promise;   // owned reference
+  JSValue reason;    // owned reference
+} JSRT_RejectionEntry;
 
 JSRT_Runtime* JSRT_RuntimeNew();
 
@@ -128,6 +142,17 @@ void JSRT_EvalResultFree(JSRT_EvalResult* result);
 JSRT_EvalResult JSRT_RuntimeAwaitEvalResult(JSRT_Runtime* rt, JSRT_EvalResult* result);
 bool JSRT_RuntimeRun(JSRT_Runtime* rt);
 bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt);
+
+/* Deferred unhandled-rejection bookkeeping (Node.js semantics). The engine's
+ * host rejection tracker calls JSRT_RuntimeTrackRejection when a promise
+ * rejects without handlers; JSRT_RuntimeRunTicket later re-checks the parked
+ * promises at the microtask checkpoint and only reports the ones that are
+ * still rejected-and-unhandled, matching V8's maybeUnhandled reporting
+ * timing. All list state is per-runtime (workers run concurrently). */
+void JSRT_RuntimeTrackRejection(JSRT_Runtime* rt, JSValueConst promise,
+                                JSValue reason);
+void JSRT_RuntimeFlushRejections(JSRT_Runtime* rt);
+void JSRT_RuntimeFreeRejectionList(JSRT_Runtime* rt);
 
 void JSRT_RuntimeAddDisposeValue(JSRT_Runtime* rt, JSValue value);
 void JSRT_RuntimeFreeDisposeValues(JSRT_Runtime* rt);

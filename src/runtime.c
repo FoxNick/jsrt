@@ -154,18 +154,117 @@ static void jsrt_setup_error_stack_fix(JSRT_Runtime* rt) {
 }
 
 // Promise rejection tracker: surfaces unhandled rejections to process-level
-// handlers (unhandledRejection / rejectionHandled), matching Node semantics.
+// handlers (unhandledRejection / rejectionHandled) with Node.js timing.
+// The engine notifies here the moment a promise rejects without handlers;
+// instead of reporting immediately, the (promise, reason) pair is parked
+// per-runtime and re-checked at the microtask checkpoint
+// (JSRT_RuntimeFlushRejections from JSRT_RuntimeRunTicket). A handler
+// attached within the same tick cancels the parked report, so the common
+// "try { return await f() } catch {}" pattern never reports - matching
+// V8/Node's maybeUnhandled checkpoint semantics.
+static bool jsrt_runtime_cancel_rejection(JSRT_Runtime* rt, JSContext* ctx,
+                                          JSValueConst promise);
 static void jsrt_promise_rejection_tracker(JSContext* ctx, JSValueConst promise,
                                            JSValueConst reason, bool is_handled, void* opaque) {
   (void)opaque;
+  (void)reason;
+  /* Resolve the owning runtime via the JSRuntime opaque (set exactly once in
+   * JSRT_RuntimeNew). JS_GetContextOpaque would be wrong here: vm/worker child
+   * contexts carry their own context opaque, which is not a JSRT_Runtime*. */
+  JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+  if (!rt) return;
   if (is_handled) {
-    jsrt_process_emit_rejection_handled(ctx, promise);
+    /* A handler was attached after the rejection: undo the pending report
+     * parked earlier this tick (if any), and only then fire
+     * 'rejectionHandled' - Node emits it only for previously-reported
+     * rejections. */
+    if (jsrt_runtime_cancel_rejection(rt, ctx, promise)) {
+      jsrt_process_emit_rejection_handled(ctx, promise);
+    }
   } else {
-    JSRT_Runtime* rt = (JSRT_Runtime*)JS_GetContextOpaque(ctx);
-    if (rt && rt->worker_script_mode) rt->worker_script_failed = true;
-    jsrt_process_emit_unhandled_rejection(ctx, reason, promise);
+    if (rt->worker_script_mode) rt->worker_script_failed = true;
+    /* Park instead of reporting immediately; the checkpoint decides. */
+    JSRT_RuntimeTrackRejection(rt, promise, JS_DupValue(ctx, reason));
   }
 }
+
+/* ---- Deferred unhandled-rejection reporting (Node.js timing) ---- */
+
+/* Park a rejected-without-handlers promise for the checkpoint re-check.
+ * Takes ownership of `reason`. Single-threaded per runtime (workers own
+ * their runtime), so the plain linked list needs no locking. */
+void JSRT_RuntimeTrackRejection(JSRT_Runtime* rt, JSValueConst promise,
+                                JSValue reason) {
+  JSRT_RejectionEntry* e = malloc(sizeof(*e));
+  if (!e) {
+    /* OOM fallback: report immediately rather than silently dropping the
+     * rejection, then release the owned reference. */
+    jsrt_process_emit_unhandled_rejection(rt->ctx, reason, promise);
+    JS_FreeValue(rt->ctx, reason);
+    return;
+  }
+  e->next = NULL;
+  e->ctx = rt->ctx;
+  e->promise = JS_DupValue(rt->ctx, promise);
+  e->reason = reason;
+  JSRT_RejectionEntry** pp = (JSRT_RejectionEntry**)&rt->rejection_park_head;
+  while (*pp)
+    pp = &(*pp)->next;
+  *pp = e;
+}
+
+/* Remove the parked entry for `promise` (same object identity) if present.
+ * Returns true when an entry was removed (i.e. a report was cancelled). */
+static bool jsrt_runtime_cancel_rejection(JSRT_Runtime* rt, JSContext* ctx,
+                                          JSValueConst promise) {
+  JSRT_RejectionEntry** pp = (JSRT_RejectionEntry**)&rt->rejection_park_head;
+  void* key = JS_VALUE_GET_PTR(promise);
+  while (*pp) {
+    JSRT_RejectionEntry* e = *pp;
+    if (e->ctx == ctx && JS_VALUE_GET_TAG(e->promise) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_PTR(e->promise) == key) {
+      *pp = e->next;
+      JS_FreeValue(ctx, e->promise);
+      JS_FreeValue(ctx, e->reason);
+      free(e);
+      return true;
+    }
+    pp = &e->next;
+  }
+  return false;
+}
+
+/* Microtask checkpoint: report every parked rejection that is still
+ * rejected-and-unhandled now that the tick's handlers had their chance.
+ * Entries cancelled by a later handler-attach were already removed. */
+void JSRT_RuntimeFlushRejections(JSRT_Runtime* rt) {
+  JSRT_RejectionEntry** pp = (JSRT_RejectionEntry**)&rt->rejection_park_head;
+  while (*pp) {
+    JSRT_RejectionEntry* e = *pp;
+    *pp = e->next;
+    bool rejected = JS_PromiseState(e->ctx, e->promise) == JS_PROMISE_REJECTED;
+    if (rejected) {
+      jsrt_process_emit_unhandled_rejection(e->ctx, e->reason, e->promise);
+    }
+    JS_FreeValue(e->ctx, e->promise);
+    JS_FreeValue(e->ctx, e->reason);
+    free(e);
+  }
+}
+
+/* Free any parked entries left at runtime teardown. */
+void JSRT_RuntimeFreeRejectionList(JSRT_Runtime* rt) {
+  JSRT_RejectionEntry* e = (JSRT_RejectionEntry*)rt->rejection_park_head;
+  while (e) {
+    JSRT_RejectionEntry* n = e->next;
+    JS_FreeValue(e->ctx, e->promise);
+    JS_FreeValue(e->ctx, e->reason);
+    free(e);
+    e = n;
+  }
+  rt->rejection_park_head = NULL;
+}
+
 JSRT_Runtime* JSRT_RuntimeNew() {
   JSRT_Runtime* rt = malloc(sizeof(JSRT_Runtime));
   if (rt == NULL) {
@@ -211,6 +310,9 @@ JSRT_Runtime* JSRT_RuntimeNew() {
   rt->dispose_values_capacity = 16;
   rt->dispose_values_length = 0;
   rt->dispose_values = malloc(rt->dispose_values_capacity * sizeof(JSValue));
+
+  // Deferred unhandled-rejection park starts empty (Node semantics).
+  rt->rejection_park_head = NULL;
 
   // Align Node.js global alias
   JSValue global_alias = JS_DupValue(rt->ctx, rt->global);
@@ -375,6 +477,7 @@ void JSRT_RuntimeFree(JSRT_Runtime* rt) {
   // Free JavaScript objects first to trigger finalizers while loop is still alive
   JSRT_RuntimeFreeDisposeValues(rt);
   JSRT_RuntimeFreeExceptionValues(rt);
+  JSRT_RuntimeFreeRejectionList(rt);
 
   // Cleanup old module system (still needed for compatibility)
   JSRT_StdModuleCleanup(rt->ctx);
@@ -980,7 +1083,9 @@ bool JSRT_RuntimeRun(JSRT_Runtime* rt) {
   // (or an uncaughtException they route) is parked in exception_values
   // AFTER the per-iteration JSRT_RuntimeProcessUnhandledExceptionValues
   // above already ran. Print the deferred values now so they are not
-  // silently dropped when the loop has already exited.
+  // silently dropped when the loop has already exited. Rejections parked by
+  // exit listeners get their final checkpoint flush here as well.
+  JSRT_RuntimeFlushRejections(rt);
   (void)JSRT_RuntimeProcessUnhandledExceptionValues(rt);
 
   return true;
@@ -1020,6 +1125,9 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
       /* Node semantics: an uncaughtException handler that returns normally
        * keeps the process alive - the event loop must continue. */
       JS_FreeValue(err_ctx, e);
+      /* Jobs may still be parked by this failing job; flush before bailing
+       * out of this ticket so parked rejections surface on error paths too. */
+      JSRT_RuntimeFlushRejections(rt);
       return true;
     }
     /* Nobody handled it: park the value on the runtime so the deferred
@@ -1036,8 +1144,14 @@ bool JSRT_RuntimeRunTicket(JSRT_Runtime* rt) {
     jsrt_process_set_exit_code_internal(err_ctx, 1);
     /* The unhandled exception is reported through the deferred print path;
      * the loop keeps running so later work still executes. */
+    JSRT_RuntimeFlushRejections(rt);
     return true;
   }
+
+  /* Node.js microtask checkpoint for unhandled rejections: all handlers
+   * scheduled by this tick's jobs have now been registered, so anything
+   * still parked from the tracker is genuinely unhandled. */
+  JSRT_RuntimeFlushRejections(rt);
 
   return true;
 }
