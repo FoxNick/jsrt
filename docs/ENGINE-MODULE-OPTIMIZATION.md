@@ -3,7 +3,7 @@
 **日期**：2026-12-10
 **分支**：`opt/engine-modules`
 **基线**：tip `ba82ce7`（turbo.11 合并版）
-**铁律**：严格按 Node.js 标准 · 代码精简 · 无崩溃 · 无泄漏 · 运行稳定 · 已验证编译脚本不得随意修改（见 `docs/BUILD-TOOLCHAIN-CONTRACT.md`）· 每次优化修改验证后必须同步合并提交到主线（见 `docs/BRANCH-AUDIT.md`）
+**铁律**：严格按 Node.js 标准 · 代码精简 · 无崩溃 · 无泄漏 · 运行稳定 · 已验证编译脚本不得随意修改（见 `docs/BUILD-TOOLCHAIN-CONTRACT.md`）· 每次优化修改验证后必须同步合并提交到主线（见 `docs/BRANCH-AUDIT.md`）· 按各平台最高性能修正代码逻辑（热路径逐项基准化，O(n) 数据结构改 O(1)，重复全局查找收敛为共享助手；改动必须以实测数字证明不劣化）
 
 ---
 
