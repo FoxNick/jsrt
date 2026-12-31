@@ -119,15 +119,27 @@ JSValue js_event_emitter_emit(JSContext* ctx, JSValueConst this_val, int argc, J
 
   NODE_ARG_REQUIRE_STRING(ctx, argv[0], "event");
 
-  if (!is_event_emitter(ctx, this_val)) {
-    return node_throw_error(ctx, NODE_ERR_INVALID_ARG_TYPE, "this is not an EventEmitter");
+  // Fast path: if _events exists, this is a real emitter instance and the
+  // prototype-chain probe in is_event_emitter() is redundant. The probe
+  // costs two extra property lookups per emit() on the hottest event path.
+  bool is_emitter = false;
+  JSValue events_obj = JS_GetPropertyStr(ctx, this_val, "_events");
+  if (!JS_IsUndefined(events_obj)) {
+    is_emitter = true;
+  } else {
+    JS_FreeValue(ctx, events_obj);
+    if (!is_event_emitter(ctx, this_val)) {
+      return node_throw_error(ctx, NODE_ERR_INVALID_ARG_TYPE, "this is not an EventEmitter");
+    }
+    events_obj = get_or_create_events(ctx, this_val);
   }
 
   const char* event_name = JS_ToCString(ctx, argv[0]);
-  if (!event_name)
+  if (!event_name) {
+    JS_FreeValue(ctx, events_obj);
     return JS_EXCEPTION;
+  }
 
-  JSValue events_obj = get_or_create_events(ctx, this_val);
   JSValue listeners = JS_GetPropertyStr(ctx, events_obj, event_name);
   bool had_listeners = false;
 
