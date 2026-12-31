@@ -63,18 +63,31 @@ JSValue js_http_response_write_head(JSContext* ctx, JSValueConst this_val, int a
 
   JS_ToInt32(ctx, &res->status_code, argv[0]);
 
-  if (argc > 1 && !JS_IsUndefined(argv[1])) {
-    const char* message = JS_ToCString(ctx, argv[1]);
+  /* Node's writeHead(status[, statusMessage][, headers]): the headers
+   * object may be the 2nd or 3rd argument. Previously only the 3-arg form
+   * stored headers; writeHead(status, {..}) treated the object as a status
+   * message and silently dropped every custom header (reproduced: a
+   * writeHead(200, {'content-type':...}) response arrived with only the
+   * built-in Server/Transfer-Encoding headers). */
+  int msg_idx = -1;
+  int hdr_idx = -1;
+  for (int i = 1; i < argc; i++) {
+    if (JS_IsObject(argv[i]) && hdr_idx < 0) {
+      hdr_idx = i;
+    } else if (msg_idx < 0 && !JS_IsObject(argv[i])) {
+      msg_idx = i;
+    }
+  }
+  if (msg_idx >= 0) {
+    const char* message = JS_ToCString(ctx, argv[msg_idx]);
     if (message) {
       free(res->status_message);
       res->status_message = strdup(message);
       JS_FreeCString(ctx, message);
     }
   }
-
-  if (argc > 2 && JS_IsObject(argv[2])) {
-    // Set headers from object
-    res->headers = JS_DupValue(ctx, argv[2]);
+  if (hdr_idx >= 0) {
+    res->headers = JS_DupValue(ctx, argv[hdr_idx]);
   }
 
   return JS_UNDEFINED;
