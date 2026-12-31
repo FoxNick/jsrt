@@ -493,20 +493,14 @@ int uv_spawn(uv_loop_t* loop,
     goto error;
   }
 
-  process->pid = pid;
-  process->exit_cb = options->exit_cb;
-
-  /* Only activate this handle if exec() happened successfully. */
+  /* Only activate this handle if exec() happened successfully */
   if (exec_errorno == 0) {
     QUEUE_INSERT_TAIL(&loop->process_handles, &process->queue);
     uv__handle_start(process);
-  } else {
-    /* Clear the UV_HANDLE_REF flag set by uv__handle_init so a failed
-     * exec does not keep the event loop alive after uv_spawn returns an
-     * error to a synchronous retry caller. */
-    uv__handle_stop(process);
-    QUEUE_REMOVE(&process->handle_queue);
   }
+
+  process->pid = pid;
+  process->exit_cb = options->exit_cb;
 
   if (pipes != pipes_storage)
     uv__free(pipes);

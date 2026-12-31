@@ -1,6 +1,4 @@
-#include <fcntl.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include "../../util/debug.h"
 #include "child_process_internal.h"
 
@@ -182,67 +180,13 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   uv_options.exit_cb = on_process_exit;
   uv_options.file = command;
 
-#if defined(__ANDROID__)
-  // Android untrusted_app cannot exec files in app-private data dirs directly
-  // (kernel returns EACCES/ENOEXEC/EBUSY/EPERM). Build the app-private path
-  // with the appropriate loader up front: PIE ELF or unreadable file ->
-  // linker64, #! script -> its interpreter. System paths and already-working
-  // direct executables are left untouched (pre-ac1bdd5 behavior).
-  const char* android_linker = "/apex/com.android.runtime/bin/linker64";
-  const char* exec_file = command;
-  static char shebang_interp[256];
-  const char* shebang_interp_name = NULL;
-  bool prepend_command = false;
-  if (access(android_linker, X_OK) == 0 && command[0] == '/' &&
-      (strncmp(command, "/data/", 6) == 0 || strncmp(command, "/sdcard/", 8) == 0)) {
-    int fd = open(command, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      unsigned char head[64];
-      ssize_t n = read(fd, head, sizeof(head));
-      if (n >= (ssize_t)sizeof(head) &&
-          head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' &&
-          head[4] == 2 && head[5] == 1 &&  /* ELF64, little endian */
-          head[16] == 3) {                 /* ET_DYN */
-        exec_file = android_linker;
-        prepend_command = true;
-      } else if (n >= 2 && head[0] == '#' && head[1] == '!') {
-        ssize_t len = 0;
-        while (len + 1 < (ssize_t)sizeof(head) - 2 && len + 2 < n &&
-               head[2 + len] != '\n' && head[2 + len] != '\r' &&
-               head[2 + len] != ' ' && head[2 + len] != '\t')
-          len++;
-        if (len >= 2 && len + 3 < (ssize_t)sizeof(shebang_interp)) {
-          memcpy(shebang_interp, head + 2, len);
-          shebang_interp[len] = '\0';
-          shebang_interp_name = shebang_interp;
-          exec_file = shebang_interp;
-          prepend_command = true;
-        }
-      }
-      close(fd);
-    } else if (errno == EACCES) {
-      exec_file = android_linker;
-      prepend_command = true;
-    }
-  }
-  uv_options.file = exec_file;
-#endif
-
-  // Build args array:
-  // - Android linker64: [linker, command, ...args, NULL]
-  // - Android #! script: [interpreter, script, ...args, NULL]
-  // - otherwise: [command, ...args, NULL]
+  // Build args array: [command, ...args, NULL]
   int arg_count = 1;  // command
   if (args) {
     for (char** p = args; *p; p++)
       arg_count++;
   }
-#if defined(__ANDROID__)
-  int prefix = prepend_command ? 1 : 0;
-#else
-  int prefix = 0;
-#endif
-  char** uv_args = malloc(sizeof(char*) * (arg_count + prefix + 1));
+  char** uv_args = malloc(sizeof(char*) * (arg_count + 1));
   if (!uv_args) {
     js_free(ctx, child);
     JS_FreeValue(ctx, child_obj);
@@ -250,23 +194,13 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
     free_spawn_options(ctx, &options);
     return JS_ThrowOutOfMemory(ctx);
   }
-#if defined(__ANDROID__)
-  if (prefix) {
-    uv_args[0] = (char*)exec_file;
-    uv_args[1] = (char*)command;
-    if (args) {
-      for (int i = 0; args[i]; i++) uv_args[2 + i] = args[i];
+  uv_args[0] = (char*)command;
+  if (args) {
+    for (int i = 0; args[i]; i++) {
+      uv_args[i + 1] = args[i];
     }
-    uv_args[arg_count + 1] = NULL;
-  } else
-#endif
-  {
-    uv_args[0] = (char*)command;
-    if (args) {
-      for (int i = 0; args[i]; i++) uv_args[i + 1] = args[i];
-    }
-    uv_args[arg_count] = NULL;
   }
+  uv_args[arg_count] = NULL;
 
   uv_options.args = uv_args;
   // If no env specified, inherit parent environment
@@ -377,38 +311,6 @@ JSValue js_child_process_spawn(JSContext* ctx, JSValueConst this_val, int argc, 
   JSRT_Runtime* rt = JS_GetContextOpaque(ctx);
   child->handle.data = child;
   int result = uv_spawn(rt->uv_loop, &child->handle, &uv_options);
-#if defined(__ANDROID__)
-  /* If direct exec of an app-private path was blocked by SELinux, retry
-   * through linker64 (PIE ELF / unreadable) or the #! interpreter. */
-  if ((result == UV_EACCES || result == UV_ENOENT || result == UV_EBUSY ||
-       result == UV_EPERM || result == UV_EAGAIN) &&
-      command[0] == '/' &&
-      (strncmp(command, "/data/", 6) == 0 || strncmp(command, "/sdcard/", 8) == 0)) {
-    const char* retry_loader = exec_file;
-    bool retry_needs_linker_for_interp = false;
-    if (strcmp(exec_file, command) == 0) {
-      retry_loader = android_linker;
-    } else if (strcmp(exec_file, shebang_interp_name) == 0) {
-      retry_needs_linker_for_interp = true;
-    }
-    char** retry_args = malloc(sizeof(char*) * (arg_count + 3));
-    if (retry_args) {
-      int idx = 0;
-      if (retry_needs_linker_for_interp) retry_args[idx++] = (char*)android_linker;
-      retry_args[idx++] = (char*)retry_loader;
-      if (retry_needs_linker_for_interp || strcmp(retry_loader, android_linker) == 0)
-        retry_args[idx++] = (char*)command;
-      for (int i = 0; args && args[i]; i++) retry_args[idx++] = args[i];
-      retry_args[idx] = NULL;
-      uv_options.file = retry_needs_linker_for_interp ? android_linker : retry_loader;
-      uv_options.args = retry_args;
-      result = uv_spawn(rt->uv_loop, &child->handle, &uv_options);
-      free(retry_args);
-    } else {
-      result = UV_ENOMEM;
-    }
-  }
-#endif
 
   // Cleanup temporary args array
   free(uv_args);
