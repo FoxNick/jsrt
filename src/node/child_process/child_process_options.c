@@ -255,6 +255,18 @@ int parse_spawn_options(JSContext* ctx, JSValueConst options_obj, JSChildProcess
             }
             JS_FreeCString(ctx, mode);
           }
+        } else if (JS_IsNumber(item)) {
+          /* Node.js semantics: a numeric fd element means "inherit this
+           * parent fd" (uv_spawn UV_INHERIT_FD). Used by code like
+           * spawn(cmd, argv, { stdio: ['ignore', logFd, logFd] }) where
+           * logFd = fs.openSync(...) — the sing-box kernel logger in caidou
+           * relies on this; previously the number was silently ignored and
+           * the child wrote nowhere. */
+          int32_t inherit_fd = -1;
+          if (!JS_ToInt32(ctx, &inherit_fd, item) && inherit_fd >= 0) {
+            options->stdio[i].flags = UV_INHERIT_FD;
+            options->stdio[i].data.fd = inherit_fd;
+          }
         }
 
         JS_FreeValue(ctx, item);
