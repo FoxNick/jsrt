@@ -5,4 +5,7 @@
 
 void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt);
 
+void JSRT_StreamsInitCompressionStream(JSRT_Runtime* rt);
+void JSRT_StreamsInitDecompressionStream(JSRT_Runtime* rt);
+
 #endif

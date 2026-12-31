@@ -6,17 +6,21 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #include "../util/debug.h"
+#include "../util/jsutils.h"
 
 // Forward declare class IDs
 __thread JSClassID JSRT_ReadableStreamClassID;
 __thread JSClassID JSRT_ReadableStreamDefaultReaderClassID;
+__thread JSClassID JSRT_CompressionStreamClassID;
+__thread JSClassID JSRT_DecompressionStreamClassID;
 __thread JSClassID JSRT_ReadableStreamDefaultControllerClassID;
 __thread JSClassID JSRT_WritableStreamClassID;
+__thread JSClassID JSRT_TransformStreamClassID;
 __thread JSClassID JSRT_WritableStreamDefaultControllerClassID;
 __thread JSClassID JSRT_WritableStreamDefaultWriterClassID;
-__thread JSClassID JSRT_TransformStreamClassID;
 
 // Forward declare structures
 typedef struct JSRT_ReadableStreamDefaultReader JSRT_ReadableStreamDefaultReader;
@@ -1656,6 +1660,340 @@ static JSValue JSRT_TransformStreamGetWritable(JSContext* ctx, JSValueConst this
   return JS_DupValue(ctx, stream->writable);
 }
 
+/* ---- CompressionStream / DecompressionStream (real zlib-backed) ----
+ * Modeled on nx.js source/compression.c: a z_stream is driven incrementally
+ * from the WritableStream write/close path, and produced bytes are enqueued
+ * into the paired ReadableStream controller. The readable controller is
+ * extracted directly from the C-side JSRT_ReadableStream struct (streams.c
+ * owns both class IDs in this translation unit), so no JS-visible capture
+ * state is needed. The z_stream lives in a malloc'd state attached to the
+ * CompressionStream instance opaque and is freed by the class finalizer. */
+
+#define JSRT_COMP_OUT_CHUNK 16384
+
+typedef struct {
+  z_stream zs;
+  bool is_compress;
+  bool finished;
+  uint8_t* out_buf;
+} JSRT_CompressionState;
+
+static void JSRT_CompressionStateFree(JSRT_CompressionState* st) {
+  if (!st)
+    return;
+  if (st->is_compress) {
+    deflateEnd(&st->zs);
+  } else {
+    inflateEnd(&st->zs);
+  }
+  free(st->out_buf);
+  free(st);
+}
+
+static void JSRT_CompressionStreamClearException(JSContext* ctx) {
+  JSValue exc = JS_GetException(ctx);
+  JS_FreeValue(ctx, exc);
+}
+
+/* Feed zlib from [in, in+in_len) and enqueue all produced bytes into
+ * `controller` (the C-side ReadableStreamDefaultController object). Returns
+ * 0 on success, -1 on zlib failure (exception left set on ctx). */
+static int JSRT_CompressionPump(JSContext* ctx, JSRT_CompressionState* st, JSValue controller,
+                                const uint8_t* in, size_t in_len, bool finish) {
+  if (!st->out_buf) {
+    st->out_buf = malloc(JSRT_COMP_OUT_CHUNK);
+    if (!st->out_buf) {
+      JS_ThrowOutOfMemory(ctx);
+      return -1;
+    }
+  }
+
+  st->zs.next_in = (Bytef*)(void*)(uintptr_t)in;
+  st->zs.avail_in = (uInt)in_len;
+
+  while (1) {
+    st->zs.next_out = st->out_buf;
+    st->zs.avail_out = JSRT_COMP_OUT_CHUNK;
+    int ret;
+    if (st->is_compress) {
+      ret = deflate(&st->zs, finish ? Z_FINISH : Z_NO_FLUSH);
+      if (ret != Z_OK && ret != Z_BUF_ERROR && ret != Z_STREAM_END) {
+        JS_ThrowTypeError(ctx, "deflate failed (zlib rc=%d)", ret);
+        return -1;
+      }
+    } else {
+      ret = inflate(&st->zs, finish ? Z_FINISH : Z_NO_FLUSH);
+      if (ret != Z_OK && ret != Z_BUF_ERROR && ret != Z_STREAM_END) {
+        JS_ThrowTypeError(ctx, "invalid compressed data (zlib rc=%d)", ret);
+        return -1;
+      }
+    }
+    size_t produced = JSRT_COMP_OUT_CHUNK - st->zs.avail_out;
+    if (produced > 0) {
+      JSValue chunk = JS_NewUint8ArrayCopy(ctx, st->out_buf, produced);
+      if (JS_IsException(chunk)) {
+        return -1;
+      }
+      JSValue ctl = JS_DupValue(ctx, controller);
+      JSValue enq = JS_GetPropertyStr(ctx, ctl, "enqueue");
+      JSValue args[1];
+      args[0] = chunk;
+      JSValue r = JS_Call(ctx, enq, ctl, 1, args);
+      JS_FreeValue(ctx, enq);
+      JS_FreeValue(ctx, ctl);
+      JS_FreeValue(ctx, chunk);
+      if (JS_IsException(r)) {
+        return -1;
+      }
+      JS_FreeValue(ctx, r);
+    }
+    if (ret == Z_STREAM_END) {
+      st->finished = true;
+      break;
+    }
+    if (st->zs.avail_out > 0) {
+      // Output drained; remaining input is buffered inside zlib.
+      break;
+    }
+    // Output buffer full; loop to drain more.
+  }
+  return 0;
+}
+
+// Extract the C-side readable controller from a jsrt ReadableStream value.
+// Returns an empty JSValue (undefined) if the shape is not as expected.
+static JSValue JSRT_CompressionGetReadableController(JSContext* ctx, JSValue readable) {
+  JSRT_ReadableStream* stream = JS_GetOpaque(readable, JSRT_ReadableStreamClassID);
+  if (!stream || JS_IsUndefined(stream->controller)) {
+    return JS_UNDEFINED;
+  }
+  return JS_DupValue(ctx, stream->controller);
+}
+
+/* Shared write()/close()/abort() implementation. These are CFunctionData
+ * closures over the CompressionStream instance (func_data[0] = instance,
+ * magic: 0 = write, 1 = close, 2 = abort). argv[0] for write is the chunk;
+ * for abort it is the reason. `this` is ignored so the WritableStream can
+ * invoke them with its own underlying-sink receiver. */
+static JSValue JSRT_CompressionStreamMethod(JSContext* ctx, JSValueConst this_val, int argc,
+                                            JSValueConst* argv, int magic, JSValueConst* func_data) {
+  JSValueConst this_obj = func_data[0];
+  JSRT_CompressionState* st = (JSRT_CompressionState*)JS_GetOpaque(this_obj, JSRT_CompressionStreamClassID);
+  if (!st) {
+    return JS_ThrowTypeError(ctx, "not a CompressionStream instance");
+  }
+
+  if (magic == 0) {
+    // write(chunk)
+    if (argc < 1) {
+      return JS_ThrowTypeError(ctx, "write requires a chunk");
+    }
+    jsrt_str_t view = {0};
+    if (JS_IsException(jsrt_typed_array_data(ctx, argv[0], &view))) {
+      JSRT_CompressionStreamClearException(ctx);
+      return JS_ThrowTypeError(ctx, "chunk must be an ArrayBuffer or typed array");
+    }
+    JSValue readable = JS_GetPropertyStr(ctx, this_obj, "readable");
+    if (JS_IsException(readable)) {
+      return readable;
+    }
+    JSValue controller = JSRT_CompressionGetReadableController(ctx, readable);
+    JS_FreeValue(ctx, readable);
+    if (JS_IsUndefined(controller)) {
+      JS_FreeValue(ctx, controller);
+      return JS_ThrowTypeError(ctx, "readable side not initialized");
+    }
+    int rc = JSRT_CompressionPump(ctx, st, controller, view.start, view.length, false);
+    JS_FreeValue(ctx, controller);
+    if (rc < 0) {
+      return JS_EXCEPTION;
+    }
+    return JS_UNDEFINED;
+  }
+
+  JSValue readable = JS_GetPropertyStr(ctx, this_obj, "readable");
+  if (JS_IsException(readable)) {
+    return readable;
+  }
+  JSValue controller = JSRT_CompressionGetReadableController(ctx, readable);
+  JS_FreeValue(ctx, readable);
+  if (JS_IsUndefined(controller)) {
+    JS_FreeValue(ctx, controller);
+    return JS_ThrowTypeError(ctx, "readable side not initialized");
+  }
+
+  JSValue ret;
+  if (magic == 1) {
+    // close(): drain remaining input, then close the readable side.
+    if (JSRT_CompressionPump(ctx, st, controller, NULL, 0, true) < 0) {
+      JS_FreeValue(ctx, controller);
+      return JS_EXCEPTION;
+    }
+    JSValue ctl_close = JS_GetPropertyStr(ctx, controller, "close");
+    ret = JS_Call(ctx, ctl_close, controller, 0, NULL);
+    JS_FreeValue(ctx, ctl_close);
+  } else {
+    // abort(reason): error the readable side.
+    JSValue ctl_err = JS_GetPropertyStr(ctx, controller, "error");
+    JSValue err_args[1];
+    err_args[0] = argc > 0 ? argv[0] : JS_UNDEFINED;
+    ret = JS_Call(ctx, ctl_err, controller, 1, err_args);
+    JS_FreeValue(ctx, ctl_err);
+  }
+  JS_FreeValue(ctx, controller);
+  return ret;
+}
+
+static void JSRT_CompressionStreamFinalizer(JSRuntime* rt, JSValue val) {
+  JSRT_CompressionState* st = (JSRT_CompressionState*)JS_GetOpaque(val, JSRT_CompressionStreamClassID);
+  if (st) {
+    JSRT_CompressionStateFree(st);
+  }
+}
+
+static JSClassDef JSRT_CompressionStreamClass = {
+    .class_name = "CompressionStream",
+    .finalizer = JSRT_CompressionStreamFinalizer,
+};
+
+/* Constructor shared by CompressionStream (magic 0) and DecompressionStream
+ * (magic 1). Builds the paired readable/writable streams with instance-level
+ * write/close/abort methods that drive the shared z_stream. */
+static JSValue JSRT_CompressionStreamConstructorMagic(JSContext* ctx, JSValueConst new_target, int argc,
+                                                      JSValueConst* argv, int magic) {
+  JSRT_CompressionState* st = calloc(1, sizeof(JSRT_CompressionState));
+  if (!st) {
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  st->is_compress = (magic == 0);
+
+  const char* format = "gzip";
+  char format_buf[16];
+  if (argc > 0 && !JS_IsUndefined(argv[0])) {
+    size_t flen = 0;
+    const char* f = JS_ToCStringLen(ctx, &flen, argv[0]);
+    if (!f || flen >= sizeof(format_buf)) {
+      JS_FreeCString(ctx, f);
+      free(st);
+      return JS_ThrowTypeError(ctx, "unsupported format");
+    }
+    memcpy(format_buf, f, flen);
+    format_buf[flen] = '\0';
+    JS_FreeCString(ctx, f);
+    if (strcmp(format_buf, "gzip") != 0 && strcmp(format_buf, "deflate") != 0 &&
+        strcmp(format_buf, "deflate-raw") != 0) {
+      free(st);
+      return JS_ThrowTypeError(ctx, "unsupported format: expected 'gzip', 'deflate' or 'deflate-raw'");
+    }
+    format = format_buf;
+  }
+
+  if (st->is_compress) {
+    int window_bits = MAX_WBITS | 16;        // gzip
+    if (strcmp(format, "deflate") == 0) {
+      window_bits = MAX_WBITS;               // zlib wrapper
+    } else if (strcmp(format, "deflate-raw") == 0) {
+      window_bits = -MAX_WBITS;              // raw
+    }
+    if (deflateInit2(&st->zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+      free(st);
+      return JS_ThrowTypeError(ctx, "deflateInit2 failed");
+    }
+  } else {
+    int window_bits = MAX_WBITS | 32;        // auto-detect gzip/zlib
+    if (strcmp(format, "deflate-raw") == 0) {
+      window_bits = -MAX_WBITS;              // raw
+    } else if (strcmp(format, "gzip") == 0) {
+      window_bits = MAX_WBITS | 16;
+    }
+    if (inflateInit2(&st->zs, window_bits) != Z_OK) {
+      free(st);
+      return JS_ThrowTypeError(ctx, "inflateInit2 failed");
+    }
+  }
+
+  JSValue obj = JS_NewObjectClass(ctx, JSRT_CompressionStreamClassID);
+  if (JS_IsException(obj)) {
+    JSRT_CompressionStateFree(st);
+    return obj;
+  }
+  JS_SetOpaque(obj, st);
+
+  // Build the paired readable + writable streams.
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue rs_ctor = JS_GetPropertyStr(ctx, global, "ReadableStream");
+  JSValue ws_ctor = JS_GetPropertyStr(ctx, global, "WritableStream");
+  JS_FreeValue(ctx, global);
+  if (!JS_IsFunction(ctx, rs_ctor) || !JS_IsFunction(ctx, ws_ctor)) {
+    JS_FreeValue(ctx, rs_ctor);
+    JS_FreeValue(ctx, ws_ctor);
+    JS_FreeValue(ctx, obj);  // finalizer frees st
+    return JS_ThrowTypeError(ctx, "ReadableStream/WritableStream unavailable");
+  }
+
+  JSValue readable = JS_CallConstructor(ctx, rs_ctor, 0, NULL);
+  JS_FreeValue(ctx, rs_ctor);
+  if (JS_IsException(readable)) {
+    JS_FreeValue(ctx, ws_ctor);
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+  }
+
+  // Instance methods drive the z_stream and the readable controller. The
+  // instance is captured as CFunctionData so the WritableStream can invoke
+  // them with any receiver.
+  JSValueConst mdata[1];
+  mdata[0] = obj;
+  JSValue wfn = JS_NewCFunctionData(ctx, JSRT_CompressionStreamMethod, 1, 0, 1, mdata);
+  JSValue cfn = JS_NewCFunctionData(ctx, JSRT_CompressionStreamMethod, 0, 1, 1, mdata);
+  JSValue afn = JS_NewCFunctionData(ctx, JSRT_CompressionStreamMethod, 1, 2, 1, mdata);
+
+  JSValue sink = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, sink, "write", wfn);
+  JS_SetPropertyStr(ctx, sink, "close", cfn);
+  JS_SetPropertyStr(ctx, sink, "abort", afn);
+  JSValueConst ws_args[1];
+  ws_args[0] = sink;
+  JSValue writable = JS_CallConstructor(ctx, ws_ctor, 1, ws_args);
+  JS_FreeValue(ctx, sink);
+  JS_FreeValue(ctx, ws_ctor);
+  if (JS_IsException(writable)) {
+    JS_FreeValue(ctx, readable);
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+  }
+
+  JS_SetPropertyStr(ctx, obj, "readable", readable);
+  JS_SetPropertyStr(ctx, obj, "writable", writable);
+  return obj;
+}
+
+static JSValue JSRT_CompressionStreamCtor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  return JSRT_CompressionStreamConstructorMagic(ctx, new_target, argc, argv, 0);
+}
+
+static JSValue JSRT_DecompressionStreamCtor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
+  return JSRT_CompressionStreamConstructorMagic(ctx, new_target, argc, argv, 1);
+}
+
+void JSRT_StreamsInitCompressionStream(JSRT_Runtime* rt) {
+  JS_NewClassID(&JSRT_CompressionStreamClassID);
+  JS_NewClass(rt->rt, JSRT_CompressionStreamClassID, &JSRT_CompressionStreamClass);
+
+  JSValue ctor = JS_NewCFunction2(rt->ctx, JSRT_CompressionStreamCtor, "CompressionStream", 1, JS_CFUNC_constructor, 0);
+  JS_SetPropertyStr(rt->ctx, rt->global, "CompressionStream", ctor);
+
+  JSValue dctor = JS_NewCFunction2(rt->ctx, JSRT_DecompressionStreamCtor, "DecompressionStream", 1, JS_CFUNC_constructor, 0);
+  JS_SetPropertyStr(rt->ctx, rt->global, "DecompressionStream", dctor);
+}
+
+void JSRT_StreamsInitDecompressionStream(JSRT_Runtime* rt) {
+  // DecompressionStream shares the class and constructor machinery with
+  // CompressionStream (registered together above); this symbol exists so the
+  // header contract stays explicit for future split-direction refactors.
+}
+
+
 /* ---- ByteLengthQueuingStrategy / CountQueuingStrategy (Web Streams) ---- */
 /* The streams implementation reads `size` and `highWaterMark` from the
  * strategy object; these are the two default strategies Node exposes as
@@ -1894,4 +2232,6 @@ void JSRT_RuntimeSetupStdStreams(JSRT_Runtime* rt) {
   JSValue count_ctor =
       JS_NewCFunction2(ctx, JSRT_CountQueuingStrategyConstructor, "CountQueuingStrategy", 1, JS_CFUNC_constructor, 0);
   JS_SetPropertyStr(ctx, rt->global, "CountQueuingStrategy", count_ctor);
+
+  JSRT_StreamsInitCompressionStream(rt);
 }
