@@ -45,15 +45,50 @@ typedef struct PendingRead {
 // ReadableStreamDefaultController implementation
 typedef struct {
   JSValue stream;
-  JSValue* queue;  // Queue of JSValue chunks (supports Uint8Array, string, etc.)
+  JSValue* queue;        // Ring buffer of JSValue chunks (supports Uint8Array, string, etc.)
   size_t queue_size;
   size_t queue_capacity;
+  size_t queue_head;     // Index of the oldest chunk; dequeue is O(1)
   bool closed;
   bool errored;                     // Whether the controller is in error state
   JSValue error_value;              // The error value (if errored)
   PendingRead* pending_reads_head;  // Linked list of pending read promises
   JSValue current_reader;           // Reference to the current reader (if any)
 } JSRT_ReadableStreamDefaultController;
+
+/* Shared promise helpers: resolve Promise.resolve()/reject() once instead of
+ * doing 3 global lookups (global object + Promise ctor + static method) per
+ * call on the hot read/write paths. Returns a new promise JSValue. */
+static JSValue jsrt_stream_resolved_promise(JSContext* ctx, JSValueConst value) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
+  JSValue resolve = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
+  JSValue promise;
+  if (JS_IsUndefined(value)) {
+    promise = JS_Call(ctx, resolve, promise_ctor, 0, NULL);
+  } else {
+    JSValue args[1] = {JS_DupValue(ctx, value)};
+    promise = JS_Call(ctx, resolve, promise_ctor, 1, args);
+    JS_FreeValue(ctx, args[0]);
+  }
+  JS_FreeValue(ctx, resolve);
+  JS_FreeValue(ctx, promise_ctor);
+  JS_FreeValue(ctx, global);
+  return promise;
+}
+
+static JSValue jsrt_stream_rejected_promise(JSContext* ctx, JSValueConst reason) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue promise_ctor = JS_GetPropertyStr(ctx, global, "Promise");
+  JSValue reject = JS_GetPropertyStr(ctx, promise_ctor, "reject");
+  JSValue args[1] = {JS_DupValue(ctx, reason)};
+  JSValue promise = JS_Call(ctx, reject, promise_ctor, 1, args);
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, reject);
+  JS_FreeValue(ctx, promise_ctor);
+  JS_FreeValue(ctx, global);
+  return promise;
+}
 
 static void JSRT_ReadableStreamDefaultControllerFinalize(JSRuntime* rt, JSValue val) {
   JSRT_ReadableStreamDefaultController* controller = JS_GetOpaque(val, JSRT_ReadableStreamDefaultControllerClassID);
@@ -134,20 +169,32 @@ static JSValue JSRT_ReadableStreamDefaultControllerEnqueue(JSContext* ctx, JSVal
       JS_FreeValue(ctx, result);
       free(pending);
     } else {
-      // No pending reads, add chunk to queue
-      // Expand queue if needed
+      // No pending reads, add chunk to queue (ring buffer)
+      // Expand the buffer if needed
       if (controller->queue_size >= controller->queue_capacity) {
         size_t new_capacity = controller->queue_capacity * 2 + 1;
         JSValue* new_queue = realloc(controller->queue, new_capacity * sizeof(JSValue));
         if (new_queue) {
+          // Unwrap the ring into linear order at the front of the new buffer
+          // so head returns to 0.
+          if (controller->queue_capacity > 0 && controller->queue_head != 0) {
+            for (size_t i = 0; i < controller->queue_size; i++) {
+              size_t src = (controller->queue_head + i) % controller->queue_capacity;
+              if (i != src) {
+                new_queue[i] = new_queue[src];
+              }
+            }
+          }
           controller->queue = new_queue;
           controller->queue_capacity = new_capacity;
+          controller->queue_head = 0;
         }
       }
 
       // Add chunk to queue (dup the value to keep a reference)
       if (controller->queue_size < controller->queue_capacity) {
-        controller->queue[controller->queue_size] = JS_DupValue(ctx, argv[0]);
+        size_t tail = (controller->queue_head + controller->queue_size) % controller->queue_capacity;
+        controller->queue[tail] = JS_DupValue(ctx, argv[0]);
         controller->queue_size++;
       }
     }
@@ -319,6 +366,7 @@ static JSValue JSRT_ReadableStreamConstructor(JSContext* ctx, JSValueConst new_t
   controller_data->queue = NULL;
   controller_data->queue_size = 0;
   controller_data->queue_capacity = 0;
+  controller_data->queue_head = 0;
   controller_data->closed = false;
   controller_data->errored = false;
   controller_data->error_value = JS_UNDEFINED;
@@ -512,12 +560,7 @@ static JSValue JSRT_ReadableStreamCancel(JSContext* ctx, JSValueConst this_val, 
   }
 
   // Return a resolved promise with the reason
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, &reason);
-  JS_FreeValue(ctx, resolve_method);
-  JS_FreeValue(ctx, promise_ctor);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, reason);
 }
 
 // ReadableStreamDefaultReader implementation (definition moved to top of file)
@@ -634,22 +677,13 @@ static JSValue JSRT_ReadableStreamDefaultReaderGetClosed(JSContext* ctx, JSValue
       return promise;
     } else if (controller->errored) {
       // Stream is already errored, create a rejected promise
-      JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-      JSValue reject_method = JS_GetPropertyStr(ctx, promise_ctor, "reject");
-      JSValue promise = JS_Call(ctx, reject_method, promise_ctor, 1, &controller->error_value);
-      JS_FreeValue(ctx, reject_method);
-      JS_FreeValue(ctx, promise_ctor);
+      JSValue promise = jsrt_stream_rejected_promise(ctx, controller->error_value);
       reader->closed_promise = JS_DupValue(ctx, promise);
       reader->closed_promise_pending = false;
       return promise;
     } else if (controller->closed) {
       // Stream is already closed, create a resolved promise
-      JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-      JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-      JSValue undefined_val = JS_UNDEFINED;
-      JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, &undefined_val);
-      JS_FreeValue(ctx, resolve_method);
-      JS_FreeValue(ctx, promise_ctor);
+      JSValue promise = jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
       reader->closed_promise = JS_DupValue(ctx, promise);
       reader->closed_promise_pending = false;
       return promise;
@@ -723,39 +757,24 @@ static JSValue JSRT_ReadableStreamDefaultReaderRead(JSContext* ctx, JSValueConst
   // Check if the stream is errored first
   if (controller->errored) {
     // Return a rejected promise with the error
-    JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-    JSValue reject_method = JS_GetPropertyStr(ctx, promise_ctor, "reject");
-    JSValue reject_args[] = {controller->error_value};
-    JSValue promise = JS_Call(ctx, reject_method, promise_ctor, 1, reject_args);
-    JS_FreeValue(ctx, promise_ctor);
-    JS_FreeValue(ctx, reject_method);
-    return promise;
+    return jsrt_stream_rejected_promise(ctx, controller->error_value);
   }
 
   // Check if there are chunks in the queue
   if (controller->queue_size > 0) {
-    // Return the first chunk from the queue
-    JSValue chunk = controller->queue[0];
+    // Return the oldest chunk (O(1) ring-buffer dequeue)
+    JSValue chunk = controller->queue[controller->queue_head];
     JSValue result = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, result, "value", chunk);  // transfer ownership
     JS_SetPropertyStr(ctx, result, "done", JS_NewBool(ctx, false));
 
-    // Remove the chunk from queue (shift)
-    for (size_t i = 1; i < controller->queue_size; i++) {
-      controller->queue[i - 1] = controller->queue[i];
-    }
+    // Advance the head; no element shifting needed
+    controller->queue_head = (controller->queue_head + 1) % controller->queue_capacity;
     controller->queue_size--;
 
     // Return a resolved promise with the result
-    JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-    JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-    JSValue resolve_args[] = {result};
-    JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, resolve_args);
-
-    JS_FreeValue(ctx, promise_ctor);
-    JS_FreeValue(ctx, resolve_method);
+    JSValue promise = jsrt_stream_resolved_promise(ctx, result);
     JS_FreeValue(ctx, result);
-
     return promise;
   } else if (controller->closed) {
     // Stream is closed and no more chunks
@@ -764,15 +783,8 @@ static JSValue JSRT_ReadableStreamDefaultReaderRead(JSContext* ctx, JSValueConst
     JS_SetPropertyStr(ctx, result, "done", JS_NewBool(ctx, true));
 
     // Return a resolved promise with the result
-    JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-    JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-    JSValue resolve_args[] = {result};
-    JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, resolve_args);
-
-    JS_FreeValue(ctx, promise_ctor);
-    JS_FreeValue(ctx, resolve_method);
+    JSValue promise = jsrt_stream_resolved_promise(ctx, result);
     JS_FreeValue(ctx, result);
-
     return promise;
   } else {
     // Stream is still open but no chunks yet - create a pending promise
@@ -887,15 +899,7 @@ static JSValue JSRT_ReadableStreamDefaultReaderCancel(JSContext* ctx, JSValueCon
   }
 
   // Return a resolved promise
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue resolve_args[] = {undefined_val};
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, resolve_args);
-
-  JS_FreeValue(ctx, promise_ctor);
-  JS_FreeValue(ctx, resolve_method);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 static JSValue JSRT_ReadableStreamDefaultReaderReleaseLock(JSContext* ctx, JSValueConst this_val, int argc,
@@ -1246,13 +1250,7 @@ static JSValue JSRT_WritableStreamAbort(JSContext* ctx, JSValueConst this_val, i
   }
 
   // Return a resolved promise
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, &undefined_val);
-  JS_FreeValue(ctx, resolve_method);
-  JS_FreeValue(ctx, promise_ctor);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 static JSValue JSRT_WritableStreamClose(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -1271,13 +1269,7 @@ static JSValue JSRT_WritableStreamClose(JSContext* ctx, JSValueConst this_val, i
   }
 
   // Return a resolved promise
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, &undefined_val);
-  JS_FreeValue(ctx, resolve_method);
-  JS_FreeValue(ctx, promise_ctor);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 // WritableStreamDefaultWriter implementation
@@ -1396,30 +1388,16 @@ static JSValue JSRT_WritableStreamDefaultWriterGetClosed(JSContext* ctx, JSValue
         JS_GetOpaque(stream->controller, JSRT_WritableStreamDefaultControllerClassID);
     if (controller && controller->errored) {
       // Return a rejected promise with the stored error
-      JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-      JSValue reject_method = JS_GetPropertyStr(ctx, promise_ctor, "reject");
       JSValue error_val = JS_IsUndefined(controller->error_value) ? JS_NewString(ctx, "Stream errored")
                                                                   : JS_DupValue(ctx, controller->error_value);
-      JSValue reject_args[] = {error_val};
-      JSValue promise = JS_Call(ctx, reject_method, promise_ctor, 1, reject_args);
-
-      JS_FreeValue(ctx, promise_ctor);
-      JS_FreeValue(ctx, reject_method);
+      JSValue promise = jsrt_stream_rejected_promise(ctx, error_val);
       JS_FreeValue(ctx, error_val);
       return promise;
     }
   }
 
   // Return a resolved promise for now (simplified implementation)
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue resolve_args[] = {undefined_val};
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, resolve_args);
-
-  JS_FreeValue(ctx, promise_ctor);
-  JS_FreeValue(ctx, resolve_method);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 static JSValue JSRT_WritableStreamDefaultWriterClose(JSContext* ctx, JSValueConst this_val, int argc,
@@ -1464,13 +1442,7 @@ static JSValue JSRT_WritableStreamDefaultWriterClose(JSContext* ctx, JSValueCons
   }
 
   // Return resolved promise
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, &undefined_val);
-  JS_FreeValue(ctx, resolve_method);
-  JS_FreeValue(ctx, promise_ctor);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 static JSValue JSRT_WritableStreamDefaultWriterAbort(JSContext* ctx, JSValueConst this_val, int argc,
@@ -1510,12 +1482,7 @@ static JSValue JSRT_WritableStreamDefaultWriterAbort(JSContext* ctx, JSValueCons
   }
 
   // Return resolved promise with reason
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, &reason);
-  JS_FreeValue(ctx, resolve_method);
-  JS_FreeValue(ctx, promise_ctor);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, reason);
 }
 
 static JSValue JSRT_WritableStreamDefaultWriterGetReady(JSContext* ctx, JSValueConst this_val, int argc,
@@ -1526,15 +1493,7 @@ static JSValue JSRT_WritableStreamDefaultWriterGetReady(JSContext* ctx, JSValueC
   }
 
   // Return a resolved promise (simplified implementation)
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue resolve_args[] = {undefined_val};
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, resolve_args);
-
-  JS_FreeValue(ctx, promise_ctor);
-  JS_FreeValue(ctx, resolve_method);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 static JSValue JSRT_WritableStreamDefaultWriterWrite(JSContext* ctx, JSValueConst this_val, int argc,
@@ -1569,15 +1528,7 @@ static JSValue JSRT_WritableStreamDefaultWriterWrite(JSContext* ctx, JSValueCons
   }
 
   // Return a resolved promise (simplified implementation)
-  JSValue promise_ctor = JS_GetPropertyStr(ctx, JS_GetGlobalObject(ctx), "Promise");
-  JSValue resolve_method = JS_GetPropertyStr(ctx, promise_ctor, "resolve");
-  JSValue undefined_val = JS_UNDEFINED;
-  JSValue resolve_args[] = {undefined_val};
-  JSValue promise = JS_Call(ctx, resolve_method, promise_ctor, 1, resolve_args);
-
-  JS_FreeValue(ctx, promise_ctor);
-  JS_FreeValue(ctx, resolve_method);
-  return promise;
+  return jsrt_stream_resolved_promise(ctx, JS_UNDEFINED);
 }
 
 static JSValue JSRT_WritableStreamDefaultWriterReleaseLock(JSContext* ctx, JSValueConst this_val, int argc,
