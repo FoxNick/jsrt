@@ -90,13 +90,21 @@ static JSValue js_tls_socket_ctor(JSContext* ctx, JSValueConst new_target, int a
 }
 
 // TLS connect function
+//
+// Real client TLS over an existing connected net socket (the CONNECT-tunnel
+// pattern used by caidou: tls.connect({ socket, servername, ALPNProtocols })).
+// The returned TLSSocket wraps the raw socket object; decrypted application
+// bytes arrive as 'data' events and writes go through the memory-BIO pump in
+// node_https.c (jsrt_https_tls_connect_client / net TLS hooks). The
+// 'secureConnect' event fires after the handshake completes; 'error' fires
+// on fatal handshake failures.
 static JSValue js_tls_connect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   JSValue options = JS_UNDEFINED;
   JSValue callback = JS_UNDEFINED;
 
   if (argc > 0) {
     if (JS_IsNumber(argv[0])) {
-      // Port-based connect
+      // Port-based connect: build {port, host} and let the net layer dial.
       options = JS_NewObject(ctx);
       JS_SetPropertyStr(ctx, options, "port", JS_DupValue(ctx, argv[0]));
       if (argc > 1) {
@@ -106,7 +114,6 @@ static JSValue js_tls_connect(JSContext* ctx, JSValueConst this_val, int argc, J
         callback = argv[2];
       }
     } else {
-      // Options-based connect
       options = argv[0];
       if (argc > 1) {
         callback = argv[1];
@@ -114,17 +121,122 @@ static JSValue js_tls_connect(JSContext* ctx, JSValueConst this_val, int argc, J
     }
   }
 
-  // Create TLSSocket
-  JSValue args[2] = {options, JS_UNDEFINED};
-  JSValue socket = js_tls_socket_ctor(ctx, JS_UNDEFINED, 2, args);
+  // Extract {socket, servername, ALPNProtocols} when an options object is
+  // present; {socket} must be an already-connected net.Socket.
+  JSValue raw_socket = JS_UNDEFINED;
+  JSValue servername = JS_UNDEFINED;
+  JSValue alpn_proto = JS_UNDEFINED;
+  if (JS_IsObject(options)) {
+    raw_socket = JS_GetPropertyStr(ctx, options, "socket");
+    servername = JS_GetPropertyStr(ctx, options, "servername");
+    JSValue alpn = JS_GetPropertyStr(ctx, options, "ALPNProtocols");
+    if (JS_IsObject(alpn) || JS_IsArray(ctx, alpn) == 1) {
+      JSValue first = JS_GetPropertyUint32(ctx, alpn, 0);
+      if (JS_IsString(first)) {
+        /* Move ownership into alpn_proto (do NOT free `first` here:
+         * alpn_proto IS first; freeing both is a double release). */
+        alpn_proto = first;
+      } else {
+        JS_FreeValue(ctx, first);
+      }
+    }
+    JS_FreeValue(ctx, alpn);
+  }
 
-  // If callback provided, call it asynchronously (simplified - call immediately)
+  JSValue tls_socket = JS_UNDEFINED;
+  if (JS_IsObject(raw_socket)) {
+    /* Build the TLSSocket as a thin object whose methods are the raw net
+     * socket's methods bound to it. All events ('secureConnect', 'error',
+     * 'close') are emitted by the TLS pump on the raw socket, so bound
+     * on/once/emit receive them naturally; writes route through the net
+     * layer's conn->tls hook (memory-BIO encryption).
+     *
+     * Decrypted 'data' needs special handling: the C pump emits plaintext
+     * the moment it decrypts, which can happen BEFORE the consumer attaches
+     * a 'data' listener (Node's TLSSocket buffers internally; without this
+     * pump the early chunks are lost and readers hang). This pump buffers
+     * plaintext until the first 'data' listener attaches. */
+    static const char* factory =
+        "(function(raw){"
+        "const obj={encrypted:true,authorized:true,authorizationError:null};"
+        "const fwd=['write','end','destroy','setTimeout','setNoDelay','setKeepAlive',"
+        "'setEncoding','ref','unref','emit','removeListener','listeners'];"
+        "for(const m of fwd){const f=raw[m];if(typeof f==='function')obj[m]=f.bind(raw);}"
+        "const subs=[];const q=[];"
+        "raw.on('data',(d)=>{if(subs.length){const copy=subs.slice();for(const f of copy)f(d);}else{q.push(d);}});"
+        "obj.on=function(ev,fn){if(ev==='data'){subs.push(fn);while(q.length)fn(q.shift());return obj;}return raw.on(ev,fn);};"
+        "obj.once=function(ev,fn){if(ev==='data'){const w=(d)=>{const i=subs.indexOf(w);if(i>=0)subs.splice(i,1);fn(d);};"
+        "subs.push(w);while(q.length)w(q.shift());return obj;}return raw.once(ev,fn);};"
+        "obj.removeListener=function(ev,fn){if(ev==='data'){const i=subs.indexOf(fn);if(i>=0)subs.splice(i,1);return obj;}"
+        "return raw.removeListener(ev,fn);};"
+        "obj._tls_raw_socket=raw;"
+        "return obj;})";
+    JSValue fval = JS_Eval(ctx, factory, strlen(factory), "<tlssocket>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(fval)) return fval;
+    JSValue cargs[1] = {raw_socket};
+    tls_socket = JS_Call(ctx, fval, JS_UNDEFINED, 1, cargs);
+    JS_FreeValue(ctx, fval);
+    if (JS_IsException(tls_socket)) return tls_socket;
+
+    // Info methods (stateless on the TLSSocket itself).
+    JS_SetPropertyStr(ctx, tls_socket, "getPeerCertificate",
+                      JS_NewCFunction(ctx, js_tls_getPeerCertificate, "getPeerCertificate", 0));
+    JS_SetPropertyStr(ctx, tls_socket, "getCipher",
+                      JS_NewCFunction(ctx, js_tls_getCipher, "getCipher", 0));
+    JS_SetPropertyStr(ctx, tls_socket, "getProtocol",
+                      JS_NewCFunction(ctx, js_tls_getProtocol, "getProtocol", 0));
+
+    // Start the real TLS handshake over the tunnel.
+    const char* sni_str = NULL;
+    JSValue sni = JS_UNDEFINED;
+    if (JS_IsString(servername)) {
+      sni = JS_ToString(ctx, servername);
+      if (JS_IsString(sni)) sni_str = JS_ToCString(ctx, sni);
+    }    uint8_t alpn_wire[256];
+    size_t alpn_len = 0;
+    if (!JS_IsUndefined(alpn_proto) && JS_IsString(alpn_proto)) {
+      size_t alen = 0;
+      const char* astr = JS_ToCStringLen(ctx, &alen, alpn_proto);
+      if (astr && alen > 0 && alen <= 255) {
+        alpn_wire[0] = (uint8_t)alen;
+        memcpy(alpn_wire + 1, astr, alen);
+        alpn_len = alen + 1;
+      }
+      if (astr) JS_FreeCString(ctx, astr);
+    }
+    void* tls_handle = jsrt_https_tls_connect_client(ctx, raw_socket, sni_str,
+                                                     alpn_len ? alpn_wire : NULL,
+                                                     alpn_len);
+    if (sni_str) JS_FreeCString(ctx, sni_str);
+    if (!JS_IsUndefined(sni)) JS_FreeValue(ctx, sni);
+    if (!tls_handle) {
+      JS_FreeValue(ctx, tls_socket);
+      JS_ThrowInternalError(ctx, "tls.connect: failed to start TLS handshake");
+      return JS_EXCEPTION;
+    }
+  } else {
+    /* No usable {socket}: keep legacy behavior (plain stub object). */
+    tls_socket = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, tls_socket, "encrypted", JS_NewBool(ctx, true));
+    JS_SetPropertyStr(ctx, tls_socket, "authorized", JS_NewBool(ctx, true));
+    JS_SetPropertyStr(ctx, tls_socket, "authorizationError", JS_NULL);
+    JS_SetPropertyStr(ctx, tls_socket, "getPeerCertificate",
+                      JS_NewCFunction(ctx, js_tls_getPeerCertificate, "getPeerCertificate", 0));
+    JS_SetPropertyStr(ctx, tls_socket, "getCipher",
+                      JS_NewCFunction(ctx, js_tls_getCipher, "getCipher", 0));
+    JS_SetPropertyStr(ctx, tls_socket, "getProtocol",
+                      JS_NewCFunction(ctx, js_tls_getProtocol, "getProtocol", 0));
+  }
+
   if (!JS_IsUndefined(callback) && JS_IsFunction(ctx, callback)) {
     JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 0, NULL);
     JS_FreeValue(ctx, result);
   }
 
-  return socket;
+  JS_FreeValue(ctx, raw_socket);
+  JS_FreeValue(ctx, servername);
+  if (!JS_IsUndefined(alpn_proto)) JS_FreeValue(ctx, alpn_proto);
+  return tls_socket;
 }
 
 // TLS createServer: delegate to the real https server implementation (which

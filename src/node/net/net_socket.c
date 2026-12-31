@@ -82,18 +82,50 @@ JSValue js_socket_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     return JS_ThrowTypeError(ctx, "Socket is destroyed");
   }
 
-  if (argc < 2) {
+  /* Node.js accepts both net.connect(options[, callback]) and
+   * net.connect(port[, host][, callback]); normalize to (port, host) here.
+   * Required by proxy tunnel code that calls net.connect({host, port}) —
+   * caidou's CONNECT tunnel to the local sing-box mixed port uses exactly
+   * this form and previously threw "connect requires port and host". */
+  int connect_argc = argc;
+  JSValueConst* connect_argv = argv;
+  JSValueConst norm_args[2];
+  if (argc >= 1 && JS_IsObject(argv[0])) {
+    JSValue jport = JS_GetPropertyStr(ctx, argv[0], "port");
+    JSValue jhost = JS_GetPropertyStr(ctx, argv[0], "host");
+    /* Host defaults to localhost in Node; an absent/invalid port is an error. */
+    if (JS_IsNumber(jport)) {
+      norm_args[0] = JS_DupValue(ctx, jport);
+      norm_args[1] = JS_IsString(jhost) ? JS_DupValue(ctx, jhost)
+                                         : JS_NewString(ctx, "127.0.0.1");
+      connect_argc = 2;
+      connect_argv = norm_args;
+    }
+    JS_FreeValue(ctx, jport);
+    JS_FreeValue(ctx, jhost);
+    if (connect_argv != norm_args) {
+      /* options without a numeric port: fall through to the original error */
+      JS_ThrowTypeError(ctx, "connect options object requires a numeric port");
+      return JS_EXCEPTION;
+    }
+  }
+
+  if (connect_argc < 2) {
     return JS_ThrowTypeError(ctx, "connect requires port and host");
   }
 
   int port = 0;
-  JS_ToInt32(ctx, &port, argv[0]);
+  JS_ToInt32(ctx, &port, connect_argv[0]);
   if (port < 0 || port > 65535) {
     return JS_ThrowRangeError(ctx, "Port must be between 0 and 65535");
   }
 
-  const char* host = JS_ToCString(ctx, argv[1]);
+  const char* host = JS_ToCString(ctx, connect_argv[1]);
   if (!host) {
+    if (connect_argv == norm_args) {
+      JS_FreeValue(ctx, norm_args[0]);
+      JS_FreeValue(ctx, norm_args[1]);
+    }
     return JS_EXCEPTION;
   }
 
@@ -106,6 +138,11 @@ JSValue js_socket_connect(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     return JS_ThrowOutOfMemory(ctx);
   }
   JS_FreeCString(ctx, host);
+
+  if (connect_argv == norm_args) {
+    JS_FreeValue(ctx, norm_args[0]);
+    JS_FreeValue(ctx, norm_args[1]);
+  }
 
   // Map common host aliases to concrete addresses for immediate resolution
   const char* connect_host = conn->host;

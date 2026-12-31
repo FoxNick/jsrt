@@ -384,6 +384,8 @@ static JSValue js_https_request_on(JSContext* ctx, JSValueConst this_val, int ar
  * bytes, OpenSSL does the crypto. This keeps TLS out of the net layer's
  * event loop internals while providing a real TLS handshake and encryption.
  * ======================================================================== */
+static void https_install_tls_hooks(void);
+
 typedef struct TLSConn {
   JSContext* ctx;
   JSNetConnection* conn;      /* net connection (for uv_write / socket_obj) */
@@ -391,6 +393,8 @@ typedef struct TLSConn {
   void* rbio;                 /* BIO* inbound ciphertext */
   void* wbio;                 /* BIO* outbound ciphertext */
   bool handshake_done;
+  bool client_mode;           /* SSL_set_connect_state: client handshake */
+  JSValue host_name;          /* owned string: SNI / 'secureConnect' arg */
 } TLSConn;
 
 /* Pending ciphertext write: free buffer + uv_write request on completion. */
@@ -471,10 +475,62 @@ static int https_tls_on_ciphertext(void* handle, const char* data, size_t len) {
 
   /* Drive handshake if not complete. */
   if (!tc->handshake_done) {
-    int r = ssl_funcs.SSL_accept(tc->ssl);
+    /* Client mode: SSL_connect drives the handshake; the first call also
+     * queues the ClientHello in the wbio. Server mode uses SSL_accept. */
+    int r = tc->client_mode ? ssl_funcs.SSL_connect(tc->ssl)
+                            : ssl_funcs.SSL_accept(tc->ssl);
     tls_flush_wbio(tc);
-    if (r == 1) tc->handshake_done = true;
-    else return 0;  /* WANT_READ: need more client data */
+    if (r == 1) {
+      tc->handshake_done = true;
+      conn_set_tls_ready:
+      if (tc->conn) tc->conn->tls_ready = true;
+      if (tc->client_mode && tc->conn && tc->conn->ctx) {
+        /* Emit 'secureConnect' exactly like Node's TLSSocket once the
+         * client handshake completes (JS awaits this event before using
+         * the socket). */
+        JSContext* jctx = tc->conn->ctx;
+        JSValue emit = JS_GetPropertyStr(jctx, tc->conn->socket_obj, "emit");
+        if (JS_IsFunction(jctx, emit)) {
+          JSValue argv2[2] = {JS_NewString(jctx, "secureConnect"),
+                              JS_DupValue(jctx, tc->host_name)};
+          JSValue ret = JS_Call(jctx, emit, tc->conn->socket_obj, 2, argv2);
+          JS_FreeValue(jctx, ret);
+          JS_FreeValue(jctx, argv2[0]);
+          JS_FreeValue(jctx, argv2[1]);
+        }
+        JS_FreeValue(jctx, emit);
+      }
+    } else {
+      /* WANT_READ/WANT_WRITE: keep waiting for more tunnel bytes. Any other
+       * SSL error (alert, certificate rejection, protocol mismatch) is fatal:
+       * emit 'error' so callers awaiting 'secureConnect' do not hang. */
+      int serr = ssl_funcs.SSL_get_error ? (int)ssl_funcs.SSL_get_error(tc->ssl, r) : -1;
+      if (serr != 2 /*SSL_ERROR_WANT_READ*/ && serr != 3 /*SSL_ERROR_WANT_WRITE*/ &&
+          tc->conn && tc->conn->ctx) {
+        JSContext* jctx = tc->conn->ctx;
+        JSValue emit = JS_GetPropertyStr(jctx, tc->conn->socket_obj, "emit");
+        if (JS_IsFunction(jctx, emit)) {
+          /* Build new Error("TLS handshake failed") via the global
+           * constructor so instanceof/stack behave like a normal JS error. */
+          JSValue g = JS_GetGlobalObject(jctx);
+          JSValue ector = JS_GetPropertyStr(jctx, g, "Error");
+          JSValue eargs[1] = {JS_NewString(jctx, "TLS handshake failed")};
+          JSValue err = JS_IsConstructor(jctx, ector)
+                            ? JS_CallConstructor(jctx, ector, 1, eargs)
+                            : JS_DupValue(jctx, eargs[0]);
+          JS_FreeValue(jctx, eargs[0]);
+          JS_FreeValue(jctx, ector);
+          JS_FreeValue(jctx, g);
+          JSValue argv2[2] = {JS_NewString(jctx, "error"), err};
+          JSValue ret = JS_Call(jctx, emit, tc->conn->socket_obj, 2, argv2);
+          JS_FreeValue(jctx, ret);
+          JS_FreeValue(jctx, argv2[0]);
+        }
+        JS_FreeValue(jctx, emit);
+        return -1;
+      }
+      return 0;
+    }
   }
 
   /* Decrypt all available plaintext records. */
@@ -518,7 +574,98 @@ static void https_tls_free(void* handle) {
   TLSConn* tc = (TLSConn*)handle;
   if (!tc) return;
   if (tc->ssl) ssl_funcs.SSL_free(tc->ssl);  /* also frees the BIOs */
+  if (tc->ctx && !JS_IsUndefined(tc->host_name)) {
+    JS_FreeValue(tc->ctx, tc->host_name);
+    tc->host_name = JS_UNDEFINED;
+  }
   js_free(tc->ctx, tc);
+}
+
+/* Create a client-mode TLSConn over an already-connected net socket (the
+ * CONNECT tunnel case): SSL_set_connect_state + SNI, first handshake output
+ * flushed to the raw socket. Returns the opaque TLS handle or NULL.
+ * alpn_wire is the prebuilt ALPN wire list ([len]name...), may be NULL. */
+void* jsrt_https_tls_connect_client(JSContext* ctx, JSValue js_socket,
+                                    const char* servername,
+                                    const uint8_t* alpn_wire,
+                                    size_t alpn_len) {
+  /* The net-layer TLS hooks are installed lazily by createServer; a pure
+   * client (tls.connect over a CONNECT tunnel) never triggers that path, so
+   * make sure they are present before wiring conn->tls. */
+  https_install_tls_hooks();
+  if (!load_ssl_functions()) return NULL;
+  if (!ssl_funcs.TLS_client_method || !ssl_funcs.SSL_new || !ssl_funcs.SSL_set_bio) return NULL;
+
+  JSNetConnection* conn = JS_GetOpaque(js_socket, js_socket_class_id);
+  if (!conn) return NULL;
+
+  TLSConn* tc = (TLSConn*)js_malloc(ctx, sizeof(TLSConn));
+  if (!tc) return NULL;
+  memset(tc, 0, sizeof(*tc));
+  tc->ctx = ctx;
+  tc->conn = conn;
+  tc->client_mode = true;
+  tc->host_name = JS_UNDEFINED;
+  if (servername) {
+    tc->host_name = JS_NewString(ctx, servername);
+    if (JS_IsException(tc->host_name)) {
+      tc->host_name = JS_UNDEFINED;
+      https_tls_free(tc);
+      return NULL;
+    }
+  }
+
+  void* method = ssl_funcs.TLS_client_method();
+  if (!method) {
+    https_tls_free(tc);
+    return NULL;
+  }
+  void* ssl_ctx = ssl_funcs.SSL_CTX_new(method);
+  if (!ssl_ctx) {
+    https_tls_free(tc);
+    return NULL;
+  }
+  if (ssl_funcs.SSL_CTX_set_verify) {
+    /* Client tunnels verify at the app layer today; keep handshake permissive
+     * to match the existing fetch behavior until tls options are wired. */
+    ssl_funcs.SSL_CTX_set_verify(ssl_ctx, 0, NULL);
+  }
+  tc->ssl = ssl_funcs.SSL_new(ssl_ctx);
+  ssl_funcs.SSL_CTX_free(ssl_ctx); /* SSL_new() retained its own reference */
+  if (!tc->ssl) {
+    https_tls_free(tc);
+    return NULL;
+  }
+  tc->rbio = ssl_funcs.BIO_new(ssl_funcs.BIO_s_mem());
+  tc->wbio = ssl_funcs.BIO_new(ssl_funcs.BIO_s_mem());
+  if (!tc->rbio || !tc->wbio) {
+    https_tls_free(tc);
+    return NULL;
+  }
+  ssl_funcs.SSL_set_bio(tc->ssl, tc->rbio, tc->wbio);
+  SSL_set_connect_state((SSL*)tc->ssl);
+  if (servername) {
+    /* Direct OpenSSL call (node_https.c includes <openssl/ssl.h>); sets SNI
+     * for the ClientHello. */
+    SSL_set_tlsext_host_name((SSL*)tc->ssl, servername);
+  }
+  /* ALPN: prebuilt wire format ([len]name[len]name...). */
+  if (alpn_wire && alpn_len > 0 && alpn_len <= 255) {
+    SSL_set_alpn_protos((SSL*)tc->ssl, alpn_wire, (unsigned int)alpn_len);
+  }
+  /* Kick off the handshake: ClientHello lands in wbio; flush it to the
+   * tunnel socket. The rest of the handshake runs in tls_on_ciphertext. */
+  {
+    int hr = ssl_funcs.SSL_connect(tc->ssl);
+    tls_flush_wbio(tc);
+    (void)hr; /* WANT_READ expected; handshake continues on ciphertext */
+  }
+  /* Install the TLS handle on the net connection: the read path routes
+   * incoming tunnel ciphertext through tls_on_ciphertext only when
+   * conn->tls is set (mirrors the server accept path). */
+  conn->tls = tc;
+  conn->tls_ready = false;
+  return tc;
 }
 
 static void https_tls_free_ctx(void* ssl_ctx) {
