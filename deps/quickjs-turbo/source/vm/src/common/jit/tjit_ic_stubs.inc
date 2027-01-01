@@ -4826,8 +4826,10 @@ static __maybe_unused int tjit_asm_put_el_fast(JSContext *ctx, JSValue *sp)
                             hit_mtc = 1;
                         }
                     }
-                    if (!new_sh)
-                        new_sh = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E);
+                    /* On a unique-key dictionary build, find_hashed_shape_prop()
+                     * is a guaranteed miss and add_property() would repeat the
+                     * same O(1) probe. Skip the duplicate probe here and let
+                     * add_property() handle the transition once. */
                     if (likely(new_sh && new_sh->prop_count == sh->prop_count + 1)) {
                         int alloc_ok = 1;
                         if (new_sh->prop_size != sh->prop_size) {
