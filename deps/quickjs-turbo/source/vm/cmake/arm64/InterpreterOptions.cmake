@@ -1,9 +1,6 @@
-# Linux AArch64 (glibc, musl and bionic/Android) native backend options.
+# Linux AArch64 (glibc and musl) native backend options.
 # AUTO falls back safely to PORTABLE on unsupported toolchains or sanitizers;
 # explicit LINUX_AARCH64 fails fast.
-# The AAPCS64 value layout is ABI-identical across glibc, musl and bionic, so an
-# Android NDK Clang target (presented as a Linux cross triple) is admitted under
-# the same reviewed foundation; see docs/architecture/arm64/ANDROID-AARCH64.md.
 set(frame_unavailable "")
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _qjs_arm64_build_type_upper)
 set(_qjs_arm64_active_c_flags "${CMAKE_C_FLAGS}")
@@ -15,20 +12,13 @@ get_directory_property(_qjs_arm64_dir_defs COMPILE_DEFINITIONS)
 set(_qjs_arm64_all_flags
     "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_DEBUG} ${CMAKE_C_FLAGS_RELEASE} ${CMAKE_C_FLAGS_RELWITHDEBINFO} ${CMAKE_C_FLAGS_MINSIZEREL} ${CMAKE_EXE_LINKER_FLAGS}"
 )
-set(_qjs_arm64_compiler_ok FALSE)
-if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND NOT CMAKE_C_COMPILER_VERSION VERSION_LESS 13)
-    set(_qjs_arm64_compiler_ok TRUE)
-elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_C_COMPILER_VERSION VERSION_LESS 16)
-    # NDK r26+ ships Clang 16+; the target must still pass the __aarch64__/__linux__
-    # probe below, so an arbitrary host Clang cannot slip through.
-    set(_qjs_arm64_compiler_ok TRUE)
-endif()
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
    OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
-   OR NOT _qjs_arm64_compiler_ok
+   OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU"
+   OR CMAKE_C_COMPILER_VERSION VERSION_LESS 12
    OR (NOT QJS_USE_PREGEN_ASM AND NOT CMAKE_GENERATOR STREQUAL "Ninja")
    OR CMAKE_VERSION VERSION_LESS 3.20)
-    set(frame_unavailable "LINUX_AARCH64 requires Linux LP64 (glibc/musl/bionic), GCC 13+ or Clang 16+, CMake 3.20+ and Ninja")
+    set(frame_unavailable "LINUX_AARCH64 requires Linux LP64, GCC 13+, CMake 3.20+ and Ninja")
 elseif(_qjs_arm64_active_c_flags MATCHES "(^|[ \t])-D(DUMP_LEAKS|ENABLE_DUMPS)(=|[ \t]|$)"
        OR "${_qjs_arm64_dir_defs}" MATCHES "(^|;)(DUMP_LEAKS|ENABLE_DUMPS)(=|;|$)")
     set(frame_unavailable
@@ -68,7 +58,7 @@ foreach(required REGISTER_ABI INTERNAL_ENTRY)
         )
     endif()
 endforeach()
-foreach(unsupported TAIL_ENTRY INLINE_WINDOW ITERATOR_LITERAL LEAF_ENTRY)
+foreach(unsupported TAIL_ENTRY INLINE_WINDOW ITERATOR_LITERAL)
     if(QJS_INTERP_FRAME_${unsupported})
         set(frame_unavailable
             "LINUX_AARCH64 has not implemented ${unsupported}; omit this option for the experimental tier"
@@ -160,7 +150,7 @@ else()
 endif()
 set(QJS_INTERP_FRAME_REGISTER_ABI ${QJS_ENABLE_INTERP_FRAME})
 set(QJS_INTERP_FRAME_INTERNAL_ENTRY ${QJS_ENABLE_INTERP_FRAME})
-foreach(feature TAIL_ENTRY INLINE_WINDOW ITERATOR_LITERAL LEAF_ENTRY)
+foreach(feature TAIL_ENTRY INLINE_WINDOW ITERATOR_LITERAL)
     set(QJS_INTERP_FRAME_${feature} OFF)
 endforeach()
 include("${CMAKE_CURRENT_LIST_DIR}/FeatureOptions.cmake")
