@@ -1437,6 +1437,18 @@ if(QJS_DEBUGGER)
                              PROPERTIES TIMEOUT 180)
     endif()
 endif()
+if(QJS_BUILD_CLI
+   AND Python3_EXECUTABLE
+   AND NOT EMSCRIPTEN
+   AND (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR))
+    add_test(
+        NAME interpreter-cli-no-jit
+        COMMAND
+            "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/common/test_cli_no_jit.py" --exe
+            "$<TARGET_FILE:qjs_exe>" --runner ${CMAKE_CROSSCOMPILING_EMULATOR})
+    set_tests_properties(interpreter-cli-no-jit PROPERTIES TIMEOUT 90)
+endif()
 if(QJS_PROPERTY_IC)
     add_test(NAME interpreter-property-ic-pic-only
              COMMAND qjs_exe -m "${CMAKE_CURRENT_SOURCE_DIR}/tests/common/test_property_ic.js")
@@ -2041,6 +2053,9 @@ endif()
 add_executable(interpreter-test-compiler_memory tests/common/native_compiler_memory.c)
 target_compile_features(interpreter-test-compiler_memory PRIVATE c_std_11)
 target_link_libraries(interpreter-test-compiler_memory PRIVATE quickjs-turbo::qjs)
+if(QJS_ASAN_POISON_ARENA)
+    target_compile_definitions(interpreter-test-compiler_memory PRIVATE QJS_ASAN_POISON_ARENA=1)
+endif()
 if(QJS_OWN_BYTECODE_RECEIPT_FILE AND NOT BUILD_SHARED_LIBS)
     target_compile_definitions(interpreter-test-compiler_memory
                                PRIVATE QJS_TEST_OWN_BYTECODE_TAIL=1)

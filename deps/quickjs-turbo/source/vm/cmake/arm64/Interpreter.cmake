@@ -56,10 +56,7 @@ file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/common/kernel/*.inc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/common/linux/*.inc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/arm64/linux/*.inc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/common/jit/*.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/common/jit/*.inc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/arm64/common/jit/*.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/arm64/common/jit/*.inc")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/common/jit/tjit_arena.h")
 add_custom_command(
     OUTPUT "${qjs_arm_vm_core}"
            "${qjs_arm_vm_dir}/interpreter-aarch64-number-dataflow.S"
@@ -382,8 +379,11 @@ add_custom_command(
             "${CMAKE_CURRENT_SOURCE_DIR}/src/arm64/linux/interpreter-observe.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/arm64/vm/__init__.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/arm64/workers/__init__.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/c_source_match.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/hybrid_gc.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/keyed_async.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/fast_pools_overlay.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/wire_overlay.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/common/backports/debugger.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/common/value/dtoa-fast.inc"
             "${CMAKE_CURRENT_BINARY_DIR}/generated/backports/BACKPORTS.json"

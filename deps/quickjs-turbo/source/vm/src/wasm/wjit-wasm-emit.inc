@@ -397,6 +397,8 @@ static void w2_emit_sync_locals(QJSWasmEmitBuf *eb, const QJSWjitFunc *fn)
         w2_i32_load(eb, (uint32_t)offsetof(QJSWasmFrame, var_buf));
         w2_local_set(eb, W2_L_T0);
         for (uint8_t i = 0; i < fn->var_count; i++) {
+            if (fn->elide_args_loc >= 0 && i == (uint8_t)fn->elide_args_loc)
+                continue;
             w2_local_get(eb, W2_L_T0);
             w2_local_get(eb, W2_L_REG(fn->arg_count + i));
             w2_i64_store(eb, (uint32_t)i * 8u);
@@ -2406,14 +2408,8 @@ static void w2_emit_ir_inst(QJSWasmEmitBuf *eb, const QJSWjitFunc *fn, QJSW2Ctrl
         w2_emit_rc_inc(eb, W2_L_V0);
         w2_emit_store_dst_from_v0(eb, ins.dst);
         w2_else(eb);
-        if (fn->has_var_refs) {
+        if (fn->has_var_refs)
             w2_emit_sync_locals(eb, fn);
-        } else {
-            w2_local_get(eb, W2_L_WF);
-            w2_i32_load(eb, (uint32_t)offsetof(QJSWasmFrame, var_buf));
-            w2_local_get(eb, areg);
-            w2_i64_store(eb, aloc * 8u);
-        }
         w2_local_get(eb, W2_L_WF);
         w2_i32_const(eb, (int32_t)pc_off);
         w2_i32_const(eb, (int32_t)((uint32_t)WJIT_OP_ARGS_GET | (fl << 8)));
@@ -3115,7 +3111,7 @@ static __attribute__((noinline)) int qjs_wjit_enter(QJSWasmFrame *wf, uint32_t e
     JSRuntime *rt = wf->rt;
     JSFunctionBytecode *b = wf->b;
     if (unlikely(qjs_wjit_call_depth >= 32u || !qjs_wasm_debug_inactive(rt) ||
-                 qjs_wjit_mode() == 0))
+                 qjs_wjit_mode_rt(rt) == 0))
         return -1;
     QJSWasmJitRuntime *jrt = qjs_wjit_find_rt(rt);
     if (unlikely(!jrt || b->wjit_slot >= jrt->funcs_used))
@@ -3127,7 +3123,7 @@ static __attribute__((noinline)) int qjs_wjit_enter(QJSWasmFrame *wf, uint32_t e
     /* Lazy upgrade from Layer 1 -> Layer 2 (either host bound after warmup, or deferred large
      * loop reached `QJS_WJIT_L2_LARGE_PROMOTE_WORK` in Layer 1)! */
     if (b->wjit_state == QJS_WJIT_L1 && fn->l2_state != 2u && qjs_wjit_host_compile_cb > 0 &&
-        qjs_wjit_mode() == 1) {
+        qjs_wjit_mode_rt(rt) == 1) {
         if (fn->l2_state == 0u) {
             if (qjs_wjit_compile_l2(jrt, fn, b->wjit_aot_l2 != 0) > 0)
                 b->wjit_state = QJS_WJIT_L2;
@@ -3138,9 +3134,13 @@ static __attribute__((noinline)) int qjs_wjit_enter(QJSWasmFrame *wf, uint32_t e
     }
 
     qjs_wjit_call_depth++;
+#ifdef QJS_DEBUGGER
+    if (fn->elide_args_loc >= 0)
+        qjs_wjit_dbg_record_elided_argc(jrt, wf->sf, b, wf->var_buf, wf->arg_buf, wf->argc);
+#endif
     int res;
     if (b->wjit_state == QJS_WJIT_L2 && fn->l2_table_idx > 0 && qjs_wjit_host_compile_cb > 0 &&
-        qjs_wjit_mode() == 1) {
+        qjs_wjit_mode_rt(rt) == 1) {
         QJSWjitL2Fn l2fn = (QJSWjitL2Fn)(uintptr_t)fn->l2_table_idx;
         int32_t rc = l2fn(wf, entry_pc_off);
         if (likely(rc >= 0)) {
@@ -3178,8 +3178,9 @@ static __attribute__((noinline)) int qjs_wjit_warmup_and_enter(QJSWasmFrame *wf,
         qjs_wjit_env_need_refresh = 0;
         qjs_wjit_init_env_slow();
     }
-    if (unlikely(qjs_wjit_mode() == 0)) {
-        b->wjit_state = QJS_WJIT_DECLINED;
+    if (unlikely(qjs_wjit_mode_rt(rt) == 0)) {
+        if (rt->jit_policy == 0u)
+            b->wjit_state = QJS_WJIT_DECLINED;
         return -1;
     }
     if (unlikely(!qjs_wasm_debug_inactive(rt)))
@@ -3257,8 +3258,9 @@ static __attribute__((noinline, cold)) int qjs_wjit_dispatch_cold(QJSWasmFrame *
 static __attribute__((noinline, cold)) int qjs_wjit_top_entry(QJSWasmFrame *wf, JSValue *out_ret)
 {
     JSFunctionBytecode *b = wf->b;
-    if (unlikely(qjs_wjit_mode() == 0)) {
-        b->wjit_state = QJS_WJIT_DECLINED;
+    if (unlikely(qjs_wjit_mode_rt(wf->rt) == 0)) {
+        if (wf->rt->jit_policy == 0u)
+            b->wjit_state = QJS_WJIT_DECLINED;
         qjs_wasm_next_wf = wf;
         return 0;
     }

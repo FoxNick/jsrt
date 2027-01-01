@@ -26,13 +26,13 @@ from keyed_async import replace_exact_lines
 
 # .inc sources patched via build-tree shadow copies (originals stay pristine).
 INC_SHADOWS = {
-    "src/common/internal/framework-fastpaths.inc": [
+    "src/common/internal/fast-promise.inc": [
         # js_async_promise_try_attach_pending gate: no direct attach while a
         # snapshot is installed.
         (
             "    if (unlikely(ctx->link.next != ctx->link.prev || !js_async_promise_proto_ctor_std(ctx)))\n"
             "        return 0;\n",
-            "    if (unlikely(ctx->link.next != ctx->link.prev || !JS_IsUndefined(ctx->current_als_snapshot) || !js_async_promise_proto_ctor_std(ctx)))\n"
+            "    if (unlikely(!JS_IsUndefined(ctx->current_als_snapshot) || ctx->link.next != ctx->link.prev || !js_async_promise_proto_ctor_std(ctx)))\n"
             "        return 0;\n",
         ),
         # qjs_async_direct_reaction_fire, same-realm branch (argc merge).
@@ -175,12 +175,11 @@ def core_overlay(text, source_root=None, build_root=None):
     )
 
     # ---- 5. JS_FreeRuntime job teardown frees the entry snapshot ----
+    # Upstream turbo.5+ fast_pools_overlay folds this loop into one line.
     text = replace_exact_lines(
         text,
-        "        for(i = 0; i < e->argc; i++)\n"
-        "            JS_FreeValueRT(rt, e->argv[i]);\n",
-        "        JS_FreeValueRT(rt, e->als_snapshot); for(i = 0; i < e->argc; i++)\n"
-        "            JS_FreeValueRT(rt, e->argv[i]);\n",
+        "        for(i = 0; i < e->argc; i++) JS_FreeValueRT(rt, e->argv[i]);\n",
+        "        JS_FreeValueRT(rt, e->als_snapshot); for(i = 0; i < e->argc; i++) JS_FreeValueRT(rt, e->argv[i]);\n",
     )
 
     # ---- 6. Context init/mark/free ----

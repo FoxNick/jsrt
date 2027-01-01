@@ -21,42 +21,17 @@ static inline int tjit_ptr_in_arena_res(const TJitRuntime *jrt, const uint8_t *p
 }
 
 #ifdef __x86_64__
-static inline void x_call_stub(TJitBuf *b, const TJitRuntime *jrt, const uint8_t *stub)
-{
-    if (tjit_ptr_in_arena_res(jrt, stub)) {
-        x_call_rel32_ext(b, (uint64_t)(uintptr_t)stub);
-    } else {
-        x_mov_ri64(b, X_RAX, (uint64_t)(uintptr_t)stub);
-        x_call_reg(b, X_RAX);
-    }
-}
-
-static inline void x_call_stub_r11(TJitBuf *b, const TJitRuntime *jrt, const uint8_t *stub)
-{
-    if (tjit_ptr_in_arena_res(jrt, stub)) {
-        x_call_rel32_ext(b, (uint64_t)(uintptr_t)stub);
-    } else {
-        x_mov_ri64(b, X_R11, (uint64_t)(uintptr_t)stub);
-        x_call_reg(b, X_R11);
-    }
-}
-
-static inline void x_jmp_stub(TJitBuf *b, const TJitRuntime *jrt, const uint8_t *stub)
-{
-    if (tjit_ptr_in_arena_res(jrt, stub)) {
-        x_jmp_rel32_ext(b, (uint64_t)(uintptr_t)stub);
-    } else {
-        x_mov_ri64(b, X_RAX, (uint64_t)(uintptr_t)stub);
-        x_jmp_reg(b, X_RAX);
-    }
-}
-
+#include "jit/tjit_x86_stub_helpers.inc"
 #endif /* __x86_64__ */
 
 static uint8_t *tjit_arena_publish_buf_ex(TJitRuntime *jrt, const TJitBuf *b, int is_temp_t1)
 {
     size_t len = b->len;
+#ifdef __x86_64__
+    size_t aligned_len = (len + 63u) & ~(size_t)63u;
+#else
     size_t aligned_len = (len + 15u) & ~(size_t)15u;
+#endif
     TJitChunk *ch = is_temp_t1 ? jrt->tier1_chunks : jrt->chunks;
     if (!ch || ch->used + aligned_len > ch->size) {
         TJitChunk *reused = NULL;
@@ -113,47 +88,7 @@ static uint8_t *tjit_arena_publish_buf_ex(TJitRuntime *jrt, const TJitBuf *b, in
 }
 
 #if defined(_WIN32) && defined(__x86_64__)
-/* Single C-to-JIT ABI entry trampoline on Windows 64-bit:
- * Preserves callee-saved RDI, RSI, and XMM6..XMM15 once at the C boundary so all
- * compiled functions and internal JIT-to-JIT stubs keep compact internal register conventions.
- * Signature: void abi_enter_tramp(const uint8_t *code [RCX], TJitState *st [RDX]) */
-static uint8_t *tjit_ensure_abi_enter_tramp(TJitRuntime *jrt)
-{
-    if (!jrt)
-        return NULL;
-    if (jrt->abi_enter_tramp)
-        return jrt->abi_enter_tramp;
-    TJitBuf buf;
-    tb_init(&buf);
-    TJitBuf *c = &buf;
-    x_arch_entry(c);
-    x_push(c, X_RBP);
-    x_mov_rr(c, X_RBP, X_RSP);
-    x_push(c, X_RDI);
-    x_push(c, X_RSI);
-    /* Entry RSP%16==8; +3 pushes (24B) => RSP%16==0; -96B => RSP%16==0 before CALL.
-     * Baseline/Tier-2 JIT allocates at most XMM6..XMM11 (XMM12..XMM15 are never modified). */
-    x_sub64_ri(c, X_RSP, 96);
-    for (int xr = 6; xr <= 11; xr++)
-        x_movdqu_mr(c, X_RSP, (xr - 6) * 16, xr);
-    x_mov_rr(c, X_RAX, X_RCX);
-    x_mov_rr(c, X_RDI, X_RDX);
-    x_call_reg(c, X_RAX);
-    for (int xr = 6; xr <= 11; xr++)
-        x_movdqu_rm(c, xr, X_RSP, (xr - 6) * 16);
-    x_add64_ri(c, X_RSP, 96);
-    x_pop(c, X_RSI);
-    x_pop(c, X_RDI);
-    x_pop(c, X_RBP);
-    x_ret(c);
-    if (!tb_link(c) || c->oom) {
-        tb_free(&buf);
-        return NULL;
-    }
-    jrt->abi_enter_tramp = tjit_arena_publish_buf_ex(jrt, &buf, 0);
-    tb_free(&buf);
-    return jrt->abi_enter_tramp;
-}
+#include "jit/tjit_x86_win64_trampoline.inc"
 #endif
 
 static inline uint8_t *tjit_arena_publish_stub(TJitRuntime *jrt, const TJitBuf *b, const char *name)
@@ -178,8 +113,15 @@ _Static_assert(JS_TAG_STRING == -7 && JS_TAG_STRING_ROPE == -6 && JS_ATOM_TAG_IN
 _Static_assert(sizeof(((JSMallocBlockHeader *)0)->ref_count) == 4, "TJIT 32-bit ref_count");
 
 /* ---- Runtime init / teardown ---- */
+extern int qjs_turbo_default_jit_disabled(void);
+
 static inline bool tjit_env_explicitly_disabled(void)
 {
+    int def = qjs_turbo_default_jit_disabled();
+    if (def == 1)
+        return true;
+    if (def == 0)
+        return qjs_internal_interp_frame_disabled() != 0;
     const char *env = getenv("QJS_BASELINE_JIT");
     if (env && (env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F'))
         return true;
@@ -188,11 +130,11 @@ static inline bool tjit_env_explicitly_disabled(void)
     return false;
 }
 
-static TJitRuntime *tjit_ensure_runtime(JSRuntime *rt)
+static TJitRuntime *tjit_ensure_runtime_ex(JSRuntime *rt, bool ignore_default)
 {
     if (rt->tjit_rt)
         return rt->tjit_rt;
-    if (tjit_env_explicitly_disabled())
+    if (!ignore_default && tjit_env_explicitly_disabled())
         return NULL;
     if (*(((unsigned char *)(rt)) + offsetof(JSRuntime, current_stack_frame) - 1) == 2)
         return NULL;
@@ -248,15 +190,9 @@ static TJitRuntime *tjit_ensure_runtime(JSRuntime *rt)
     }
     jrt->owner_rt = rt;
     memset(jrt->prop_bkt_by_size_idx, 0xFF, sizeof(jrt->prop_bkt_by_size_idx));
-    for (uint32_t mb = 0; mb < 6u; mb++)
-        jrt->med_fsize_by_bkt[mb] =
-            (uint16_t)(((1024u << mb) - (uint32_t)sizeof(JSMallocBlockHeader)) +
-                       (uint32_t)MALLOC_OVERHEAD);
     for (uint32_t si = 0; si < JS_ARENA_BLOCK_SIZE_COUNT && si < 32u; si++) {
         uint32_t bsz = (uint32_t)arena_block_sizes[si];
         uint32_t ubytes = bsz - (uint32_t)sizeof(JSMallocBlockHeader);
-        jrt->arena_bsize_by_idx[si] = (uint16_t)bsz;
-        jrt->arena_fsize_by_idx[si] = (uint16_t)(ubytes + (uint32_t)MALLOC_OVERHEAD);
         uint32_t pslots = ubytes / (uint32_t)sizeof(JSProperty);
         uint32_t vslots = ubytes / (uint32_t)sizeof(JSValue);
         jrt->prop_slots_by_size_idx[si] = (pslots > 255u) ? 255u : (uint8_t)pslots;
@@ -277,6 +213,11 @@ static TJitRuntime *tjit_ensure_runtime(JSRuntime *rt)
 #endif
     rt->tjit_rt = jrt;
     return jrt;
+}
+
+static inline TJitRuntime *tjit_ensure_runtime(JSRuntime *rt)
+{
+    return tjit_ensure_runtime_ex(rt, false);
 }
 
 static void tjit_invalidate_regexp_bc(JSRuntime *rt, const uint8_t *bc_buf)
@@ -1227,9 +1168,6 @@ static void tjit_flush_pools(JSRuntime *rt)
     }
     if (jrt->istr_cache)
         tjit_zero_and_discard(jrt->istr_cache, TJIT_ISTR_CACHE_SIZE * sizeof(TJitIStrPropEntry));
-    jrt->ap_fast_sh = NULL;
-    jrt->ap_pop_fn = NULL;
-    jrt->ap_push_fn = NULL;
     if (jrt->sk_cache) {
         TJitStrKeyEntry *sk = (TJitStrKeyEntry *)jrt->sk_cache;
         int free_table = (rt->current_stack_frame == NULL);
@@ -3040,7 +2978,7 @@ static inline int tjit_try_fast_free_leaf_obj(JSRuntime *rt, JSObject *p)
             uint32_t fpcnt = (uint32_t)fsh->prop_count;
             JSProperty *fprop = p->prop;
             if (likely(
-                    !p->is_exotic && (p->turbo_obj_flags & ~32u) == 0 && fpcnt <= 4u &&
+                    !p->is_exotic && (p->turbo_obj_flags & ~32u) == 0 && fpcnt <= 8u &&
                     (fpcnt == 0u || (fprop != NULL &&
                                      jrt->norm_sh_cache[TJIT_NORM_SH_SLOT(fsh)] == (void *)fsh)))) {
                 int32_t fsh_min =

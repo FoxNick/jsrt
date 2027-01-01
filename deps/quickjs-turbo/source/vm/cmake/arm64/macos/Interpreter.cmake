@@ -38,6 +38,8 @@ file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/arm64/*.json"
     "${CMAKE_CURRENT_SOURCE_DIR}/asm/arm64/*.inc"
     "${CMAKE_CURRENT_SOURCE_DIR}/asm/arm64/*.S")
+list(FILTER qjs_macos_arm64_inputs EXCLUDE REGEX "/src/common/jit/.*\\.(inc|h|c)$")
+list(APPEND qjs_macos_arm64_inputs "${CMAKE_CURRENT_SOURCE_DIR}/src/common/jit/tjit_arena.h")
 
 add_custom_command(
     OUTPUT "${qjs_arm_vm_core}"
@@ -122,12 +124,16 @@ add_custom_command(
                "${qjs_arm_vm_dir}/macos-inc/src/common/call/interpreter-context-types.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/call/interpreter-retained-context.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/call/large-code-policy.inc"
+               "${qjs_arm_vm_dir}/macos-inc/src/common/internal/fast-array.inc"
+               "${qjs_arm_vm_dir}/macos-inc/src/common/internal/fast-json.inc"
+               "${qjs_arm_vm_dir}/macos-inc/src/common/internal/fast-uri-num.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/internal/framework-fastpaths.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/internal/turbo-runtime.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/kernel/fast-array-from.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/kernel/fast-slow-ops.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/linux/interpreter-linux-builtin.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/linux/interpreter-linux-c-invoke.inc"
+               "${qjs_arm_vm_dir}/macos-inc/src/common/linux/interpreter-linux-shared-tls.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/linux/interpreter-virtual-arguments.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/property/fast-transition-resize.inc"
                "${qjs_arm_vm_dir}/macos-inc/src/common/property/inline-properties.h"
