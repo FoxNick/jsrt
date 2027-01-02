@@ -1,4 +1,6 @@
 build-*/
+build/
+target/
 *.bak
 *.bak.*
 *.pyc
@@ -6,3 +8,10 @@ __pycache__/
 node_modules/
 .DS_Store
 dist/
+# Local runtime/capture artifacts (audit and testing only, never committed)
+/.operit/
+/caidou/
+/drpy-node-run/_dstep2.mjs
+/drpy-node-run/data/
+/drpy-node-run/local/
+/drpy-node-run/logs/

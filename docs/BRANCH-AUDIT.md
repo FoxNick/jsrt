@@ -1,4 +1,11 @@
-# 分支审计（2026-12-28）
+# 分支审计（2026-12-28；2027-01-02 更新）
+
+> **2027-01-02 状态更新（以 `docs/REPOSITORIES-AND-WORKFLOW.md` 为准）**：
+> 下文 2026-12-28 的分支表已过时。当前 `main` 与 `jsrt-turbo-arm64` 均指向同一提交
+> （含 QuickJS-Turbo 引擎、ALS backport 与上游同步），并已推送至
+> `https://github.com/FoxNick/jsrt.git`；`opt/engine-modules` 仅保留为历史分支。
+> 引擎 turbo 上游为 `https://github.com/rowanellis-113/quickjs-turbo`（`main`）。
+> 不要再依据下文旧表判断主线。
 
 目标：确认所有分支的更新是否已进入最新主分支。
 

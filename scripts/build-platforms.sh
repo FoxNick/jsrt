@@ -8,7 +8,7 @@
 #
 # Usage:
 #   scripts/build-platforms.sh <platform> [build-dir]
-#   platforms: linux-x86_64 linux-arm64 android-arm64 android-x86_64
+#   platforms: linux-x86_64 linux-arm64 linux-src android-arm64 android-x86_64
 #
 # Environment:
 #   ANDROID_NDK_HOME  NDK root (required for the android-* targets)
@@ -23,7 +23,7 @@ BUILD_DIR="${2:-build/${PLATFORM}}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 usage() {
-  echo "usage: $0 <linux-x86_64|linux-arm64|android-arm64|android-x86_64> [build-dir]" >&2
+  echo "usage: $0 <linux-x86_64|linux-arm64|linux-src|android-arm64|android-x86_64> [build-dir]" >&2
   exit 2
 }
 [ -n "$PLATFORM" ] || usage
@@ -38,6 +38,11 @@ CMAKE_ARGS=(
 case "$PLATFORM" in
   linux-x86_64|linux-arm64)
     # Checked-in engine archive (deps/quickjs-turbo/lib/<arch>/libqjs.a).
+    ;;
+  linux-src)
+    # Build the turbo engine from source on the host (matches Android/Windows
+    # engine source path; used for verifying engine patches and Node tests).
+    CMAKE_ARGS+=(-DJSRT_ENGINE_FROM_SOURCE=ON)
     ;;
   android-arm64)
     : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME is required for Android builds}"
