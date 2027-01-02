@@ -2164,8 +2164,11 @@ JSValue jsrt_subtle_exportKey(JSContext* ctx, JSValueConst this_val, int argc, J
 
     JSValue result = JS_NewArrayBuffer(ctx, exported_data, key_data_size, NULL, NULL, 0);
     return create_resolved_promise(ctx, result);
-  } else if (is_spki && strcmp(key_type, "public") == 0) {
-    // Export public key in SPKI format
+  } else if (is_spki &&
+             (strcmp(key_type, "public") == 0 || strcmp(key_type, "private") == 0)) {
+    // Export SPKI. Node.js also allows exporting a private key as SPKI
+    // (the public half is derived; export({type:"spki"}) and
+    // createPublicKey(privateKey) share this path).
     JSValue result = jsrt_export_spki_key(ctx, key_data, key_data_size);
     JS_FreeCString(ctx, key_type);
     JS_FreeValue(ctx, key_data_val);
@@ -2797,10 +2800,25 @@ JSValue jsrt_import_pkcs1_key(JSContext* ctx, const uint8_t* key_data, size_t ke
     return create_rejected_promise(ctx, error);
   }
 
+  // `type: "pkcs1"` is only a hint: field keys are frequently mislabeled, and
+  // BoringSSL's d2i_PrivateKey(EVP_PKEY_RSA) rejects PrivateKeyInfo input
+  // (EVP_PKEY_id != EVP_PKEY_RSA => EVP_R_DIFFERENT_KEY_TYPES). Probe the
+  // encoding explicitly like Node.js' decoder does.
   const unsigned char* key_ptr = key_data;
-  void* pkey = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &key_ptr, (long)key_data_size);
+  void* pkey = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &key_ptr,
+                              (long)key_data_size);
+  if (!pkey) {
+    ERR_clear_error();
+    key_ptr = key_data;
+    void* (*d2i_AutoPrivateKey)(void** a, const unsigned char** pp, long length) =
+        JSRT_DLSYM(openssl_handle, "d2i_AutoPrivateKey");
+    if (d2i_AutoPrivateKey) {
+      pkey = d2i_AutoPrivateKey(NULL, &key_ptr, (long)key_data_size);
+    }
+  }
   if (!pkey) {
     // Not an RSAPrivateKey: fall back to the RSAPublicKey form.
+    ERR_clear_error();
     JSValue pub = jsrt_import_pkcs1_public_key(ctx, key_data, key_data_size, alg, crypto_key);
     return pub;
   }
@@ -2986,10 +3004,22 @@ JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
     return create_rejected_promise(ctx, error);
   }
 
-  // Parse PKCS8 data
+  // Parse PKCS8 data. `type: "pkcs8"` is a hint, not a guarantee: field keys
+  // are frequently mislabeled (PKCS#1 body under a PKCS#8 label). Probe the
+  // opposite private encoding before giving up, mirroring Node.js.
   const unsigned char* key_ptr = key_data;
   void* p8inf = d2i_PKCS8_PRIV_KEY_INFO(NULL, &key_ptr, key_data_size);
   if (!p8inf) {
+    ERR_clear_error();
+    key_ptr = key_data;
+    void* pkey_p1 = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &key_ptr,
+                                   (long)key_data_size);
+    if (pkey_p1) {
+      ERR_clear_error();
+      return jsrt_import_pkcs1_key(ctx, key_data, key_data_size, alg,
+                                   crypto_key);
+    }
+    ERR_clear_error();
     JS_FreeValue(ctx, crypto_key);
     JSValue error = jsrt_crypto_throw_error(ctx, "DataError", "Invalid PKCS8 key data");
     return create_rejected_promise(ctx, error);
@@ -3048,18 +3078,51 @@ JSValue jsrt_import_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
 
 // Export public key in SPKI format
 JSValue jsrt_export_spki_key(JSContext* ctx, const uint8_t* key_data, size_t key_data_size) {
-  // Get OpenSSL handle
-#ifdef _WIN32
-  // openssl_handle provided by crypto.h
-#else
-  // openssl_handle provided by crypto.h
-#endif
+  // Public keys are stored internally as SPKI DER, so a plain copy is enough.
+  // Private keys (`__keyData` holds type-specific PKCS#1 DER for RSA) are
+  // converted by re-serializing the parsed key via i2d_PUBKEY, which Node.js
+  // relies on for createPublicKey(privateKey).
+  int (*i2d_PUBKEY)(void* a, unsigned char** pp) = JSRT_DLSYM(openssl_handle, "i2d_PUBKEY");
+  void* (*d2i_AutoPrivateKey)(void** a, const unsigned char** pp, long length) =
+      JSRT_DLSYM(openssl_handle, "d2i_AutoPrivateKey");
+  void* (*d2i_PUBKEY)(void** a, const unsigned char** pp, long length) =
+      JSRT_DLSYM(openssl_handle, "d2i_PUBKEY");
+  void (*EVP_PKEY_free)(void* pkey) = JSRT_DLSYM(openssl_handle, "EVP_PKEY_free");
+  if (key_data_size > 2 && key_data[0] == 0x30 && i2d_PUBKEY && d2i_AutoPrivateKey &&
+      EVP_PKEY_free) {
+    // Probe SPKI first; PrivateKeyInfo/RSAPrivateKey fall through to the
+    // private-key path below.
+    const unsigned char* q = key_data;
+    void* probe = d2i_PUBKEY ? d2i_PUBKEY(NULL, &q, (long)key_data_size) : NULL;
+    if (probe) {
+      EVP_PKEY_free(probe);
+      uint8_t* spki_data = malloc(key_data_size);
+      if (!spki_data) {
+        JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Memory allocation failed");
+        return create_rejected_promise(ctx, error);
+      }
+      memcpy(spki_data, key_data, key_data_size);
+      JSValue result = JS_NewArrayBuffer(ctx, spki_data, key_data_size, NULL, NULL, 0);
+      JSRT_Debug("JSRT_Crypto: Successfully exported SPKI public key (%zu bytes)", key_data_size);
+      return create_resolved_promise(ctx, result);
+    }
+    ERR_clear_error();
+    const unsigned char* r = key_data;
+    void* pkey = d2i_AutoPrivateKey(NULL, &r, (long)key_data_size);
+    if (pkey) {
+      unsigned char* der = NULL;
+      int der_len = i2d_PUBKEY(pkey, &der);
+      EVP_PKEY_free(pkey);
+      if (der_len > 0 && der) {
+        JSValue result = JS_NewArrayBuffer(ctx, der, (size_t)der_len, jsrt_subtle_buf_free, NULL, 0);
+        JSRT_Debug("JSRT_Crypto: Successfully derived SPKI public key (%d bytes)", der_len);
+        return create_resolved_promise(ctx, result);
+      }
+    }
+    ERR_clear_error();
+  }
 
-  // The key_data should already be in DER format from internal storage
-  // For SPKI export, we need to convert from our internal DER format to SPKI format
-  // In our implementation, RSA/EC public keys are already stored as SPKI DER format
-  // So we can directly return them
-
+  // Fallback: treat the buffer as already-SPKI data
   // Create a copy of the key data
   uint8_t* spki_data = malloc(key_data_size);
   if (!spki_data) {
@@ -3095,9 +3158,34 @@ JSValue jsrt_export_pkcs8_key(JSContext* ctx, const uint8_t* key_data, size_t ke
     return create_rejected_promise(ctx, error);
   }
 
-  // Parse the DER private key
+  // Parse the DER private key. `__keyData` holds PKCS#1 RSAPrivateKey DER for
+  // RSA (BoringSSL i2d_PrivateKey serializes the type-specific form), but the
+  // buffer may also already be PKCS#8 (import stores what it parsed).
+  // BoringSSL's d2i_PrivateKey(type=0) fails PKCS#1 input via its PKCS#8
+  // fallback (EVP_PKEY_id(...) != 0 => EVP_R_DIFFERENT_KEY_TYPES), so probe
+  // the encoding explicitly instead of relying on the ambiguous type=0.
   const unsigned char* key_ptr = key_data;
-  void* pkey = d2i_PrivateKey(0, NULL, &key_ptr, key_data_size);
+  void* pkey = NULL;
+  {
+    // PKCS#8 PrivateKeyInfo starts with SEQUENCE { INTEGER version=0, ... }.
+    if (key_data_size > 2 && key_data[0] == 0x30) {
+      pkey = d2i_PrivateKey(0 /* EVP_PKEY_NONE */, NULL, &key_ptr,
+                            (long)key_data_size);
+    }
+    if (!pkey) {
+      ERR_clear_error();
+      key_ptr = key_data;
+      pkey = d2i_PrivateKey(6 /* EVP_PKEY_RSA */, NULL, &key_ptr,
+                            (long)key_data_size);
+    }
+    if (!pkey) {
+      ERR_clear_error();
+      key_ptr = key_data;
+      // Last resort: type-specific auto-detect (BoringSSL d2i_AutoPrivateKey
+      // also tries PKCS#8 first, then falls back by element count).
+      pkey = d2i_AutoPrivateKey(NULL, &key_ptr, (long)key_data_size);
+    }
+  }
   if (!pkey) {
     JSValue error = jsrt_crypto_throw_error(ctx, "OperationError", "Failed to parse private key");
     return create_rejected_promise(ctx, error);

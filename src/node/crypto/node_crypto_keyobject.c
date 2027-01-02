@@ -583,7 +583,19 @@ static JSValue jsrt_node_import_key_der_pem(JSContext* ctx, JSValueConst input, 
       JS_FreeValue(ctx, inner);
       key_val = JS_DupValue(ctx, input);
     } else {
-      key_val = inner;
+      // Unwrap only if .key holds key material (string or typed buffer). A
+      // plain options object without usable .key content is treated as-is.
+      if (JS_IsString(inner)) {
+        key_val = inner;
+      } else {
+        jsrt_str_t probe;
+        if (!JS_IsException(jsrt_typed_array_data(ctx, inner, &probe))) {
+          key_val = inner;
+        } else {
+          JS_FreeValue(ctx, inner);
+          key_val = JS_DupValue(ctx, input);
+        }
+      }
     }
     owns_key = true;
     JSValue t = JS_GetPropertyStr(ctx, input, "type");
@@ -672,6 +684,13 @@ static JSValue jsrt_node_import_key_der_pem(JSContext* ctx, JSValueConst input, 
   if (!explicit_type && (strcmp(format, "pkcs8") == 0 || strcmp(format, "spki") == 0)) {
     candidates[ncand++] = "pkcs1";
   }
+  // A PEM body whose label says PKCS#1 but whose DER is a PKCS#8
+  // PrivateKeyInfo is common in the field (MISLABELED_PKCS8). The
+  // `type: "pkcs1"`/`"spki"` route cannot parse it and its own fallbacks
+  // only try public-key forms, so probe the opposite private encoding last.
+  if (!explicit_type && strcmp(format, "pkcs1") == 0 && want_private) {
+    candidates[ncand++] = "pkcs8";
+  }
 
   JSValue ck = JS_UNDEFINED;
   for (int i = 0; i < ncand; i++) {
@@ -725,6 +744,48 @@ JSValue js_crypto_create_public_key(JSContext* ctx, JSValueConst this_val, int a
         return JS_DupValue(ctx, key_input);
       }
       JS_FreeCString(ctx, type);
+
+      // Node.js derives the public key from a private KeyObject
+      // (createPublicKey(privateKey)). Export the stored private DER and
+      // re-import it as SPKI.
+      JSValue kd = JS_GetPropertyStr(ctx, existing_keyobj->crypto_key, "__keyData");
+      size_t n = 0;
+      uint8_t* p = JS_GetArrayBuffer(ctx, &n, kd);
+      JS_FreeValue(ctx, kd);
+      if (p && n > 0) {
+        JSValue spki_promise =
+            jsrt_export_spki_key(ctx, (const uint8_t*)p, n);
+        JSValue spki = jsrt_subtle_promise_get_sync(ctx, spki_promise);
+        if (!JS_IsException(spki)) {
+          size_t sn = 0;
+          uint8_t* sp = JS_GetArrayBuffer(ctx, &sn, spki);
+          if (sp && sn > 0) {
+            JSValue alg = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, alg, "name", JS_NewString(ctx, "RSASSA-PKCS1-v1_5"));
+            JS_SetPropertyStr(ctx, alg, "hash", JS_NewString(ctx, "SHA-256"));
+            JSValue usages = JS_NewArray(ctx);
+            JS_SetPropertyUint32(ctx, usages, 0, JS_NewString(ctx, "verify"));
+            JSValue args[5] = {JS_NewString(ctx, "spki"),
+                               JS_NewArrayBufferCopy(ctx, sp, sn), alg,
+                               JS_NewBool(ctx, true), usages};
+            JSValue imp_promise = jsrt_subtle_importKey(ctx, JS_UNDEFINED, 5, args);
+            JS_FreeValue(ctx, args[0]);
+            JS_FreeValue(ctx, args[1]);
+            JS_FreeValue(ctx, args[2]);
+            JS_FreeValue(ctx, args[3]);
+            JS_FreeValue(ctx, args[4]);
+            JSValue imp = jsrt_subtle_promise_get_sync(ctx, imp_promise);
+            JS_FreeValue(ctx, spki);
+            if (!JS_IsException(imp)) {
+              JSValue ko = js_node_keyobject_from_cryptokey(ctx, imp);
+              JS_FreeValue(ctx, imp);
+              return ko;
+            }
+          } else {
+            JS_FreeValue(ctx, spki);
+          }
+        }
+      }
       return JS_ThrowTypeError(ctx, "Input KeyObject is not a public key");
     }
 

@@ -36,10 +36,10 @@ JSValue jsrt_crypto_randomUUID(JSContext* ctx, JSValueConst this_val, int argc, 
 #include <openssl/asn1.h>
 #include <openssl/pkcs12.h>
 #include <openssl/err.h>
-
 /* BoringSSL compatibility: provide EVP_PKEY_CTX_ctrl wrapper */
 #ifdef OPENSSL_IS_BORINGSSL
 #include "boringssl_compat.h"
+#include "boringssl_pkcs8_compat.h"
 #endif
 
 // Suppress deprecation warnings for RSA_* and EC_KEY_* (OpenSSL 3.0+)
@@ -67,7 +67,15 @@ static inline void* jsrt_static_openssl_dlsym(const char* name) {
   if (strcmp(name, "EVP_PKEY_assign") == 0) return (void*)EVP_PKEY_assign;
   if (strcmp(name, "EVP_PKEY_set1_EC_KEY") == 0) return (void*)EVP_PKEY_set1_EC_KEY;
   if (strcmp(name, "EVP_PKEY2PKCS8") == 0) return (void*)EVP_PKEY2PKCS8;
+#ifdef OPENSSL_IS_BORINGSSL
+  /* BoringSSL is stricter than OpenSSL in two ways that field keys hit:
+   * rsaEncryption AlgorithmIdentifier with omitted NULL parameters, and
+   * RSA_check_key() enforcement (corrupted CRT iqmp). Route through a
+   * tolerant wrapper that repairs these forms and retries. */
+  if (strcmp(name, "EVP_PKCS82PKEY") == 0) return (void*)jsrt_EVP_PKCS82PKEY;
+#else
   if (strcmp(name, "EVP_PKCS82PKEY") == 0) return (void*)EVP_PKCS82PKEY;
+#endif
   /* EVP_PKEY_CTX */
   if (strcmp(name, "EVP_PKEY_CTX_new_id") == 0) return (void*)EVP_PKEY_CTX_new_id;
   if (strcmp(name, "EVP_PKEY_CTX_new") == 0) return (void*)EVP_PKEY_CTX_new;
@@ -96,6 +104,7 @@ static inline void* jsrt_static_openssl_dlsym(const char* name) {
   if (strcmp(name, "EVP_PKEY_derive_set_peer") == 0) return (void*)EVP_PKEY_derive_set_peer;
   if (strcmp(name, "EVP_PKEY_derive") == 0) return (void*)EVP_PKEY_derive;
   /* d2i / i2d */
+  if (strcmp(name, "ERR_clear_error") == 0) return (void*)ERR_clear_error;
   if (strcmp(name, "d2i_PUBKEY") == 0) return (void*)d2i_PUBKEY;
   if (strcmp(name, "i2d_PUBKEY") == 0) return (void*)i2d_PUBKEY;
   if (strcmp(name, "d2i_PrivateKey") == 0) return (void*)d2i_PrivateKey;
@@ -172,6 +181,11 @@ static inline void* jsrt_static_openssl_dlsym(const char* name) {
   /* BN */
   if (strcmp(name, "BN_bin2bn") == 0) return (void*)BN_bin2bn;
   if (strcmp(name, "BN_free") == 0) return (void*)BN_free;
+  if (strcmp(name, "BN_new") == 0) return (void*)BN_new;
+  if (strcmp(name, "BN_dup") == 0) return (void*)BN_dup;
+  if (strcmp(name, "BN_CTX_new") == 0) return (void*)BN_CTX_new;
+  if (strcmp(name, "BN_CTX_free") == 0) return (void*)BN_CTX_free;
+  if (strcmp(name, "BN_mod_inverse") == 0) return (void*)BN_mod_inverse;
   /* SSL functions */
   if (strcmp(name, "TLS_client_method") == 0) return (void*)TLS_client_method;
   if (strcmp(name, "TLS_server_method") == 0) return (void*)TLS_server_method;
